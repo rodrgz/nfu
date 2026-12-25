@@ -11,6 +11,8 @@ name = "nfu"
 path = "src/main.rs"
 
 [dependencies]
+anstream = "1"
+anstyle = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

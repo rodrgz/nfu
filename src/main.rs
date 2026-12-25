@@ -1,19 +1,23 @@
 use std::env;
 use std::process;
 
+use anstyle::{AnsiColor, Effects, Style};
 use nfu::error::NfuError;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match nfu::cli::run(&args) {
         Ok(output) => {
-            print!("{}", output);
+            anstream::print!("{}", output);
         }
         Err(NfuError::Cli(err)) => {
             err.exit();
         }
         Err(err) => {
-            eprintln!("error: {}", err);
+            let err_style = Style::new()
+                .fg_color(Some(anstyle::Color::Ansi(AnsiColor::Red)))
+                .effects(Effects::BOLD);
+            anstream::eprintln!("{err_style}error:{err_style:#} {err}");
             process::exit(1);
         }
     }
