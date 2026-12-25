@@ -1,0 +1,579 @@
+use std::collections::BTreeSet;
+use std::env;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use crate::config::{ManagedPackage, PackagesConfig, TargetConfig};
+use crate::gitops::check_interrupted;
+use crate::json::{self, JsonValue};
+
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NixErrorKind {
+    NetworkInconclusive,
+    EvalOrBuildFailure,
+}
+
+#[derive(Debug, Clone)]
+pub struct NixError {
+    pub kind: NixErrorKind,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub summary: String,
+}
+
+impl NixError {
+    pub fn format_diagnostic(&self) -> String {
+        let mut s = format!(
+            "Command: {}\nExit code: {:?}\nClassification: {:?}\nSummary: {}\n",
+            self.command, self.exit_code, self.kind, self.summary
+        );
+        if !self.stderr.trim().is_empty() {
+            s.push_str("\n--- stderr ---\n");
+            s.push_str(&self.stderr);
+            s.push('\n');
+        }
+        if !self.stdout.trim().is_empty() {
+            s.push_str("\n--- stdout ---\n");
+            s.push_str(&self.stdout);
+            s.push('\n');
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DryRunPlan {
+    pub will_be_built: Vec<String>,
+    pub will_be_fetched: Vec<String>,
+    pub raw_stderr: String,
+}
+
+pub fn is_network_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "unable to download",
+        "couldn't resolve host",
+        "could not resolve host",
+        "failed to connect",
+        "connection timed out",
+        "operation timed out",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "ssl connect error",
+        "don't have internet access",
+        "http error 500",
+        "http error 502",
+        "http error 503",
+        "http error 504",
+        "error querying substituter",
+        "substituter returned",
+    ];
+    if PATTERNS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    lower.contains("substituter") && lower.contains("failed")
+}
+
+pub fn parse_dry_run_output(stderr: &str) -> DryRunPlan {
+    enum Section {
+        None,
+        Build,
+        Fetch,
+    }
+    let mut plan = DryRunPlan {
+        will_be_built: Vec::new(),
+        will_be_fetched: Vec::new(),
+        raw_stderr: stderr.to_string(),
+    };
+    let mut section = Section::None;
+
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            section = Section::None;
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with("will be built:")
+            && (lower.starts_with("this derivation ") || lower.starts_with("these "))
+        {
+            section = Section::Build;
+            continue;
+        }
+        if lower.contains("will be fetched")
+            && (lower.starts_with("this path ") || lower.starts_with("these "))
+        {
+            section = Section::Fetch;
+            continue;
+        }
+
+        if line.starts_with(' ') || line.starts_with('\t') {
+            match section {
+                Section::Build => plan.will_be_built.push(trimmed.to_string()),
+                Section::Fetch => plan.will_be_fetched.push(trimmed.to_string()),
+                Section::None => {}
+            }
+        } else {
+            section = Section::None;
+        }
+    }
+    plan
+}
+
+pub fn run_nix(cwd: &Path, args: &[&str]) -> Result<Output, NixError> {
+    check_interrupted().map_err(|msg| NixError {
+        kind: NixErrorKind::EvalOrBuildFailure,
+        command: format!("nix {}", args.join(" ")),
+        exit_code: None,
+        stdout: String::new(),
+        stderr: msg.clone(),
+        summary: msg,
+    })?;
+    Command::new("nix")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .map_err(|e| NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix {}", args.join(" ")),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: e.to_string(),
+            summary: format!("failed to spawn nix: {}", e),
+        })
+}
+
+fn check_output(cmd_desc: String, out: Output) -> Result<(String, String), NixError> {
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let combined = format!("{}\n{}", stdout, stderr);
+    if is_network_error_text(&combined) {
+        return Err(NixError {
+            kind: NixErrorKind::NetworkInconclusive,
+            command: cmd_desc,
+            exit_code: out.status.code(),
+            stdout,
+            stderr: stderr.clone(),
+            summary: first_meaningful_line(&stderr)
+                .unwrap_or_else(|| "network or binary cache error".to_string()),
+        });
+    }
+    if !out.status.success() {
+        return Err(NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: cmd_desc,
+            exit_code: out.status.code(),
+            stdout,
+            stderr: stderr.clone(),
+            summary: first_meaningful_line(&stderr)
+                .unwrap_or_else(|| format!("command exited with {:?}", out.status.code())),
+        });
+    }
+    Ok((stdout, stderr))
+}
+
+fn first_meaningful_line(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("error:") || t.starts_with("warning: unable to download") {
+            return Some(t.to_string());
+        }
+    }
+    text.lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .map(|s| s.to_string())
+}
+
+pub fn flake_show_json(cwd: &Path) -> Result<JsonValue, NixError> {
+    let args = ["flake", "show", "--json", "--no-update-lock-file", "."];
+    let out = run_nix(cwd, &args)?;
+    let (stdout, _) = check_output(format!("nix {}", args.join(" ")), out)?;
+    json::parse(&stdout).map_err(|e| NixError {
+        kind: NixErrorKind::EvalOrBuildFailure,
+        command: format!("nix {}", args.join(" ")),
+        exit_code: Some(0),
+        stdout,
+        stderr: e.clone(),
+        summary: e,
+    })
+}
+
+pub fn flake_update(cwd: &Path, inputs: &[String]) -> Result<(), NixError> {
+    let mut args: Vec<&str> = vec!["flake", "update"];
+    for inp in inputs {
+        args.push(inp.as_str());
+    }
+    let out = run_nix(cwd, &args)?;
+    let _ = check_output(format!("nix {}", args.join(" ")), out)?;
+    Ok(())
+}
+
+pub fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<JsonValue, NixError> {
+    let mut args = vec!["eval", "--json", "--no-update-lock-file", installable];
+    if let Some(expr) = apply {
+        args.push("--apply");
+        args.push(expr);
+    }
+    let out = run_nix(cwd, &args)?;
+    let (stdout, _) = check_output(format!("nix {}", args.join(" ")), out)?;
+    json::parse(&stdout).map_err(|e| NixError {
+        kind: NixErrorKind::EvalOrBuildFailure,
+        command: format!("nix {}", args.join(" ")),
+        exit_code: Some(0),
+        stdout,
+        stderr: e.clone(),
+        summary: e,
+    })
+}
+
+pub fn eval_raw(cwd: &Path, installable: &str) -> Result<String, NixError> {
+    let args = ["eval", "--raw", "--no-update-lock-file", installable];
+    let out = run_nix(cwd, &args)?;
+    let (stdout, _) = check_output(format!("nix {}", args.join(" ")), out)?;
+    Ok(stdout.trim().to_string())
+}
+
+/// Pre-flight check that separates local module / syntax evaluation errors from single-package errors.
+pub fn preflight_target_eval(cwd: &Path, target: &TargetConfig) -> Result<(), NixError> {
+    if let Some(pkgs_root) = target
+        .target_type
+        .pkgs_attr_root(&target.attr, target.pkgs_attr.as_deref())
+    {
+        let probe = format!("{}.hello.drvPath", pkgs_root);
+        let _ = eval_raw(cwd, &probe)?;
+        Ok(())
+    } else {
+        let args = ["flake", "metadata", "--json", "--no-update-lock-file", "."];
+        let out = run_nix(cwd, &args)?;
+        let _ = check_output(format!("nix {}", args.join(" ")), out)?;
+        Ok(())
+    }
+}
+
+/// Evaluates `programs.nfu._internal.spec` on a target if present.
+/// Returns `Ok(None)` if the target does not import a `programs.nfu` module.
+pub fn try_eval_module_spec(cwd: &Path, target: &TargetConfig) -> Result<Option<JsonValue>, NixError> {
+    let Some(spec_attr) = target.target_type.spec_installable(&target.attr) else {
+        return Ok(None);
+    };
+    let args = ["eval", "--json", "--no-update-lock-file", &spec_attr];
+    let out = run_nix(cwd, &args)?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if is_network_error_text(&stderr) {
+        return Err(NixError {
+            kind: NixErrorKind::NetworkInconclusive,
+            command: format!("nix {}", args.join(" ")),
+            exit_code: out.status.code(),
+            stdout,
+            stderr: stderr.clone(),
+            summary: first_meaningful_line(&stderr)
+                .unwrap_or_else(|| "network error while evaluating module spec".to_string()),
+        });
+    }
+    if !out.status.success() {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("does not provide attribute")
+            || lower.contains("attribute 'nfu' missing")
+            || lower.contains("attribute '_internal' missing")
+            || lower.contains("attribute 'programs' missing")
+        {
+            return Ok(None);
+        }
+        return Err(NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix {}", args.join(" ")),
+            exit_code: out.status.code(),
+            stdout,
+            stderr: stderr.clone(),
+            summary: first_meaningful_line(&stderr)
+                .unwrap_or_else(|| "module evaluation failed".to_string()),
+        });
+    }
+    let val = json::parse(&stdout).map_err(|e| NixError {
+        kind: NixErrorKind::EvalOrBuildFailure,
+        command: format!("nix {}", args.join(" ")),
+        exit_code: Some(0),
+        stdout,
+        stderr: e.clone(),
+        summary: e,
+    })?;
+    Ok(Some(val))
+}
+
+/// Discovers managed packages using `programs.nfu._internal.discover` when module is enabled.
+pub fn discover_packages_via_module(
+    cwd: &Path,
+    target: &TargetConfig,
+) -> Result<Vec<ManagedPackage>, NixError> {
+    let installable = format!(".#{}", target.attr);
+    let apply = "cfg: cfg.config.programs.nfu._internal.discover cfg";
+    let val = eval_json(cwd, &installable, Some(apply))?;
+    crate::config::parse_managed_packages(&val).map_err(|e| NixError {
+        kind: NixErrorKind::EvalOrBuildFailure,
+        command: format!("nix eval {} --apply '{}'", installable, apply),
+        exit_code: Some(0),
+        stdout: val.to_compact_string(),
+        stderr: e.clone(),
+        summary: e,
+    })
+}
+
+/// Resolves an explicit package list directly against `<target>.pkgs` (for flakes that
+/// do not import a `programs.nfu` NixOS/Home Manager/Darwin module).
+pub fn resolve_explicit_packages(
+    cwd: &Path,
+    target: &TargetConfig,
+    packages_cfg: &PackagesConfig,
+) -> Result<Vec<ManagedPackage>, NixError> {
+    if packages_cfg.include.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pkgs_root = target
+        .target_type
+        .pkgs_attr_root(&target.attr, target.pkgs_attr.as_deref())
+        .ok_or_else(|| NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: "resolve_explicit_packages".to_string(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: "flake-attr target requires pkgs_attr in nfu.toml".to_string(),
+            summary: "flake-attr target requires pkgs_attr in nfu.toml".to_string(),
+        })?;
+
+    let mut nix_items = Vec::new();
+    let mut sorted = packages_cfg.include.clone();
+    sorted.sort();
+    sorted.dedup();
+    for attr in &sorted {
+        let pol = packages_cfg.policy.get(attr);
+        let check_attr = pol
+            .and_then(|p| p.check_attr.as_deref())
+            .unwrap_or(attr.as_str());
+        let allow_override = match pol.and_then(|p| p.allow_local_build) {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        nix_items.push(format!(
+            "{{ attr = {}; checkAttr = {}; allowOverride = {}; }}",
+            nix_string(attr),
+            nix_string(check_attr),
+            allow_override
+        ));
+    }
+
+    let apply = format!(
+        r#"pkgs:
+let
+  getPath = p: s:
+    builtins.foldl' (c: k: if c != null && builtins.isAttrs c && builtins.hasAttr k c then c.${{k}} else null) s
+      (builtins.filter (x: builtins.isString x && x != "") (builtins.split "\\." p));
+  specs = [ {} ];
+in map (sp:
+  let
+    baseRes = builtins.tryEval (getPath sp.attr pkgs);
+    checkRes = builtins.tryEval (getPath sp.checkAttr pkgs);
+    drvRes = if checkRes.success && checkRes.value != null then builtins.tryEval (builtins.unsafeDiscardStringContext (builtins.toString checkRes.value.drvPath)) else {{ success = false; value = ""; }};
+    evalOk = baseRes.success && baseRes.value != null && checkRes.success && checkRes.value != null && drvRes.success;
+    unfree = if evalOk then ((builtins.tryEval (baseRes.value.meta.unfree or false)).value or false) else false;
+    version = if evalOk then ((builtins.tryEval (baseRes.value.version or "")).value or "") else "";
+    allowLocalBuild = if sp.allowOverride != null then sp.allowOverride else (unfree || (sp.checkAttr != sp.attr));
+  in {{
+    inherit (sp) attr checkAttr;
+    inherit allowLocalBuild evalOk version;
+    drvPath = if evalOk then drvRes.value else "";
+  }}
+) specs"#,
+        nix_items.join(" ")
+    );
+
+    let val = eval_json(cwd, &pkgs_root, Some(&apply))?;
+    crate::config::parse_managed_packages(&val).map_err(|e| NixError {
+        kind: NixErrorKind::EvalOrBuildFailure,
+        command: format!("nix eval {} --apply <explicit>", pkgs_root),
+        exit_code: Some(0),
+        stdout: val.to_compact_string(),
+        stderr: e.clone(),
+        summary: e,
+    })
+}
+
+pub fn dry_run_installables(cwd: &Path, installables: &[String]) -> Result<DryRunPlan, NixError> {
+    if installables.is_empty() {
+        return Ok(DryRunPlan::default());
+    }
+    let mut args = vec![
+        "build",
+        "--dry-run",
+        "--no-update-lock-file",
+        "--log-format",
+        "raw",
+    ];
+    for inst in installables {
+        args.push(inst.as_str());
+    }
+    let out = run_nix(cwd, &args)?;
+    let (_, stderr) = check_output(format!("nix {}", args.join(" ")), out)?;
+    Ok(parse_dry_run_output(&stderr))
+}
+
+pub fn remote_cache_has_closure(
+    cwd: &Path,
+    installable: &str,
+    store_url: &str,
+) -> Result<bool, NixError> {
+    let out_path_attr = format!("{}.outPath", installable);
+    let out_path = eval_raw(cwd, &out_path_attr)?;
+    let args = ["path-info", "--recursive", "--store", store_url, &out_path];
+    let out = run_nix(cwd, &args)?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let combined = format!("{}\n{}", stdout, stderr);
+    if is_network_error_text(&combined) {
+        return Err(NixError {
+            kind: NixErrorKind::NetworkInconclusive,
+            command: format!("nix {}", args.join(" ")),
+            exit_code: out.status.code(),
+            stdout,
+            stderr: stderr.clone(),
+            summary: first_meaningful_line(&stderr)
+                .unwrap_or_else(|| "remote binary cache query failed".to_string()),
+        });
+    }
+    Ok(out.status.success())
+}
+
+pub fn build_no_link(cwd: &Path, installable: &str, prefer_nom: bool) -> Result<(), NixError> {
+    check_interrupted().map_err(|msg| NixError {
+        kind: NixErrorKind::EvalOrBuildFailure,
+        command: format!("nix build --no-link --no-update-lock-file {}", installable),
+        exit_code: None,
+        stdout: String::new(),
+        stderr: msg.clone(),
+        summary: msg,
+    })?;
+
+    let use_nom = prefer_nom && should_use_nom();
+    let (bin, args) = if use_nom {
+        (
+            "nom",
+            vec!["build", "--no-link", "--no-update-lock-file", installable],
+        )
+    } else {
+        (
+            "nix",
+            vec!["build", "--no-link", "--no-update-lock-file", installable],
+        )
+    };
+
+    let out = Command::new(bin)
+        .current_dir(cwd)
+        .args(&args)
+        .output()
+        .map_err(|e| NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("{} {}", bin, args.join(" ")),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: e.to_string(),
+            summary: format!("failed to spawn {}: {}", bin, e),
+        })?;
+    let _ = check_output(format!("{} {}", bin, args.join(" ")), out)?;
+    Ok(())
+}
+
+pub fn flake_check(cwd: &Path) -> Result<(), NixError> {
+    let args = ["flake", "check", "--no-update-lock-file"];
+    let out = run_nix(cwd, &args)?;
+    let _ = check_output(format!("nix {}", args.join(" ")), out)?;
+    Ok(())
+}
+
+pub fn drv_short_names(drvs: &[String], max_items: usize) -> String {
+    let mut names = BTreeSet::new();
+    for drv in drvs {
+        let base = drv.rsplit('/').next().unwrap_or(drv);
+        // Strip 32-char nix store hash + '-' prefix and '.drv' suffix when present.
+        let stripped = if base.len() > 33 && base.as_bytes()[32] == b'-' {
+            &base[33..]
+        } else {
+            base
+        };
+        let clean = stripped.strip_suffix(".drv").unwrap_or(stripped);
+        names.insert(clean.to_string());
+    }
+    let collected: Vec<String> = names.into_iter().take(max_items).collect();
+    collected.join(", ")
+}
+
+fn should_use_nom() -> bool {
+    if env::var_os("NFU_NO_NOM").is_some() {
+        return false;
+    }
+    let tty = unsafe { isatty(1) == 1 };
+    if !tty {
+        return false;
+    }
+    command_in_path("nom")
+}
+
+fn command_in_path(name: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|dir| {
+        let p = dir.join(name);
+        p.is_file()
+    })
+}
+
+fn nix_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '$' => out.push_str("\\$"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dry_run_builds_and_fetches() {
+        let stderr = "\
+these 2 derivations will be built:
+  /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-python3.13-pykeepass-4.2.0.drv
+  /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-qutebrowser-3.7.0.drv
+these 1 paths will be fetched (1.2 MiB download, 5.0 MiB unpacked):
+  /nix/store/cccccccccccccccccccccccccccccccc-foo
+";
+        let plan = parse_dry_run_output(stderr);
+        assert_eq!(plan.will_be_built.len(), 2);
+        assert_eq!(plan.will_be_fetched.len(), 1);
+        assert_eq!(
+            drv_short_names(&plan.will_be_built, 4),
+            "python3.13-pykeepass-4.2.0, qutebrowser-3.7.0"
+        );
+    }
+
+    #[test]
+    fn detects_network_warning_even_on_exit_zero() {
+        let stderr = "warning: unable to download 'https://cache.nixos.org/abc.narinfo': Couldn't resolve host name (6)\nthese 1 derivations will be built:\n  /nix/store/x-qutebrowser.drv\n";
+        assert!(is_network_error_text(stderr));
+    }
+}

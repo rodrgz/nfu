@@ -1,0 +1,193 @@
+nfuPackages:
+{
+  lib,
+  config,
+  pkgs,
+  ...
+}:
+let
+  inherit (lib)
+    mkEnableOption
+    mkOption
+    types
+    ;
+  cfg = config.programs.nfu;
+  discoveryLib = import ../lib/discovery.nix;
+
+  packagePolicySubmodule = types.submodule {
+    options = {
+      allowLocalBuild = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = ''
+          Whether local compilation is permitted when a binary is unavailable.
+          When null, inferred automatically (true for unfree or .fhs packages, false otherwise).
+        '';
+      };
+
+      checkAttr = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Optional attribute path to probe during dry-run/build checks (defaults to the package attribute).
+        '';
+      };
+    };
+  };
+in
+{
+  options.programs.nfu = {
+    enable = mkEnableOption "nfu (Nix Flake Updater) integration and declarative update policy";
+
+    package = mkOption {
+      type = types.package;
+      default = nfuPackages.${pkgs.stdenv.hostPlatform.system}.default;
+      description = "The nfu CLI package to install.";
+    };
+
+    lockFile = mkOption {
+      type = types.nullOr (types.either types.path types.str);
+      default = null;
+      description = "Path to nfu.lock relative to the flake or as a Nix path.";
+    };
+
+    inputs = {
+      primary = mkOption {
+        type = types.str;
+        default = "nixpkgs";
+        description = "Name of the primary nixpkgs flake input.";
+      };
+
+      stable = mkOption {
+        type = types.nullOr types.str;
+        default = "nixpkgs-stable";
+        description = "Optional name of the stable nixpkgs flake input used as first fallback.";
+      };
+    };
+
+    fallback = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable automatic per-package fallback when the primary package cannot be used.";
+      };
+
+      preferBinaryCache = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Query binary caches before allowing local builds on managed packages.";
+      };
+
+      allowStable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Allow falling back to the configured stable nixpkgs input.";
+      };
+
+      allowLastKnownGood = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Allow falling back to the last validated primary nixpkgs revision for a package.";
+      };
+
+      remoteCacheCheck = mkOption {
+        type = types.bool;
+        default = false;
+        description = "When true, also verify transitive closure availability on cache.nixos.org.";
+      };
+    };
+
+    packages = {
+      mode = mkOption {
+        type = types.enum [
+          "explicit"
+          "auto"
+        ];
+        default = "explicit";
+        description = ''
+          How managed packages are selected:
+          - "explicit": manage only packages listed in programs.nfu.packages.include.
+          - "auto": automatically discover independent user applications while excluding
+            system libraries, drivers, desktop/WM components, core shells, and coupled toolchains.
+        '';
+      };
+
+      include = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Packages to manage (required in explicit mode; extra opt-in packages in auto mode).";
+      };
+
+      exclude = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Additional package attribute names excluded from automatic discovery.";
+      };
+
+      policy = mkOption {
+        type = types.attrsOf packagePolicySubmodule;
+        default = { };
+        description = "Optional per-package overrides for allowLocalBuild or checkAttr.";
+      };
+    };
+
+    _internal = {
+      spec = mkOption {
+        type = types.attrs;
+        readOnly = true;
+        internal = true;
+        description = "Machine-readable update policy exported for the nfu CLI.";
+      };
+
+      discover = mkOption {
+        type = types.unspecified;
+        readOnly = true;
+        internal = true;
+        description = "Pure discovery function evaluated by the nfu CLI via nix eval --apply.";
+      };
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    programs.nfu._internal = {
+      spec = {
+        version = 1;
+        enable = cfg.enable;
+        inputs = {
+          inherit (cfg.inputs) primary stable;
+        };
+        fallback = {
+          inherit (cfg.fallback)
+            enable
+            preferBinaryCache
+            allowStable
+            allowLastKnownGood
+            remoteCacheCheck
+            ;
+        };
+        packages = {
+          inherit (cfg.packages) mode include exclude;
+          policy = lib.mapAttrs (_: p: {
+            inherit (p) allowLocalBuild checkAttr;
+          }) cfg.packages.policy;
+        };
+      };
+
+      discover =
+        target:
+        let
+          specialArgs = target._module.specialArgs or { };
+          flakeInputs = specialArgs.inputs or { };
+          primaryInput =
+            if builtins.hasAttr cfg.inputs.primary flakeInputs then flakeInputs.${cfg.inputs.primary} else null;
+        in
+        discoveryLib.discoverFromTarget {
+          inherit target primaryInput;
+          mode = cfg.packages.mode;
+          include = cfg.packages.include;
+          exclude = cfg.packages.exclude;
+          policy = cfg.packages.policy;
+        };
+    };
+  };
+}

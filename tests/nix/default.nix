@@ -1,0 +1,333 @@
+{
+  pkgs,
+  self,
+  nixpkgs,
+  nfuPackage,
+}:
+let
+  inherit (pkgs) lib;
+  nfuLib = self.lib;
+  system = pkgs.stdenv.hostPlatform.system;
+
+  mkCheck =
+    name: assertions:
+    pkgs.runCommand name { } ''
+      set -eu
+      ${lib.concatMapStringsSep "\n" (
+        { condition, message }:
+        ''
+          if ! ${if condition then "true" else "false"}; then
+            echo ${lib.escapeShellArg message} >&2
+            exit 1
+          fi
+        ''
+      ) assertions}
+      touch "$out"
+    '';
+
+  # Synthetic fake nixpkgs directories for offline pure overlay tests.
+  fakeStableSrc = pkgs.writeTextDir "default.nix" ''
+    { localSystem, config ? {} }:
+    {
+      stdenv.hostPlatform.system = localSystem.system;
+      config = config;
+      qutebrowser = {
+        type = "derivation";
+        name = "qutebrowser-stable";
+        version = "3.7.0-stable";
+        allowUnfreeForwarded = config.allowUnfree or false;
+        insecureForwarded = config.permittedInsecurePackages or [];
+      };
+      hello = {
+        type = "derivation";
+        name = "hello-stable";
+      };
+    }
+  '';
+
+  fakeHistoricalSrc = pkgs.writeTextDir "default.nix" ''
+    { localSystem, config ? {} }:
+    {
+      stdenv.hostPlatform.system = localSystem.system;
+      config = config;
+      qutebrowser = {
+        type = "derivation";
+        name = "qutebrowser-lkg-aaaa";
+        version = "3.6.0-lkg";
+      };
+    }
+  '';
+
+  basePrev = {
+    stdenv.hostPlatform.system = system;
+    config = {
+      allowUnfree = true;
+      permittedInsecurePackages = [ "qutebrowser-3.7.0" ];
+    };
+    qutebrowser = {
+      type = "derivation";
+      name = "qutebrowser-primary";
+    };
+    hello = {
+      type = "derivation";
+      name = "hello-primary";
+    };
+  };
+
+  emptyOverlay = nfuLib.mkOverlay {
+    inputs = { };
+    lockFile = nfuLib.emptyLock;
+  };
+
+  stableLock = {
+    version = 1;
+    overrides.qutebrowser = {
+      source = "input";
+      input = "nixpkgs-stable";
+      reason = "cache-miss";
+    };
+  };
+
+  stableOverlay = nfuLib.mkOverlay {
+    inputs.nixpkgs-stable = fakeStableSrc;
+    lockFile = stableLock;
+  };
+  stableApplied = stableOverlay basePrev basePrev;
+
+  lkgLock = {
+    version = 1;
+    overrides.qutebrowser = {
+      source = "last-known-good";
+      locked = {
+        type = "github";
+        owner = "nixos";
+        repo = "nixpkgs";
+        rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        narHash = "sha256-test-hash-aaaa=";
+      };
+      reason = "build-failure";
+    };
+  };
+
+  lkgOverlay = nfuLib.mkOverlay {
+    inputs = { };
+    lockFile = lkgLock;
+    fetchTree =
+      locked:
+      if locked.rev == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" then
+        fakeHistoricalSrc
+      else
+        throw "unexpected rev";
+  };
+  lkgApplied = lkgOverlay basePrev basePrev;
+
+  multiTargetLock = {
+    version = 1;
+    overrides = { };
+    targets.lambda.overrides.qutebrowser = {
+      source = "input";
+      input = "nixpkgs-stable";
+      reason = "cache-miss";
+    };
+  };
+  multiTargetLambda =
+    (nfuLib.mkOverlay {
+      inputs.nixpkgs-stable = fakeStableSrc;
+      lockFile = multiTargetLock;
+      target = "lambda";
+    })
+      basePrev
+      basePrev;
+  multiTargetOther =
+    (nfuLib.mkOverlay {
+      inputs.nixpkgs-stable = fakeStableSrc;
+      lockFile = multiTargetLock;
+      target = "server";
+    })
+      basePrev
+      basePrev;
+
+  # Evaluate a minimal NixOS module importing nfu.nixosModules.default.
+  evalNixosModule = lib.evalModules {
+    modules = [
+      (
+        { lib, ... }:
+        {
+          options = {
+            environment.systemPackages = lib.mkOption {
+              type = lib.types.listOf lib.types.package;
+              default = [ ];
+            };
+            nixpkgs.overlays = lib.mkOption {
+              type = lib.types.listOf lib.types.unspecified;
+              default = [ ];
+            };
+            assertions = lib.mkOption {
+              type = lib.types.listOf lib.types.attrs;
+              default = [ ];
+            };
+          };
+          config._module.args.pkgs = pkgs;
+        }
+      )
+      self.nixosModules.default
+      {
+        programs.nfu = {
+          enable = true;
+          inputs = {
+            primary = "nixpkgs";
+            stable = "nixpkgs-stable";
+          };
+          packages = {
+            mode = "explicit";
+            include = [ "hello" ];
+          };
+        };
+      }
+    ];
+  };
+
+  # Evaluate a minimal Home Manager module importing nfu.homeManagerModules.default.
+  evalHomeModule = lib.evalModules {
+    modules = [
+      (
+        { lib, ... }:
+        {
+          options.home.packages = lib.mkOption {
+            type = lib.types.listOf lib.types.package;
+            default = [ ];
+          };
+          config._module.args.pkgs = pkgs;
+        }
+      )
+      self.homeManagerModules.default
+      {
+        programs.nfu = {
+          enable = true;
+          packages = {
+            mode = "explicit";
+            include = [ "hello" ];
+          };
+        };
+      }
+    ];
+  };
+
+  explicitDiscovered = nfuLib.discoverExplicit {
+    inherit pkgs;
+    include = [ "hello" ];
+  };
+in
+{
+  nfu-lib-lock = mkCheck "nfu-lib-lock" [
+    {
+      condition = (nfuLib.readLock nfuLib.emptyLock).version == 1;
+      message = "emptyLock must parse as version 1";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 2;
+            overrides = { };
+          }
+        )).success;
+      message = "unsupported nfu.lock version must fail evaluation";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 1;
+            overrides.foo = {
+              source = "last-known-good";
+              locked = {
+                type = "github";
+                owner = "nixos";
+                repo = "nixpkgs";
+                rev = "abc";
+              };
+            };
+          }
+        )).success;
+      message = "last-known-good override without narHash must fail pure evaluation validation";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 1;
+            overrides.foo = {
+              source = "invalid-source";
+            };
+          }
+        )).success;
+      message = "unsupported override source must fail validation";
+    }
+  ];
+
+  nfu-lib-overlay = mkCheck "nfu-lib-overlay" [
+    {
+      condition = emptyOverlay basePrev basePrev == { };
+      message = "empty nfu.lock overlay must return empty attrset without evaluating inputs";
+    }
+    {
+      condition =
+        stableApplied.qutebrowser.name == "qutebrowser-stable"
+        && stableApplied.qutebrowser.allowUnfreeForwarded == true
+        && stableApplied.qutebrowser.insecureForwarded == [ "qutebrowser-3.7.0" ]
+        && !(builtins.hasAttr "hello" stableApplied);
+      message = "input override must substitute only the overridden package and forward nixpkgs config";
+    }
+    {
+      condition = lkgApplied.qutebrowser.name == "qutebrowser-lkg-aaaa";
+      message = "last-known-good override must resolve package via fetchTree locked revision";
+    }
+    {
+      condition = multiTargetLambda.qutebrowser.name == "qutebrowser-stable" && multiTargetOther == { };
+      message = "target-scoped overrides must apply only to the matching target";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.mkOverlay {
+            inputs.nixpkgs-stable = fakeStableSrc;
+            lockFile = stableLock;
+            exclude = [ "qutebrowser" ];
+          }
+        )).success;
+      message = "mkOverlay must reject overrides targeting excluded packages";
+    }
+  ];
+
+  nfu-modules-and-discovery = mkCheck "nfu-modules-and-discovery" [
+    {
+      condition =
+        evalNixosModule.config.programs.nfu._internal.spec.inputs.primary == "nixpkgs"
+        && evalNixosModule.config.programs.nfu._internal.spec.packages.include == [ "hello" ]
+        && builtins.elem nfuPackage evalNixosModule.config.environment.systemPackages;
+      message = "nixosModules.default must export _internal.spec and install nfu package";
+    }
+    {
+      condition =
+        evalHomeModule.config.programs.nfu._internal.spec.enable == true
+        && builtins.elem nfuPackage evalHomeModule.config.home.packages;
+      message = "homeManagerModules.default must export _internal.spec and install nfu in home.packages";
+    }
+    {
+      condition =
+        builtins.length explicitDiscovered == 1
+        && (builtins.head explicitDiscovered).attr == "hello"
+        && (builtins.head explicitDiscovered).evalOk == true
+        && (builtins.head explicitDiscovered).allowLocalBuild == false;
+      message = "discoverExplicit must resolve hello with evalOk=true and allowLocalBuild=false";
+    }
+  ];
+
+  nfu-cli-smoke = pkgs.runCommand "nfu-cli-smoke" { } ''
+    set -eu
+    "${nfuPackage}/bin/nfu" --version | grep -q "nfu 0.1.0"
+    "${nfuPackage}/bin/nfu" --help | grep -q "rollback"
+    touch "$out"
+  '';
+}

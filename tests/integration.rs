@@ -1,0 +1,647 @@
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TestHarness {
+    root: PathBuf,
+    repo_dir: PathBuf,
+    bin_dir: PathBuf,
+    state_dir: PathBuf,
+}
+
+impl TestHarness {
+    fn new(name: &str) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "nfu-inttest-{}-{}-{}",
+            name,
+            std::process::id(),
+            id
+        ));
+        if root.exists() {
+            let _ = fs::remove_dir_all(&root);
+        }
+        let repo_dir = root.join("repo");
+        let bin_dir = root.join("fake-bin");
+        let state_dir = root.join("fake-state");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let harness = Self {
+            root,
+            repo_dir,
+            bin_dir,
+            state_dir,
+        };
+        harness.install_fake_nix();
+        harness.init_git_repo();
+        harness
+    }
+
+    fn init_git_repo(&self) {
+        self.git(&["init", "-b", "main"]);
+        self.git(&["config", "user.name", "Test User"]);
+        self.git(&["config", "user.email", "test@example.com"]);
+        fs::write(self.repo_dir.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        fs::write(
+            self.repo_dir.join("flake.lock"),
+            make_flake_lock("rev-init", "sha256-init=", "other-init"),
+        )
+        .unwrap();
+        fs::write(
+            self.repo_dir.join("nfu.lock"),
+            "{\n  \"overrides\": {},\n  \"version\": 1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            self.repo_dir.join("nfu.toml"),
+            r#"version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+stable = "nixpkgs-stable"
+
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+checks = true
+
+[fallback]
+enable = true
+prefer_binary_cache = true
+allow_stable = true
+allow_last_known_good = true
+
+[packages]
+mode = "explicit"
+include = ["qutebrowser"]
+"#,
+        )
+        .unwrap();
+        self.git(&["add", "flake.nix", "flake.lock", "nfu.lock", "nfu.toml"]);
+        self.git(&["commit", "-m", "chore: initial fixture"]);
+    }
+
+    fn install_fake_nix(&self) {
+        // Pure POSIX shell + standard utilities fake `nix` controlled by files in `state_dir`.
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+STATE_DIR="{state_dir}"
+
+# Read current repo's nixpkgs rev and qutebrowser override from $PWD
+cur_rev() {{
+  grep -A6 '"nixpkgs_3"' flake.lock 2>/dev/null | sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' | head -n 1 || true
+}}
+
+qb_override_source() {{
+  if [ ! -f nfu.lock ]; then echo "primary"; return; fi
+  if grep -q '"source": "input"' nfu.lock; then
+    echo "stable"
+  elif grep -q '"source": "last-known-good"' nfu.lock; then
+    rev=$(sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' nfu.lock | head -n 1)
+    echo "lkg:$rev"
+  else
+    echo "primary"
+  fi
+}}
+
+read_flag() {{
+  if [ -f "$STATE_DIR/$1" ]; then cat "$STATE_DIR/$1"; else echo "${{2:-}}"; fi
+}}
+
+sub="${{1:-}}"
+shift || true
+
+case "$sub" in
+  flake)
+    sub2="${{1:-}}"
+    shift || true
+    case "$sub2" in
+      show)
+        printf '{{"nixosConfigurations":{{"lambda":{{}}}}}}\n'
+        exit 0
+        ;;
+      update)
+        next_lock="$STATE_DIR/next-flake.lock"
+        if [ -f "$next_lock" ]; then
+          cp "$next_lock" flake.lock
+        fi
+        exit 0
+        ;;
+      check)
+        rev="$(cur_rev)"
+        src="$(qb_override_source)"
+        if [ "$(read_flag fail-check-rev)" = "$rev" ] && [ "$src" = "primary" ]; then
+          echo "error: flake check failed on $rev" >&2
+          exit 1
+        fi
+        exit 0
+        ;;
+      metadata)
+        printf '{{"path":"."}}\n'
+        exit 0
+        ;;
+    esac
+    ;;
+  eval)
+    all_args="$*"
+    if echo "$all_args" | grep -q "hello.drvPath"; then
+      if [ "$(read_flag fail-local-module)" = "1" ]; then
+        echo "error: syntax error, unexpected '}}', at hosts/lambda/default.nix:12:1" >&2
+        exit 1
+      fi
+      printf '/nix/store/00000000000000000000000000000000-hello.drv\n'
+      exit 0
+    fi
+    if echo "$all_args" | grep -q "_internal.spec"; then
+      echo "error: flake does not provide attribute 'config.programs.nfu._internal.spec'" >&2
+      exit 1
+    fi
+    if echo "$all_args" | grep -q "nixosConfigurations.lambda.pkgs"; then
+      rev="$(cur_rev)"
+      printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev"
+      exit 0
+    fi
+    ;;
+  build)
+    all_args="$*"
+    rev="$(cur_rev)"
+    src="$(qb_override_source)"
+    if echo "$all_args" | grep -q -- "--dry-run"; then
+      if [ "$(read_flag network-error)" = "1" ]; then
+        echo "warning: unable to download 'https://cache.nixos.org/abc.narinfo': Couldn't resolve host name (6)" >&2
+        echo "these 1 derivations will be built:" >&2
+        echo "  /nix/store/11111111111111111111111111111111-qutebrowser-$rev.drv" >&2
+        exit 0
+      fi
+      # Check scenario table by rev + src
+      rule_key="$rev:$src"
+      rule="$(read_flag "rule-$rule_key" "ok")"
+      if [ "$rule" = "cache-miss" ]; then
+        echo "these 2 derivations will be built:" >&2
+        echo "  /nix/store/22222222222222222222222222222222-python3.13-pykeepass-4.2.0.drv" >&2
+        echo "  /nix/store/11111111111111111111111111111111-qutebrowser-$rev.drv" >&2
+        exit 0
+      elif [ "$rule" = "eval-fail" ]; then
+        echo "error: package qutebrowser is marked as broken" >&2
+        exit 1
+      else
+        echo "these 1 paths will be fetched (2.0 MiB download, 8.0 MiB unpacked):" >&2
+        echo "  /nix/store/33333333333333333333333333333333-qutebrowser" >&2
+        exit 0
+      fi
+    else
+      # Actual full or package build
+      rule_key="$rev:$src"
+      rule="$(read_flag "build-$rule_key" "ok")"
+      if [ "$rule" = "fail" ]; then
+        echo "error: build failed for $rule_key" >&2
+        exit 1
+      fi
+      exit 0
+    fi
+    ;;
+esac
+
+echo "fake nix: unhandled args: $sub $*" >&2
+exit 1
+"#,
+            state_dir = self.state_dir.display()
+        );
+        let nix_path = self.bin_dir.join("nix");
+        fs::write(&nix_path, script).unwrap();
+        let mut perms = fs::metadata(&nix_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&nix_path, perms).unwrap();
+    }
+
+    fn set_state(&self, name: &str, value: &str) {
+        fs::write(self.state_dir.join(name), value).unwrap();
+    }
+
+    fn clear_state(&self, name: &str) {
+        let _ = fs::remove_file(self.state_dir.join(name));
+    }
+
+    fn set_next_flake_lock(&self, rev: &str, nar_hash: &str, other_rev: &str) {
+        self.set_state(
+            "next-flake.lock",
+            &make_flake_lock(rev, nar_hash, other_rev),
+        );
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(&self.repo_dir)
+            .args(args)
+            .output()
+            .expect("git exec");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn run_nfu(&self, args: &[&str]) -> Output {
+        let bin = env!("CARGO_BIN_EXE_nfu");
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", self.bin_dir.display(), old_path);
+        Command::new(bin)
+            .current_dir(&self.repo_dir)
+            .env("PATH", new_path)
+            .env("NFU_NO_NOM", "1")
+            .args(args)
+            .output()
+            .expect("run nfu")
+    }
+
+    fn read_nfu_lock(&self) -> String {
+        fs::read_to_string(self.repo_dir.join("nfu.lock")).unwrap()
+    }
+
+    fn read_flake_lock(&self) -> String {
+        fs::read_to_string(self.repo_dir.join("flake.lock")).unwrap()
+    }
+
+    fn validated_ref(&self) -> Option<String> {
+        let out = Command::new("git")
+            .current_dir(&self.repo_dir)
+            .args(["rev-parse", "--verify", "refs/nfu/validated/lambda"])
+            .output()
+            .unwrap();
+        if out.status.success() {
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn make_flake_lock(nixpkgs_rev: &str, nar_hash: &str, other_rev: &str) -> String {
+    format!(
+        r#"{{
+  "nodes": {{
+    "child_other": {{
+      "locked": {{
+        "narHash": "sha256-child-{other_rev}=",
+        "owner": "example",
+        "repo": "child",
+        "rev": "child-{other_rev}",
+        "type": "github"
+      }}
+    }},
+    "nixpkgs-stable": {{
+      "locked": {{
+        "narHash": "sha256-stable-hash=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "stable-rev-2611",
+        "type": "github"
+      }}
+    }},
+    "nixpkgs_3": {{
+      "locked": {{
+        "narHash": "{nar_hash}",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "{nixpkgs_rev}",
+        "type": "github"
+      }}
+    }},
+    "other": {{
+      "inputs": {{
+        "child": "child_other"
+      }},
+      "locked": {{
+        "narHash": "sha256-{other_rev}=",
+        "owner": "example",
+        "repo": "other",
+        "rev": "{other_rev}",
+        "type": "github"
+      }}
+    }},
+    "root": {{
+      "inputs": {{
+        "nixpkgs": "nixpkgs_3",
+        "nixpkgs-stable": "nixpkgs-stable",
+        "other": "other"
+      }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}
+"#,
+        nixpkgs_rev = nixpkgs_rev,
+        nar_hash = nar_hash,
+        other_rev = other_rev
+    )
+}
+
+#[test]
+fn lifecycle_a_b_c_d_e_and_result_preservation() {
+    let h = TestHarness::new("lifecycle");
+    // Create a result symlink in repo root to verify --no-link preserves it.
+    let result_link = h.repo_dir.join("result");
+    symlink("/nix/store/original-result-target", &result_link).unwrap();
+
+    // Attempt A: primary passes -> Lock A, no overrides, baseline confirmed + commit A validated.
+    h.set_next_flake_lock("rev-A", "sha256-hash-A=", "other-A");
+    let out_a = h.run_nfu(&["update"]);
+    assert!(
+        out_a.status.success(),
+        "Attempt A failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-A\""));
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    let commit_a = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(h.validated_ref().as_deref(), Some(commit_a.as_str()));
+
+    // Attempt B: primary cache-miss, stable passes -> Lock B + stable override.
+    h.set_next_flake_lock("rev-B", "sha256-hash-B=", "other-B");
+    h.set_state("rule-rev-B:primary", "cache-miss");
+    let out_b = h.run_nfu(&["update"]);
+    assert!(
+        out_b.status.success(),
+        "Attempt B failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-B\""));
+    assert!(h.read_nfu_lock().contains("\"input\": \"nixpkgs-stable\""));
+    let status_b = h.run_nfu(&["status"]);
+    let status_b_out = String::from_utf8_lossy(&status_b.stdout);
+    assert!(status_b_out.contains("qutebrowser"));
+    assert!(status_b_out.contains("stable"));
+    assert!(status_b_out.contains("1 active override"));
+
+    // Attempt C: primary & stable both cache-miss, last-known-good rev-A (NOT rev-B!) passes.
+    h.set_next_flake_lock("rev-C", "sha256-hash-C=", "other-C");
+    h.set_state("rule-rev-C:primary", "cache-miss");
+    h.set_state("rule-rev-C:stable", "cache-miss");
+    let out_c = h.run_nfu(&["update"]);
+    assert!(
+        out_c.status.success(),
+        "Attempt C failed: {}",
+        String::from_utf8_lossy(&out_c.stderr)
+    );
+    let stdout_c = String::from_utf8_lossy(&out_c.stdout);
+    assert!(stdout_c.contains("[switched] qutebrowser"));
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-C\""));
+    let lock_c = h.read_nfu_lock();
+    assert!(lock_c.contains("\"source\": \"last-known-good\""));
+    assert!(lock_c.contains("\"rev\": \"rev-A\""));
+    assert!(lock_c.contains("\"narHash\": \"sha256-hash-A=\""));
+    let commit_c = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    // Attempt D: all 3 origins fail -> error, diagnostic preserved, repo remains at C!
+    h.set_next_flake_lock("rev-D", "sha256-hash-D=", "other-D");
+    h.set_state("rule-rev-D:primary", "cache-miss");
+    h.set_state("rule-rev-D:stable", "cache-miss");
+    h.set_state("rule-rev-D:lkg:rev-A", "cache-miss");
+    let out_d = h.run_nfu(&["update"]);
+    assert!(!out_d.status.success(), "Attempt D should fail");
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-C\""));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), commit_c);
+    assert_eq!(h.validated_ref().as_deref(), Some(commit_c.as_str()));
+    assert!(h.repo_dir.join(".git/nfu/last-failure.log").exists());
+
+    // Attempt E: primary works again -> Lock E, override removed automatically!
+    h.set_next_flake_lock("rev-E", "sha256-hash-E=", "other-E");
+    let out_e = h.run_nfu(&["update"]);
+    assert!(
+        out_e.status.success(),
+        "Attempt E failed: {}",
+        String::from_utf8_lossy(&out_e.stderr)
+    );
+    let stdout_e = String::from_utf8_lossy(&out_e.stdout);
+    assert!(stdout_e.contains("[removed] qutebrowser"));
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-E\""));
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+
+    // Verify `result` symlink was never replaced or removed.
+    assert_eq!(
+        fs::read_link(&result_link).unwrap(),
+        PathBuf::from("/nix/store/original-result-target")
+    );
+}
+
+#[test]
+fn unchanged_lock_removes_override_when_cache_catches_up() {
+    let h = TestHarness::new("unchanged-lock");
+    h.set_next_flake_lock("rev-B", "sha256-hash-B=", "other-B");
+    h.set_state("rule-rev-B:primary", "cache-miss");
+    let out1 = h.run_nfu(&["update"]);
+    assert!(out1.status.success());
+    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+
+    // Now cache catches up for rev-B while flake.lock stays identical!
+    h.clear_state("rule-rev-B:primary");
+    let out2 = h.run_nfu(&["update"]);
+    assert!(
+        out2.status.success(),
+        "update with unchanged lock failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    let subject = h.git(&["log", "-1", "--format=%s"]).trim().to_string();
+    assert_eq!(subject, "chore(flake): update nfu overrides");
+}
+
+#[test]
+fn plan_is_strictly_read_only() {
+    let h = TestHarness::new("plan");
+    let head_before = h.git(&["rev-parse", "HEAD"]);
+    h.set_next_flake_lock("rev-P", "sha256-hash-P=", "other-P");
+    h.set_state("rule-rev-P:primary", "cache-miss");
+
+    let out = h.run_nfu(&["plan"]);
+    assert!(
+        out.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[opened] qutebrowser"));
+    assert!(stdout.contains("nixpkgs"));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]), head_before);
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    assert!(h.validated_ref().is_none());
+}
+
+#[test]
+fn retry_handles_external_lock_and_discovers_recovery_without_history() {
+    let h = TestHarness::new("retry");
+    // Simulate external `nix flake update` that broke both primary and stable, with no validated ref yet.
+    fs::write(
+        h.repo_dir.join("flake.lock"),
+        make_flake_lock("rev-broken", "sha256-broken=", "other-broken"),
+    )
+    .unwrap();
+    fs::write(h.repo_dir.join("notes.txt"), "local-work\n").unwrap();
+    h.set_state("rule-rev-broken:primary", "cache-miss");
+    h.set_state("rule-rev-broken:stable", "cache-miss");
+
+    let out = h.run_nfu(&["retry"]);
+    assert!(!out.status.success(), "retry should fail when all origins fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Verified recovery baseline found"));
+    assert!(stderr.contains("git worktree add --detach"));
+    // Edited lock and local files remain completely intact.
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-broken\""));
+    assert_eq!(
+        fs::read_to_string(h.repo_dir.join("notes.txt")).unwrap(),
+        "local-work\n"
+    );
+    // And HEAD (rev-init) was tested and recorded as validated!
+    let head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(h.validated_ref().as_deref(), Some(head.as_str()));
+
+    // Now stable starts working for rev-broken -> retry promotes stable override without fetching.
+    h.clear_state("rule-rev-broken:stable");
+    let out2 = h.run_nfu(&["retry"]);
+    assert!(
+        out2.status.success(),
+        "retry should succeed once stable works: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(h.read_nfu_lock().contains("\"input\": \"nixpkgs-stable\""));
+}
+
+#[test]
+fn network_error_and_local_module_error_abort_without_fallback() {
+    let h = TestHarness::new("errors");
+    h.set_next_flake_lock("rev-N", "sha256-hash-N=", "other-N");
+
+    // 1. Network warning on exit 0 must abort as inconclusive, never switching to stable.
+    h.set_state("network-error", "1");
+    let out_net = h.run_nfu(&["update"]);
+    assert!(!out_net.status.success());
+    let err_net = String::from_utf8_lossy(&out_net.stderr);
+    assert!(err_net.to_ascii_lowercase().contains("network"));
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    h.clear_state("network-error");
+
+    // 2. Local module syntax error must abort immediately without blaming any package.
+    h.set_state("fail-local-module", "1");
+    let out_mod = h.run_nfu(&["update"]);
+    assert!(!out_mod.status.success());
+    let err_mod = String::from_utf8_lossy(&out_mod.stderr);
+    assert!(err_mod.to_ascii_lowercase().contains("local module"));
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
+}
+
+#[test]
+fn no_commit_and_rollback_handle_both_locks_and_single_input() {
+    let h = TestHarness::new("rollback");
+    // 1. --no-commit does not commit and does not advance validated ref.
+    h.set_next_flake_lock("rev-NC", "sha256-hash-NC=", "other-NC");
+    h.set_state("rule-rev-NC:primary", "cache-miss");
+    let out_nc = h.run_nfu(&["update", "--no-commit"]);
+    assert!(
+        out_nc.status.success(),
+        "update --no-commit failed: {}",
+        String::from_utf8_lossy(&out_nc.stderr)
+    );
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
+    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+    // Rollback uncommitted changes restores both files together.
+    let out_rb_u = h.run_nfu(&["rollback", "--all"]);
+    assert!(out_rb_u.status.success());
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+
+    // 2. Committed update -> rollback --input other keeps nixpkgs + nfu.lock while reverting other + child_other.
+    let out_c = h.run_nfu(&["update"]);
+    assert!(out_c.status.success());
+    let out_rb_one = h.run_nfu(&["rollback", "--input", "other"]);
+    assert!(
+        out_rb_one.status.success(),
+        "rollback --input other failed: {}",
+        String::from_utf8_lossy(&out_rb_one.stderr)
+    );
+    let lock_after_one = h.read_flake_lock();
+    assert!(lock_after_one.contains("\"rev\": \"rev-NC\""));
+    assert!(lock_after_one.contains("\"rev\": \"other-init\""));
+    assert!(lock_after_one.contains("\"rev\": \"child-other-init\""));
+    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+
+    // 3. Committed update -> rollback --all reverts both flake.lock and nfu.lock in one commit.
+    h.set_next_flake_lock("rev-R2", "sha256-hash-R2=", "other-R2");
+    let out_r2 = h.run_nfu(&["update"]);
+    assert!(out_r2.status.success());
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    let out_rb_all = h.run_nfu(&["rollback", "--all"]);
+    assert!(out_rb_all.status.success());
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
+    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+
+    // 4. rollback --to-validated reports safe recovery commands.
+    let out_tv = h.run_nfu(&["rollback", "--to-validated"]);
+    assert!(out_tv.status.success());
+    assert!(String::from_utf8_lossy(&out_tv.stdout).contains("git worktree add --detach"));
+}
+
+#[test]
+fn init_scaffolds_nfu_toml_and_nfu_lock() {
+    let h = TestHarness::new("init");
+    fs::remove_file(h.repo_dir.join("nfu.toml")).unwrap();
+    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
+    let out = h.run_nfu(&["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(Path::new(&h.repo_dir.join("nfu.toml")).exists());
+    assert!(Path::new(&h.repo_dir.join("nfu.lock")).exists());
+    let toml = fs::read_to_string(h.repo_dir.join("nfu.toml")).unwrap();
+    assert!(toml.contains("[targets.\"lambda\"]"));
+    assert!(toml.contains("primary = \"nixpkgs\""));
+    assert!(toml.contains("stable = \"nixpkgs-stable\""));
+}
+
+#[test]
+fn toctou_aborts_if_base_repo_changes_during_validation() {
+    let h = TestHarness::new("toctou");
+    // Seed a validated ref first so bootstrap doesn't trigger the hook prematurely.
+    let head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    h.git(&["update-ref", "refs/nfu/validated/lambda", &head]);
+
+    // Replace fake nix with one that mutates the main repo's flake.lock mid-build to simulate concurrent edits.
+    let nix_path = h.bin_dir.join("nix");
+    let orig = fs::read_to_string(&nix_path).unwrap();
+    let hook = format!(
+        "      # Actual full or package build\n      if echo \"$all_args\" | grep -q \"toplevel\"; then\n        printf 'concurrent-edit\\n' >> \"{}/flake.lock\"\n      fi\n",
+        h.repo_dir.display()
+    );
+    let patched = orig.replace("      # Actual full or package build\n", &hook);
+    fs::write(&nix_path, patched).unwrap();
+
+    h.set_next_flake_lock("rev-T", "sha256-hash-T=", "other-T");
+    let out = h.run_nfu(&["update"]);
+    assert!(!out.status.success(), "TOCTOU check should abort promotion");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("changed concurrently"));
+    // Concurrent edit in main repo was NOT overwritten!
+    assert!(h.read_flake_lock().contains("concurrent-edit"));
+    assert_eq!(h.validated_ref().as_deref(), Some(head.as_str()));
+}
