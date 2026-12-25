@@ -734,10 +734,51 @@ fn query_batch_path_info(
     Ok((found, refs))
 }
 
+pub fn resolve_build_invocation(
+    build_command: Option<&[String]>,
+    installable: &str,
+    stream_output: bool,
+) -> (String, Vec<String>) {
+    // Only delegate to a user-configured build wrapper when streaming live
+    // verbose output; captured runs always invoke `nix` directly so stderr
+    // error classification remains deterministic.
+    if stream_output {
+        if let Some(template) = build_command {
+            if let Some((bin, rest)) = template.split_first() {
+                let mut replaced = false;
+                let mut args: Vec<String> = rest
+                    .iter()
+                    .map(|arg| {
+                        if arg.contains("{target}") {
+                            replaced = true;
+                            arg.replace("{target}", installable)
+                        } else {
+                            arg.clone()
+                        }
+                    })
+                    .collect();
+                if !replaced {
+                    args.push(installable.to_string());
+                }
+                return (bin.clone(), args);
+            }
+        }
+    }
+    (
+        "nix".to_string(),
+        vec![
+            "build".to_string(),
+            "--no-link".to_string(),
+            "--no-update-lock-file".to_string(),
+            installable.to_string(),
+        ],
+    )
+}
+
 pub fn build_no_link(
     cwd: &Path,
     installable: &str,
-    build_command: Option<&str>,
+    build_command: Option<&[String]>,
     stream_output: bool,
 ) -> Result<(), NixError> {
     check_interrupted().map_err(|msg| NixError {
@@ -749,20 +790,12 @@ pub fn build_no_link(
         summary: msg,
     })?;
 
-    // Only delegate to a user-configured build wrapper when streaming live
-    // verbose output; captured runs always invoke `nix` directly so stderr
-    // error classification remains deterministic.
-    let bin = if stream_output {
-        build_command.unwrap_or("nix")
-    } else {
-        "nix"
-    };
-    let args = vec!["build", "--no-link", "--no-update-lock-file", installable];
+    let (bin, args) = resolve_build_invocation(build_command, installable, stream_output);
     let cmd_desc = format!("{} {}", bin, args.join(" "));
 
     if stream_output {
         eprintln!("[nfu] $ {}", cmd_desc);
-        let status = Command::new(bin)
+        let status = Command::new(&bin)
             .current_dir(cwd)
             .args(&args)
             .stdin(Stdio::inherit())
@@ -791,7 +824,7 @@ pub fn build_no_link(
         return Ok(());
     }
 
-    let out = Command::new(bin)
+    let out = Command::new(&bin)
         .current_dir(cwd)
         .args(&args)
         .output()
@@ -943,5 +976,28 @@ these 1 paths will be fetched (1.2 MiB download, 5.0 MiB unpacked):
         assert!(!is_trivial_local_drv_content(
             r#"Derive([],[],[],"x86_64-linux","/bin/sh",[], [("name","television-0.15.9")])"#
         ));
+    }
+
+    #[test]
+    fn resolves_custom_build_command_templates() {
+        let target = ".#nixosConfigurations.lambda.config.system.build.toplevel";
+        let tpl = vec![
+            "my-builder".to_string(),
+            "--ref={target}".to_string(),
+            "--no-link".to_string(),
+        ];
+        let (bin, args) = resolve_build_invocation(Some(&tpl), target, true);
+        assert_eq!(bin, "my-builder");
+        assert_eq!(args, vec![format!("--ref={}", target), "--no-link".to_string()]);
+
+        // Captured runs always use standard `nix`.
+        let (cap_bin, _) = resolve_build_invocation(Some(&tpl), target, false);
+        assert_eq!(cap_bin, "nix");
+
+        // Templates omitting `{target}` append it automatically.
+        let no_ph = vec!["wrapper".to_string(), "--verbose".to_string()];
+        let (b2, a2) = resolve_build_invocation(Some(&no_ph), target, true);
+        assert_eq!(b2, "wrapper");
+        assert_eq!(a2, vec!["--verbose".to_string(), target.to_string()]);
     }
 }

@@ -1706,7 +1706,7 @@ fn probe_baseline_packages_in_candidate(
 fn run_full_validation(
     wt: &WorktreeGuard,
     target: &TargetConfig,
-    build_command: Option<&str>,
+    build_command: Option<&[String]>,
     verbose: bool,
 ) -> Result<(), NixError> {
     if target.checks {

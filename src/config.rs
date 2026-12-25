@@ -179,7 +179,7 @@ pub struct TargetConfig {
 pub struct RepoConfig {
     pub version: i64,
     pub lock_file: String,
-    pub build_command: Option<String>,
+    pub build_command: Option<Vec<String>>,
     pub inputs: InputsConfig,
     pub fallback: FallbackConfig,
     pub packages: PackagesConfig,
@@ -191,7 +191,7 @@ pub struct RepoConfig {
 #[derive(Debug, Clone)]
 pub struct EffectivePolicy {
     pub from_nix_module: bool,
-    pub build_command: Option<String>,
+    pub build_command: Option<Vec<String>>,
     pub inputs: InputsConfig,
     pub fallback: FallbackConfig,
     pub packages: PackagesConfig,
@@ -231,11 +231,10 @@ impl RepoConfig {
             .and_then(|v| v.as_str())
             .unwrap_or("nfu.lock")
             .to_string();
-        let build_command = root
-            .get("build_command")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+        let build_command = match root.get("build_command") {
+            None => None,
+            Some(val) => parse_toml_build_command(val)?,
+        };
 
         let mut inputs = InputsConfig::default();
         if let Some(tbl) = root.get("inputs").and_then(|v| v.as_table()) {
@@ -403,12 +402,10 @@ impl EffectivePolicy {
         let obj = spec
             .as_object()
             .ok_or_else(|| "programs.nfu._internal.spec must be a JSON object".to_string())?;
-        let build_command = obj
-            .get("buildCommand")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .or_else(|| base.build_command.clone());
+        let build_command = match obj.get("buildCommand") {
+            Some(v) if !matches!(v, JsonValue::Null) => parse_json_build_command(v)?,
+            _ => base.build_command.clone(),
+        };
         let mut inputs = base.inputs.clone();
         if let Some(in_obj) = obj.get("inputs").and_then(|v| v.as_object()) {
             if let Some(p) = in_obj.get("primary").and_then(|v| v.as_str()) {
@@ -549,4 +546,61 @@ fn toml_string_vec(arr: &[TomlValue], field: &str) -> Result<Vec<String>, String
         out.push(s.to_string());
     }
     Ok(out)
+}
+
+fn expand_binary_shorthand(bin: &str) -> Vec<String> {
+    vec![
+        bin.to_string(),
+        "build".to_string(),
+        "--no-link".to_string(),
+        "--no-update-lock-file".to_string(),
+        "{target}".to_string(),
+    ]
+}
+
+fn parse_toml_build_command(val: &TomlValue) -> Result<Option<Vec<String>>, String> {
+    match val {
+        TomlValue::String(s) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(expand_binary_shorthand(s.trim())))
+            }
+        }
+        TomlValue::Array(arr) => {
+            let argv = toml_string_vec(arr, "build_command")?;
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                return Err("nfu.toml: build_command array must contain a non-empty executable".to_string());
+            }
+            Ok(Some(argv))
+        }
+        _ => Err("nfu.toml: build_command must be a string or an array of strings".to_string()),
+    }
+}
+
+fn parse_json_build_command(val: &JsonValue) -> Result<Option<Vec<String>>, String> {
+    match val {
+        JsonValue::String(s) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(expand_binary_shorthand(s.trim())))
+            }
+        }
+        JsonValue::Array(arr) => {
+            let mut argv = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "programs.nfu.buildCommand elements must be strings".to_string())?;
+                argv.push(s.to_string());
+            }
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                return Err("programs.nfu.buildCommand list must contain a non-empty executable".to_string());
+            }
+            Ok(Some(argv))
+        }
+        JsonValue::Null => Ok(None),
+        _ => Err("programs.nfu.buildCommand must be a string, list of strings, or null".to_string()),
+    }
 }

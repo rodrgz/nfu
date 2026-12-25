@@ -53,11 +53,14 @@ in
     };
 
     buildCommand = mkOption {
-      type = types.nullOr types.str;
+      type = types.nullOr (types.either types.str (types.listOf types.str));
       default = null;
       description = ''
         Optional Nix-compatible build command used when streaming live build output
-        with -v/--verbose (e.g. "nom"). Defaults to standard "nix".
+        with -v/--verbose. Accepts either a binary name (e.g. "nom", expanded to
+        "<cmd> build --no-link --no-update-lock-file {target}") or a full argv list
+        with a "{target}" placeholder (e.g. [ "nix" "build" "--no-link" "--no-update-lock-file" "-L" "{target}" ]).
+        Defaults to standard "nix".
       '';
     };
 

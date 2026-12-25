@@ -174,6 +174,14 @@ let
       {
         programs.nfu = {
           enable = true;
+          buildCommand = [
+            "nix"
+            "build"
+            "--no-link"
+            "--no-update-lock-file"
+            "-L"
+            "{target}"
+          ];
           inputs = {
             primary = "nixpkgs";
             stable = "nixpkgs-stable";
@@ -309,13 +317,22 @@ in
       condition =
         evalNixosModule.config.programs.nfu._internal.spec.inputs.primary == "nixpkgs"
         &&
+          evalNixosModule.config.programs.nfu._internal.spec.buildCommand == [
+            "nix"
+            "build"
+            "--no-link"
+            "--no-update-lock-file"
+            "-L"
+            "{target}"
+          ]
+        &&
           evalNixosModule.config.programs.nfu._internal.spec.fallback.remoteCaches == [
             "https://cache.nixos.org"
             "https://custom.cachix.org"
           ]
         && evalNixosModule.config.programs.nfu._internal.spec.packages.include == [ "hello" ]
         && builtins.elem nfuPackage evalNixosModule.config.environment.systemPackages;
-      message = "nixosModules.default must export _internal.spec (including remoteCaches) and install nfu package";
+      message = "nixosModules.default must export _internal.spec (including buildCommand and remoteCaches) and install nfu package";
     }
     {
       condition =

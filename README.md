@@ -72,6 +72,9 @@ Then configure `programs.nfu`:
     enable = true;
     lockFile = ./nfu.lock;
 
+    # Optional: custom build command used with -v/--verbose (shorthand string or argv list with "{target}")
+    # buildCommand = [ "nom" "build" "--no-link" "--no-update-lock-file" "{target}" ];
+
     inputs = {
       primary = "nixpkgs";
       stable = "nixpkgs-stable";
