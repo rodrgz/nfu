@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 
+use indicatif::{ProgressBar, ProgressStyle};
 use serde::Serialize;
 
 use crate::config::{
@@ -139,20 +142,48 @@ pub struct RollbackReport {
 
 struct ProgressReporter {
     quiet: bool,
+    spinner: Option<ProgressBar>,
 }
 
 impl ProgressReporter {
-    fn new(quiet: bool, _verbose: bool) -> Self {
-        Self { quiet }
+    fn new(quiet: bool, verbose: bool) -> Self {
+        let spinner = if !quiet && !verbose && io::stderr().is_terminal() {
+            let pb = ProgressBar::new_spinner();
+            let style = ProgressStyle::with_template("{spinner:.cyan} {msg}")
+                .unwrap_or_else(|_| ProgressStyle::default_spinner())
+                .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", " "]);
+            pb.set_style(style);
+            pb.enable_steady_tick(Duration::from_millis(80));
+            Some(pb)
+        } else {
+            None
+        };
+        Self { quiet, spinner }
     }
 
     fn status(&self, msg: impl Into<String>) {
-        if !self.quiet {
-            eprintln!("[nfu] {}", msg.into());
+        if self.quiet {
+            return;
+        }
+        let msg = msg.into();
+        if let Some(pb) = &self.spinner {
+            pb.set_message(msg);
+        } else {
+            anstream::eprintln!("[nfu] {}", msg);
         }
     }
 
-    fn clear(&self) {}
+    fn clear(&self) {
+        if let Some(pb) = &self.spinner {
+            pb.finish_and_clear();
+        }
+    }
+}
+
+impl Drop for ProgressReporter {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 pub fn run_init(repo: &RepoContext, opts: &InitOptions) -> Result<InitReport> {
