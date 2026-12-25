@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use serde::Serialize;
+
 use crate::config::PackageMode;
 use crate::engine::{
     self, InitOptions, InitReport, PlanOptions, RetryOptions, RollbackMode, RollbackOptions,
@@ -7,7 +9,7 @@ use crate::engine::{
 };
 use crate::error::{NfuError, Result};
 use crate::gitops::{install_signal_handlers, RepoContext};
-use crate::json::JsonValue;
+use crate::lockfile::OverrideEntry;
 
 #[derive(Debug)]
 enum ParsedCommand {
@@ -30,38 +32,38 @@ pub fn run(args: &[String]) -> Result<String> {
         ParsedCommand::Init { opts, json } => {
             let repo = RepoContext::discover()?;
             let report = engine::run_init(&repo, &opts)?;
-            Ok(if json {
-                format_init_json(&report)
+            if json {
+                to_pretty_json(&report)
             } else {
-                format_init_human(&report)
-            })
+                Ok(format_init_human(&report))
+            }
         }
         ParsedCommand::Plan { opts, json } => {
             let repo = RepoContext::discover()?;
             let report = engine::run_plan(&repo, &opts)?;
-            Ok(if json {
-                format_run_json(&report)
+            if json {
+                to_pretty_json(&report)
             } else {
-                format_run_human(&report)
-            })
+                Ok(format_run_human(&report))
+            }
         }
         ParsedCommand::Update { opts, json } => {
             let repo = RepoContext::discover()?;
             let report = engine::run_update(&repo, &opts)?;
-            Ok(if json {
-                format_run_json(&report)
+            if json {
+                to_pretty_json(&report)
             } else {
-                format_run_human(&report)
-            })
+                Ok(format_run_human(&report))
+            }
         }
         ParsedCommand::Retry { opts, json } => {
             let repo = RepoContext::discover()?;
             let report = engine::run_retry(&repo, &opts)?;
-            Ok(if json {
-                format_run_json(&report)
+            if json {
+                to_pretty_json(&report)
             } else {
-                format_run_human(&report)
-            })
+                Ok(format_run_human(&report))
+            }
         }
         ParsedCommand::Status {
             opts,
@@ -70,20 +72,20 @@ pub fn run(args: &[String]) -> Result<String> {
         } => {
             let repo = RepoContext::discover()?;
             let report = engine::run_status(&repo, &opts)?;
-            Ok(if json {
+            if json {
                 format_status_json(&report)
             } else {
-                format_status_human(&report, verbose)
-            })
+                Ok(format_status_human(&report, verbose))
+            }
         }
         ParsedCommand::Rollback { opts, json } => {
             let repo = RepoContext::discover()?;
             let report = engine::run_rollback(&repo, &opts)?;
-            Ok(if json {
-                format_rollback_json(&report)
+            if json {
+                to_pretty_json(&report)
             } else {
-                format_rollback_human(&report)
-            })
+                Ok(format_rollback_human(&report))
+            }
         }
     }
 }
@@ -442,40 +444,32 @@ fn format_status_human(r: &StatusReport, verbose: bool) -> String {
     out
 }
 
-fn format_status_json(r: &StatusReport) -> String {
-    let mut map = BTreeMap::new();
-    map.insert("target".to_string(), JsonValue::String(r.target.clone()));
-    map.insert(
-        "validatedCommit".to_string(),
-        r.validated_commit
-            .as_ref()
-            .map(|s| JsonValue::String(s.clone()))
-            .unwrap_or(JsonValue::Null),
-    );
-    map.insert(
-        "lastSuccessfulBuild".to_string(),
-        r.last_successful_build
-            .as_ref()
-            .map(|s| JsonValue::String(s.clone()))
-            .unwrap_or(JsonValue::Null),
-    );
-    let mut ov = BTreeMap::new();
-    for (k, v) in &r.active_overrides {
-        ov.insert(k.clone(), v.to_json());
-    }
-    map.insert("overrides".to_string(), JsonValue::Object(ov));
-    map.insert(
-        "activeCount".to_string(),
-        JsonValue::Int(r.active_overrides.len() as i64),
-    );
-    map.insert(
-        "lastFailureLog".to_string(),
-        r.last_failure_log
-            .as_ref()
-            .map(|s| JsonValue::String(s.clone()))
-            .unwrap_or(JsonValue::Null),
-    );
-    JsonValue::Object(map).to_pretty_string()
+fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
+    let mut out = serde_json::to_string_pretty(value)?;
+    out.push('\n');
+    Ok(out)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusJson<'a> {
+    target: &'a str,
+    validated_commit: Option<&'a str>,
+    last_successful_build: Option<&'a str>,
+    overrides: &'a BTreeMap<String, OverrideEntry>,
+    active_count: usize,
+    last_failure_log: Option<&'a str>,
+}
+
+fn format_status_json(r: &StatusReport) -> Result<String> {
+    to_pretty_json(&StatusJson {
+        target: &r.target,
+        validated_commit: r.validated_commit.as_deref(),
+        last_successful_build: r.last_successful_build.as_deref(),
+        overrides: &r.active_overrides,
+        active_count: r.active_overrides.len(),
+        last_failure_log: r.last_failure_log.as_deref(),
+    })
 }
 
 fn format_run_human(r: &RunReport) -> String {
@@ -523,79 +517,6 @@ fn format_run_human(r: &RunReport) -> String {
     out
 }
 
-fn format_run_json(r: &RunReport) -> String {
-    let mut map = BTreeMap::new();
-    map.insert("action".to_string(), JsonValue::String(r.action.clone()));
-    map.insert("target".to_string(), JsonValue::String(r.target.clone()));
-    map.insert(
-        "flakeLockChanged".to_string(),
-        JsonValue::Bool(r.flake_lock_changed),
-    );
-    map.insert(
-        "nfuLockChanged".to_string(),
-        JsonValue::Bool(r.nfu_lock_changed),
-    );
-    map.insert("promoted".to_string(), JsonValue::Bool(r.promoted));
-    map.insert(
-        "committedSha".to_string(),
-        r.committed_sha
-            .as_ref()
-            .map(|s| JsonValue::String(s.clone()))
-            .unwrap_or(JsonValue::Null),
-    );
-    map.insert(
-        "validatedRefUpdated".to_string(),
-        JsonValue::Bool(r.validated_ref_updated),
-    );
-
-    let diffs: Vec<JsonValue> = r
-        .input_diffs
-        .iter()
-        .map(|d| {
-            let mut m = BTreeMap::new();
-            m.insert("name".to_string(), JsonValue::String(d.name.clone()));
-            m.insert("oldRev".to_string(), JsonValue::String(d.old_rev.clone()));
-            m.insert("newRev".to_string(), JsonValue::String(d.new_rev.clone()));
-            JsonValue::Object(m)
-        })
-        .collect();
-    map.insert("inputDiffs".to_string(), JsonValue::Array(diffs));
-
-    let trans: Vec<JsonValue> = r
-        .transitions
-        .iter()
-        .map(|t| {
-            let mut m = BTreeMap::new();
-            m.insert("package".to_string(), JsonValue::String(t.package.clone()));
-            m.insert(
-                "kind".to_string(),
-                JsonValue::String(t.kind.as_str().to_string()),
-            );
-            m.insert("from".to_string(), JsonValue::String(t.from.clone()));
-            m.insert("to".to_string(), JsonValue::String(t.to.clone()));
-            m.insert("reason".to_string(), JsonValue::String(t.reason.clone()));
-            JsonValue::Object(m)
-        })
-        .collect();
-    map.insert("transitions".to_string(), JsonValue::Array(trans));
-
-    let mut ov = BTreeMap::new();
-    for (k, v) in &r.active_overrides {
-        ov.insert(k.clone(), v.to_json());
-    }
-    map.insert("activeOverrides".to_string(), JsonValue::Object(ov));
-    map.insert(
-        "notes".to_string(),
-        JsonValue::Array(
-            r.notes
-                .iter()
-                .map(|n| JsonValue::String(n.clone()))
-                .collect(),
-        ),
-    );
-    JsonValue::Object(map).to_pretty_string()
-}
-
 fn format_init_human(r: &InitReport) -> String {
     let mut out = String::new();
     out.push_str("Initialized nfu configuration:\n");
@@ -619,70 +540,10 @@ fn format_init_human(r: &InitReport) -> String {
     out
 }
 
-fn format_init_json(r: &InitReport) -> String {
-    let mut m = BTreeMap::new();
-    m.insert("createdToml".to_string(), JsonValue::Bool(r.created_toml));
-    m.insert("createdLock".to_string(), JsonValue::Bool(r.created_lock));
-    m.insert(
-        "target".to_string(),
-        JsonValue::String(r.detected_target.clone()),
-    );
-    m.insert(
-        "type".to_string(),
-        JsonValue::String(r.detected_type.as_str().to_string()),
-    );
-    m.insert(
-        "attr".to_string(),
-        JsonValue::String(r.detected_attr.clone()),
-    );
-    m.insert(
-        "primaryInput".to_string(),
-        JsonValue::String(r.primary_input.clone()),
-    );
-    m.insert(
-        "stableInput".to_string(),
-        r.stable_input
-            .as_ref()
-            .map(|s| JsonValue::String(s.clone()))
-            .unwrap_or(JsonValue::Null),
-    );
-    m.insert(
-        "baselineValidatedSha".to_string(),
-        r.baseline_validated_sha
-            .as_ref()
-            .map(|s| JsonValue::String(s.clone()))
-            .unwrap_or(JsonValue::Null),
-    );
-    JsonValue::Object(m).to_pretty_string()
-}
-
 fn format_rollback_human(r: &RollbackReport) -> String {
     let mut out = format!("{}\n", r.message);
     for cmd in &r.recovery_commands {
         out.push_str(&format!("  {}\n", cmd));
     }
     out
-}
-
-fn format_rollback_json(r: &RollbackReport) -> String {
-    let mut m = BTreeMap::new();
-    m.insert("mode".to_string(), JsonValue::String(r.mode.clone()));
-    m.insert("message".to_string(), JsonValue::String(r.message.clone()));
-    m.insert(
-        "committedSha".to_string(),
-        r.committed_sha
-            .as_ref()
-            .map(|s| JsonValue::String(s.clone()))
-            .unwrap_or(JsonValue::Null),
-    );
-    m.insert(
-        "recoveryCommands".to_string(),
-        JsonValue::Array(
-            r.recovery_commands
-                .iter()
-                .map(|c| JsonValue::String(c.clone()))
-                .collect(),
-        ),
-    );
-    JsonValue::Object(m).to_pretty_string()
 }

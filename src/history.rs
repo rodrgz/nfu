@@ -4,149 +4,51 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{NfuError, Result};
 use crate::gitops::atomic_write_file;
-use crate::json::{self, JsonValue};
 use crate::lockfile::LockedSource;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn default_schema_version() -> i64 {
+    1
+}
+
+fn default_primary_input() -> String {
+    "nixpkgs".to_string()
+}
+
+fn default_pkg_source() -> String {
+    "primary".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PackageHistoryEntry {
+    #[serde(default = "default_pkg_source")]
     pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApprovedBuildRecord {
+    #[serde(default = "default_schema_version")]
     pub schema_version: i64,
+    #[serde(default)]
     pub validated_at: String,
     pub target: String,
     pub commit: String,
+    #[serde(default = "default_primary_input")]
     pub primary_input: String,
     pub primary_locked: LockedSource,
+    #[serde(default)]
     pub packages: BTreeMap<String, PackageHistoryEntry>,
-}
-
-impl ApprovedBuildRecord {
-    pub fn to_json(&self) -> JsonValue {
-        let mut root = BTreeMap::new();
-        root.insert(
-            "schemaVersion".to_string(),
-            JsonValue::Int(self.schema_version),
-        );
-        root.insert(
-            "validatedAt".to_string(),
-            JsonValue::String(self.validated_at.clone()),
-        );
-        root.insert("target".to_string(), JsonValue::String(self.target.clone()));
-        root.insert("commit".to_string(), JsonValue::String(self.commit.clone()));
-        root.insert(
-            "primaryInput".to_string(),
-            JsonValue::String(self.primary_input.clone()),
-        );
-        root.insert("primaryLocked".to_string(), self.primary_locked.to_json());
-
-        let mut pkgs = BTreeMap::new();
-        for (name, entry) in &self.packages {
-            let mut po = BTreeMap::new();
-            po.insert("source".to_string(), JsonValue::String(entry.source.clone()));
-            if !entry.version.is_empty() {
-                po.insert(
-                    "version".to_string(),
-                    JsonValue::String(entry.version.clone()),
-                );
-            }
-            if let Some(inp) = &entry.input {
-                po.insert("input".to_string(), JsonValue::String(inp.clone()));
-            }
-            if let Some(rev) = &entry.rev {
-                po.insert("rev".to_string(), JsonValue::String(rev.clone()));
-            }
-            pkgs.insert(name.clone(), JsonValue::Object(po));
-        }
-        root.insert("packages".to_string(), JsonValue::Object(pkgs));
-        JsonValue::Object(root)
-    }
-
-    pub fn from_json(val: &JsonValue) -> Result<Self> {
-        let obj = val
-            .as_object()
-            .ok_or_else(|| NfuError::History("history record must be an object".to_string()))?;
-        let schema_version = obj
-            .get("schemaVersion")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(1);
-        let validated_at = obj
-            .get("validatedAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let target = obj
-            .get("target")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| NfuError::History("history record missing 'target'".to_string()))?
-            .to_string();
-        let commit = obj
-            .get("commit")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| NfuError::History("history record missing 'commit'".to_string()))?
-            .to_string();
-        let primary_input = obj
-            .get("primaryInput")
-            .and_then(|v| v.as_str())
-            .unwrap_or("nixpkgs")
-            .to_string();
-        let locked_val = obj
-            .get("primaryLocked")
-            .ok_or_else(|| NfuError::History("history record missing 'primaryLocked'".to_string()))?;
-        let primary_locked = LockedSource::from_json(locked_val)?;
-
-        let mut packages = BTreeMap::new();
-        if let Some(pkgs_obj) = obj.get("packages").and_then(|v| v.as_object()) {
-            for (pkg, pval) in pkgs_obj {
-                if let Some(po) = pval.as_object() {
-                    let source = po
-                        .get("source")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("primary")
-                        .to_string();
-                    let version = po
-                        .get("version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let input = po
-                        .get("input")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    let rev = po
-                        .get("rev")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    packages.insert(
-                        pkg.clone(),
-                        PackageHistoryEntry {
-                            source,
-                            version,
-                            input,
-                            rev,
-                        },
-                    );
-                }
-            }
-        }
-
-        Ok(Self {
-            schema_version,
-            validated_at,
-            target,
-            commit,
-            primary_input,
-            primary_locked,
-            packages,
-        })
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -188,7 +90,7 @@ impl HistoryStore {
             .append(true)
             .open(&path)
             .map_err(|e| NfuError::io("open", &path, e))?;
-        let line = record.to_json().to_compact_string();
+        let line = serde_json::to_string(record)?;
         writeln!(file, "{}", line).map_err(|e| NfuError::io("write", &path, e))?;
         file.sync_all().map_err(|e| NfuError::io("fsync", &path, e))?;
         Ok(())
@@ -206,7 +108,7 @@ impl HistoryStore {
             if trimmed.is_empty() {
                 continue;
             }
-            let val = json::parse(trimmed).map_err(|e| {
+            let record: ApprovedBuildRecord = serde_json::from_str(trimmed).map_err(|e| {
                 NfuError::History(format!(
                     "corrupt JSONL in '{}' line {}: {}",
                     path.display(),
@@ -214,7 +116,7 @@ impl HistoryStore {
                     e
                 ))
             })?;
-            records.push(ApprovedBuildRecord::from_json(&val)?);
+            records.push(record);
         }
         Ok(records)
     }
@@ -258,7 +160,7 @@ impl HistoryStore {
     }
 }
 
-/// Formats the current UTC timestamp in ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) without external crates.
+/// Formats the current UTC timestamp in ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn now_utc_iso8601() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

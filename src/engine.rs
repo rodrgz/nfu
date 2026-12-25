@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
+
+use serde::Serialize;
 
 use crate::config::{
     EffectivePolicy, ManagedPackage, PackageMode, RepoConfig, TargetConfig, TargetType,
@@ -74,14 +77,16 @@ pub struct RollbackOptions {
     pub no_commit: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InputDiff {
     pub name: String,
     pub old_rev: String,
     pub new_rev: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunReport {
     pub action: String,
     pub target: String,
@@ -105,20 +110,26 @@ pub struct StatusReport {
     pub last_failure_log: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InitReport {
     pub created_toml: bool,
     pub created_lock: bool,
+    #[serde(rename = "target")]
     pub detected_target: String,
+    #[serde(rename = "type")]
     pub detected_type: TargetType,
+    #[serde(rename = "attr")]
     pub detected_attr: String,
     pub primary_input: String,
     pub stable_input: Option<String>,
     pub baseline_validated_sha: Option<String>,
+    #[serde(skip)]
     pub snippet: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RollbackReport {
     pub mode: String,
     pub message: String,
@@ -1616,7 +1627,7 @@ fn resolve_effective_policy(
                 kind: NixErrorKind::EvalOrBuildFailure,
                 command: "parse programs.nfu._internal.spec".to_string(),
                 exit_code: Some(0),
-                stdout: spec_json.to_compact_string(),
+                stdout: spec_json.to_string(),
                 stderr: msg.clone(),
                 summary: msg,
             }

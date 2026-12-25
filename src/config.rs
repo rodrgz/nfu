@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::error::{NfuError, Result};
-use crate::json::JsonValue;
-use crate::toml_lite::{self, TomlValue};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::error::{NfuError, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum TargetType {
     Nixos,
     Darwin,
@@ -15,19 +17,6 @@ pub enum TargetType {
 }
 
 impl TargetType {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "nixos" => Ok(Self::Nixos),
-            "darwin" => Ok(Self::Darwin),
-            "home-manager" => Ok(Self::HomeManager),
-            "flake-attr" => Ok(Self::FlakeAttr),
-            other => Err(NfuError::Config(format!(
-                "unsupported target type '{}' (expected nixos, darwin, home-manager, or flake-attr)",
-                other
-            ))),
-        }
-    }
-
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Nixos => "nixos",
@@ -123,8 +112,10 @@ impl Default for FallbackConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum PackageMode {
+    #[default]
     Explicit,
     Auto,
 }
@@ -142,29 +133,20 @@ impl PackageMode {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PackagePolicyOverride {
+    #[serde(default, alias = "allowLocalBuild")]
     pub allow_local_build: Option<bool>,
+    #[serde(default, alias = "checkAttr")]
     pub check_attr: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PackagesConfig {
     pub mode: PackageMode,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub policy: BTreeMap<String, PackagePolicyOverride>,
-}
-
-impl Default for PackagesConfig {
-    fn default() -> Self {
-        Self {
-            mode: PackageMode::Explicit,
-            include: Vec::new(),
-            exclude: Vec::new(),
-            policy: BTreeMap::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +190,88 @@ pub struct ManagedPackage {
     pub version: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawBuildCommand {
+    Shorthand(String),
+    Argv(Vec<String>),
+}
+
+impl RawBuildCommand {
+    fn into_argv(self, field_name: &str) -> Result<Option<Vec<String>>> {
+        match self {
+            Self::Shorthand(s) => {
+                if s.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(expand_binary_shorthand(s.trim())))
+                }
+            }
+            Self::Argv(argv) => {
+                if argv.is_empty() || argv[0].trim().is_empty() {
+                    return Err(NfuError::Config(format!(
+                        "{} list must contain a non-empty executable",
+                        field_name
+                    )));
+                }
+                Ok(Some(argv))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTomlInputs {
+    primary: Option<String>,
+    stable: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTomlFallback {
+    enable: Option<bool>,
+    prefer_binary_cache: Option<bool>,
+    allow_stable: Option<bool>,
+    allow_last_known_good: Option<bool>,
+    remote_cache_check: Option<bool>,
+    remote_caches: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTomlPackages {
+    mode: Option<PackageMode>,
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+    policy: Option<BTreeMap<String, PackagePolicyOverride>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTomlTarget {
+    #[serde(rename = "type")]
+    target_type: TargetType,
+    attr: String,
+    pkgs_attr: Option<String>,
+    #[serde(default = "default_true")]
+    checks: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRepoConfig {
+    version: Option<i64>,
+    lock_file: Option<String>,
+    build_command: Option<RawBuildCommand>,
+    #[serde(default)]
+    inputs: RawTomlInputs,
+    #[serde(default)]
+    fallback: RawTomlFallback,
+    #[serde(default)]
+    packages: RawTomlPackages,
+    targets: Option<BTreeMap<String, RawTomlTarget>>,
+}
+
 impl RepoConfig {
     pub fn load_from_repo(repo_root: &Path) -> Result<Self> {
         let path = repo_root.join("nfu.toml");
@@ -222,131 +286,78 @@ impl RepoConfig {
     }
 
     pub fn parse_toml(raw: &str) -> Result<Self> {
-        let root = toml_lite::parse(raw).map_err(NfuError::Config)?;
-        let version = root.get("version").and_then(|v| v.as_i64()).unwrap_or(1);
+        let parsed: RawRepoConfig = toml::from_str(raw)?;
+        let version = parsed.version.unwrap_or(1);
         if version != 1 {
             return Err(NfuError::Config(format!(
                 "nfu.toml: unsupported version {} (expected 1)",
                 version
             )));
         }
-        let lock_file = root
-            .get("lock_file")
-            .and_then(|v| v.as_str())
-            .unwrap_or("nfu.lock")
-            .to_string();
-        let build_command = match root.get("build_command") {
+        let lock_file = parsed.lock_file.unwrap_or_else(|| "nfu.lock".to_string());
+        let build_command = match parsed.build_command {
             None => None,
-            Some(val) => parse_toml_build_command(val)?,
+            Some(cmd) => cmd.into_argv("nfu.toml: build_command")?,
         };
 
         let mut inputs = InputsConfig::default();
-        if let Some(tbl) = root.get("inputs").and_then(|v| v.as_table()) {
-            if let Some(p) = tbl.get("primary").and_then(|v| v.as_str()) {
-                inputs.primary = p.to_string();
-            }
-            if let Some(s) = tbl.get("stable").and_then(|v| v.as_str()) {
-                inputs.stable = if s.is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                };
-            }
+        if let Some(p) = parsed.inputs.primary {
+            inputs.primary = p;
+        }
+        if let Some(s) = parsed.inputs.stable {
+            inputs.stable = if s.is_empty() { None } else { Some(s) };
         }
 
         let mut fallback = FallbackConfig::default();
-        if let Some(tbl) = root.get("fallback").and_then(|v| v.as_table()) {
-            if let Some(b) = tbl.get("enable").and_then(|v| v.as_bool()) {
-                fallback.enable = b;
-            }
-            if let Some(b) = tbl.get("prefer_binary_cache").and_then(|v| v.as_bool()) {
-                fallback.prefer_binary_cache = b;
-            }
-            if let Some(b) = tbl.get("allow_stable").and_then(|v| v.as_bool()) {
-                fallback.allow_stable = b;
-            }
-            if let Some(b) = tbl.get("allow_last_known_good").and_then(|v| v.as_bool()) {
-                fallback.allow_last_known_good = b;
-            }
-            if let Some(b) = tbl.get("remote_cache_check").and_then(|v| v.as_bool()) {
-                fallback.remote_cache_check = b;
-            }
-            if let Some(arr) = tbl.get("remote_caches").and_then(|v| v.as_array()) {
-                fallback.remote_caches = toml_string_vec(arr, "fallback.remote_caches")?;
-            }
+        if let Some(b) = parsed.fallback.enable {
+            fallback.enable = b;
+        }
+        if let Some(b) = parsed.fallback.prefer_binary_cache {
+            fallback.prefer_binary_cache = b;
+        }
+        if let Some(b) = parsed.fallback.allow_stable {
+            fallback.allow_stable = b;
+        }
+        if let Some(b) = parsed.fallback.allow_last_known_good {
+            fallback.allow_last_known_good = b;
+        }
+        if let Some(b) = parsed.fallback.remote_cache_check {
+            fallback.remote_cache_check = b;
+        }
+        if let Some(caches) = parsed.fallback.remote_caches {
+            fallback.remote_caches = caches;
         }
 
         let mut packages = PackagesConfig::default();
-        if let Some(tbl) = root.get("packages").and_then(|v| v.as_table()) {
-            if let Some(m) = tbl.get("mode").and_then(|v| v.as_str()) {
-                packages.mode = PackageMode::parse(m)?;
-            }
-            if let Some(arr) = tbl.get("include").and_then(|v| v.as_array()) {
-                packages.include = toml_string_vec(arr, "packages.include")?;
-            }
-            if let Some(arr) = tbl.get("exclude").and_then(|v| v.as_array()) {
-                packages.exclude = toml_string_vec(arr, "packages.exclude")?;
-            }
-            if let Some(pol_tbl) = tbl.get("policy").and_then(|v| v.as_table()) {
-                for (pkg, entry) in pol_tbl {
-                    let pt = entry.as_table().ok_or_else(|| {
-                        NfuError::Config(format!("nfu.toml: packages.policy.{} must be a table", pkg))
-                    })?;
-                    let allow_local_build = pt
-                        .get("allow_local_build")
-                        .or_else(|| pt.get("allowLocalBuild"))
-                        .and_then(|v| v.as_bool());
-                    let check_attr = pt
-                        .get("check_attr")
-                        .or_else(|| pt.get("checkAttr"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    packages.policy.insert(
-                        pkg.clone(),
-                        PackagePolicyOverride {
-                            allow_local_build,
-                            check_attr,
-                        },
-                    );
-                }
-            }
+        if let Some(m) = parsed.packages.mode {
+            packages.mode = m;
+        }
+        if let Some(inc) = parsed.packages.include {
+            packages.include = inc;
+        }
+        if let Some(exc) = parsed.packages.exclude {
+            packages.exclude = exc;
+        }
+        if let Some(pol) = parsed.packages.policy {
+            packages.policy = pol;
         }
 
-        let mut targets = BTreeMap::new();
-        let target_tbl = root
-            .get("targets")
-            .and_then(|v| v.as_table())
+        let raw_targets = parsed
+            .targets
             .ok_or_else(|| NfuError::Config("nfu.toml: missing [targets.<name>] section".to_string()))?;
-        for (name, val) in target_tbl {
-            let t = val
-                .as_table()
-                .ok_or_else(|| NfuError::Config(format!("nfu.toml: targets.{} must be a table", name)))?;
-            let t_type = t
-                .get("type")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| NfuError::Config(format!("nfu.toml: targets.{}.type is required", name)))?;
-            let attr = t
-                .get("attr")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| NfuError::Config(format!("nfu.toml: targets.{}.attr is required", name)))?
-                .to_string();
-            let pkgs_attr = t
-                .get("pkgs_attr")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let checks = t.get("checks").and_then(|v| v.as_bool()).unwrap_or(true);
+        let mut targets = BTreeMap::new();
+        for (name, t) in raw_targets {
             targets.insert(
                 name.clone(),
                 TargetConfig {
-                    name: name.clone(),
-                    target_type: TargetType::parse(t_type)?,
-                    attr,
-                    pkgs_attr,
-                    checks,
+                    name,
+                    target_type: t.target_type,
+                    attr: t.attr,
+                    pkgs_attr: t.pkgs_attr,
+                    checks: t.checks,
                 },
             );
         }
-
         if targets.is_empty() {
             return Err(NfuError::Config(
                 "nfu.toml: at least one target must be configured under [targets]".to_string(),
@@ -403,88 +414,109 @@ impl RepoConfig {
     }
 }
 
+fn deserialize_present_option<'de, T, D>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawNixInputs {
+    primary: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    stable: Option<Option<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawNixFallback {
+    enable: Option<bool>,
+    prefer_binary_cache: Option<bool>,
+    allow_stable: Option<bool>,
+    allow_last_known_good: Option<bool>,
+    remote_cache_check: Option<bool>,
+    remote_caches: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawNixPackages {
+    mode: Option<PackageMode>,
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+    policy: Option<BTreeMap<String, PackagePolicyOverride>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawNixSpec {
+    build_command: Option<RawBuildCommand>,
+    #[serde(default)]
+    inputs: RawNixInputs,
+    #[serde(default)]
+    fallback: RawNixFallback,
+    #[serde(default)]
+    packages: RawNixPackages,
+}
+
 impl EffectivePolicy {
-    pub fn from_nix_spec(spec: &JsonValue, base: &RepoConfig) -> Result<Self> {
-        let obj = spec
-            .as_object()
-            .ok_or_else(|| NfuError::Config("programs.nfu._internal.spec must be a JSON object".to_string()))?;
-        let build_command = match obj.get("buildCommand") {
-            Some(v) if !matches!(v, JsonValue::Null) => parse_json_build_command(v)?,
-            _ => base.build_command.clone(),
+    pub fn from_nix_spec(spec: &Value, base: &RepoConfig) -> Result<Self> {
+        if !spec.is_object() {
+            return Err(NfuError::Config(
+                "programs.nfu._internal.spec must be a JSON object".to_string(),
+            ));
+        }
+        let parsed: RawNixSpec = serde_json::from_value(spec.clone())
+            .map_err(|e| NfuError::Config(format!("invalid programs.nfu._internal.spec: {}", e)))?;
+
+        let build_command = match parsed.build_command {
+            Some(cmd) => cmd.into_argv("programs.nfu.buildCommand")?,
+            None => base.build_command.clone(),
         };
+
         let mut inputs = base.inputs.clone();
-        if let Some(in_obj) = obj.get("inputs").and_then(|v| v.as_object()) {
-            if let Some(p) = in_obj.get("primary").and_then(|v| v.as_str()) {
-                inputs.primary = p.to_string();
-            }
-            if let Some(s_val) = in_obj.get("stable") {
-                inputs.stable = s_val
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-            }
+        if let Some(p) = parsed.inputs.primary {
+            inputs.primary = p;
+        }
+        if let Some(stable_opt) = parsed.inputs.stable {
+            inputs.stable = stable_opt.filter(|s| !s.is_empty());
         }
 
         let mut fallback = base.fallback.clone();
-        if let Some(fb) = obj.get("fallback").and_then(|v| v.as_object()) {
-            if let Some(b) = fb.get("enable").and_then(|v| v.as_bool()) {
-                fallback.enable = b;
-            }
-            if let Some(b) = fb.get("preferBinaryCache").and_then(|v| v.as_bool()) {
-                fallback.prefer_binary_cache = b;
-            }
-            if let Some(b) = fb.get("allowStable").and_then(|v| v.as_bool()) {
-                fallback.allow_stable = b;
-            }
-            if let Some(b) = fb.get("allowLastKnownGood").and_then(|v| v.as_bool()) {
-                fallback.allow_last_known_good = b;
-            }
-            if let Some(b) = fb.get("remoteCacheCheck").and_then(|v| v.as_bool()) {
-                fallback.remote_cache_check = b;
-            }
-            if let Some(arr) = fb.get("remoteCaches").and_then(|v| v.as_array()) {
-                fallback.remote_caches = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-            }
+        if let Some(b) = parsed.fallback.enable {
+            fallback.enable = b;
+        }
+        if let Some(b) = parsed.fallback.prefer_binary_cache {
+            fallback.prefer_binary_cache = b;
+        }
+        if let Some(b) = parsed.fallback.allow_stable {
+            fallback.allow_stable = b;
+        }
+        if let Some(b) = parsed.fallback.allow_last_known_good {
+            fallback.allow_last_known_good = b;
+        }
+        if let Some(b) = parsed.fallback.remote_cache_check {
+            fallback.remote_cache_check = b;
+        }
+        if let Some(caches) = parsed.fallback.remote_caches {
+            fallback.remote_caches = caches;
         }
 
         let mut packages = PackagesConfig::default();
-        if let Some(pk) = obj.get("packages").and_then(|v| v.as_object()) {
-            if let Some(m) = pk.get("mode").and_then(|v| v.as_str()) {
-                packages.mode = PackageMode::parse(m)?;
-            }
-            if let Some(arr) = pk.get("include").and_then(|v| v.as_array()) {
-                packages.include = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-            }
-            if let Some(arr) = pk.get("exclude").and_then(|v| v.as_array()) {
-                packages.exclude = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-            }
-            if let Some(pol) = pk.get("policy").and_then(|v| v.as_object()) {
-                for (name, val) in pol {
-                    if let Some(po) = val.as_object() {
-                        packages.policy.insert(
-                            name.clone(),
-                            PackagePolicyOverride {
-                                allow_local_build: po
-                                    .get("allowLocalBuild")
-                                    .and_then(|v| v.as_bool()),
-                                check_attr: po
-                                    .get("checkAttr")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string()),
-                            },
-                        );
-                    }
-                }
-            }
+        if let Some(m) = parsed.packages.mode {
+            packages.mode = m;
+        }
+        if let Some(inc) = parsed.packages.include {
+            packages.include = inc;
+        }
+        if let Some(exc) = parsed.packages.exclude {
+            packages.exclude = exc;
+        }
+        if let Some(pol) = parsed.packages.policy {
+            packages.policy = pol;
         }
 
         Ok(Self {
@@ -497,61 +529,38 @@ impl EffectivePolicy {
     }
 }
 
-pub fn parse_managed_packages(val: &JsonValue) -> Result<Vec<ManagedPackage>> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| NfuError::Config("discovered packages payload must be a JSON array".to_string()))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| NfuError::Config("discovered package entry must be a JSON object".to_string()))?;
-        let attr = obj
-            .get("attr")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| NfuError::Config("discovered package missing 'attr'".to_string()))?
-            .to_string();
-        let check_attr = obj
-            .get("checkAttr")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&attr)
-            .to_string();
-        let allow_local_build = obj
-            .get("allowLocalBuild")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let eval_ok = obj.get("evalOk").and_then(|v| v.as_bool()).unwrap_or(false);
-        let drv_path = obj
-            .get("drvPath")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let version = obj
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        out.push(ManagedPackage {
-            attr,
-            check_attr,
-            allow_local_build,
-            eval_ok,
-            drv_path,
-            version,
-        });
-    }
-    Ok(out)
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawManagedPackage {
+    attr: String,
+    check_attr: Option<String>,
+    #[serde(default)]
+    allow_local_build: bool,
+    #[serde(default)]
+    eval_ok: bool,
+    #[serde(default)]
+    drv_path: String,
+    #[serde(default)]
+    version: String,
 }
 
-fn toml_string_vec(arr: &[TomlValue], field: &str) -> Result<Vec<String>> {
-    let mut out = Vec::with_capacity(arr.len());
-    for v in arr {
-        let s = v
-            .as_str()
-            .ok_or_else(|| NfuError::Config(format!("nfu.toml: {} elements must be strings", field)))?;
-        out.push(s.to_string());
-    }
-    Ok(out)
+pub fn parse_managed_packages(val: &Value) -> Result<Vec<ManagedPackage>> {
+    let raw: Vec<RawManagedPackage> = serde_json::from_value(val.clone())
+        .map_err(|e| NfuError::Config(format!("invalid discovered packages payload: {}", e)))?;
+    Ok(raw
+        .into_iter()
+        .map(|p| {
+            let check_attr = p.check_attr.unwrap_or_else(|| p.attr.clone());
+            ManagedPackage {
+                attr: p.attr,
+                check_attr,
+                allow_local_build: p.allow_local_build,
+                eval_ok: p.eval_ok,
+                drv_path: p.drv_path,
+                version: p.version,
+            }
+        })
+        .collect())
 }
 
 fn expand_binary_shorthand(bin: &str) -> Vec<String> {
@@ -564,57 +573,74 @@ fn expand_binary_shorthand(bin: &str) -> Vec<String> {
     ]
 }
 
-fn parse_toml_build_command(val: &TomlValue) -> Result<Option<Vec<String>>> {
-    match val {
-        TomlValue::String(s) => {
-            if s.trim().is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(expand_binary_shorthand(s.trim())))
-            }
-        }
-        TomlValue::Array(arr) => {
-            let argv = toml_string_vec(arr, "build_command")?;
-            if argv.is_empty() || argv[0].trim().is_empty() {
-                return Err(NfuError::Config(
-                    "nfu.toml: build_command array must contain a non-empty executable".to_string(),
-                ));
-            }
-            Ok(Some(argv))
-        }
-        _ => Err(NfuError::Config(
-            "nfu.toml: build_command must be a string or an array of strings".to_string(),
-        )),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn parse_json_build_command(val: &JsonValue) -> Result<Option<Vec<String>>> {
-    match val {
-        JsonValue::String(s) => {
-            if s.trim().is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(expand_binary_shorthand(s.trim())))
-            }
-        }
-        JsonValue::Array(arr) => {
-            let mut argv = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    NfuError::Config("programs.nfu.buildCommand elements must be strings".to_string())
-                })?;
-                argv.push(s.to_string());
-            }
-            if argv.is_empty() || argv[0].trim().is_empty() {
-                return Err(NfuError::Config(
-                    "programs.nfu.buildCommand list must contain a non-empty executable".to_string(),
-                ));
-            }
-            Ok(Some(argv))
-        }
-        JsonValue::Null => Ok(None),
-        _ => Err(NfuError::Config(
-            "programs.nfu.buildCommand must be a string, list of strings, or null".to_string(),
-        )),
+    #[test]
+    fn parses_nfu_toml_structure() {
+        let src = r#"
+version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+stable = "nixpkgs-stable"
+
+[targets."erik@lambda"]
+type = "home-manager"
+attr = "homeConfigurations.\"erik@lambda\""
+checks = true
+
+[packages]
+mode = "explicit"
+include = [
+  "qutebrowser",
+  "codex",
+]
+
+[packages.policy.codex]
+allow_local_build = true
+"#;
+        let cfg = RepoConfig::parse_toml(src).expect("valid nfu.toml");
+        assert_eq!(cfg.version, 1);
+        assert!(cfg.targets.contains_key("erik@lambda"));
+        assert_eq!(cfg.targets["erik@lambda"].target_type, TargetType::HomeManager);
+        assert_eq!(cfg.packages.include.len(), 2);
+        assert_eq!(cfg.packages.policy["codex"].allow_local_build, Some(true));
+    }
+
+    #[test]
+    fn nix_spec_overrides_null_stable_and_build_command() {
+        let base = RepoConfig::parse_toml(
+            r#"
+[targets.host]
+type = "nixos"
+attr = "nixosConfigurations.host"
+"#,
+        )
+        .unwrap();
+        let spec = serde_json::json!({
+            "buildCommand": "nom",
+            "inputs": { "primary": "nixpkgs", "stable": null },
+            "fallback": { "remoteCacheCheck": true, "remoteCaches": ["https://cache.nixos.org"] },
+            "packages": { "mode": "auto", "exclude": ["fish"] }
+        });
+        let pol = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
+        assert!(pol.from_nix_module);
+        assert_eq!(pol.inputs.stable, None);
+        assert_eq!(
+            pol.build_command.as_deref(),
+            Some(&[
+                "nom".to_string(),
+                "build".to_string(),
+                "--no-link".to_string(),
+                "--no-update-lock-file".to_string(),
+                "{target}".to_string(),
+            ][..])
+        );
+        assert!(pol.fallback.remote_cache_check);
+        assert_eq!(pol.packages.mode, PackageMode::Auto);
+        assert_eq!(pol.packages.exclude, vec!["fish".to_string()]);
     }
 }

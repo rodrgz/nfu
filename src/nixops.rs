@@ -3,9 +3,10 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use serde_json::Value;
+
 use crate::config::{ManagedPackage, PackagesConfig, TargetConfig};
 use crate::gitops::check_interrupted;
-use crate::json::{self, JsonValue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NixErrorKind {
@@ -191,17 +192,20 @@ fn first_meaningful_line(text: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-pub fn flake_show_json(cwd: &Path) -> Result<JsonValue, NixError> {
+pub fn flake_show_json(cwd: &Path) -> Result<Value, NixError> {
     let args = ["flake", "show", "--json", "--no-update-lock-file", "."];
     let out = run_nix(cwd, &args)?;
     let (stdout, _) = check_output(format!("nix {}", args.join(" ")), out)?;
-    json::parse(&stdout).map_err(|e| NixError {
-        kind: NixErrorKind::EvalOrBuildFailure,
-        command: format!("nix {}", args.join(" ")),
-        exit_code: Some(0),
-        stdout,
-        stderr: e.clone(),
-        summary: e,
+    serde_json::from_str(&stdout).map_err(|e| {
+        let msg = e.to_string();
+        NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix {}", args.join(" ")),
+            exit_code: Some(0),
+            stdout,
+            stderr: msg.clone(),
+            summary: msg,
+        }
     })
 }
 
@@ -215,7 +219,7 @@ pub fn flake_update(cwd: &Path, inputs: &[String]) -> Result<(), NixError> {
     Ok(())
 }
 
-pub fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<JsonValue, NixError> {
+pub fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<Value, NixError> {
     let mut args = vec!["eval", "--json", "--no-update-lock-file", installable];
     if let Some(expr) = apply {
         args.push("--apply");
@@ -223,13 +227,16 @@ pub fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<J
     }
     let out = run_nix(cwd, &args)?;
     let (stdout, _) = check_output(format!("nix {}", args.join(" ")), out)?;
-    json::parse(&stdout).map_err(|e| NixError {
-        kind: NixErrorKind::EvalOrBuildFailure,
-        command: format!("nix {}", args.join(" ")),
-        exit_code: Some(0),
-        stdout,
-        stderr: e.clone(),
-        summary: e,
+    serde_json::from_str(&stdout).map_err(|e| {
+        let msg = e.to_string();
+        NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix {}", args.join(" ")),
+            exit_code: Some(0),
+            stdout,
+            stderr: msg.clone(),
+            summary: msg,
+        }
     })
 }
 
@@ -259,7 +266,7 @@ pub fn preflight_target_eval(cwd: &Path, target: &TargetConfig) -> Result<(), Ni
 
 /// Evaluates `programs.nfu._internal.spec` on a target if present.
 /// Returns `Ok(None)` if the target does not import a `programs.nfu` module.
-pub fn try_eval_module_spec(cwd: &Path, target: &TargetConfig) -> Result<Option<JsonValue>, NixError> {
+pub fn try_eval_module_spec(cwd: &Path, target: &TargetConfig) -> Result<Option<Value>, NixError> {
     let Some(spec_attr) = target.target_type.spec_installable(&target.attr) else {
         return Ok(None);
     };
@@ -297,13 +304,16 @@ pub fn try_eval_module_spec(cwd: &Path, target: &TargetConfig) -> Result<Option<
                 .unwrap_or_else(|| "module evaluation failed".to_string()),
         });
     }
-    let val = json::parse(&stdout).map_err(|e| NixError {
-        kind: NixErrorKind::EvalOrBuildFailure,
-        command: format!("nix {}", args.join(" ")),
-        exit_code: Some(0),
-        stdout,
-        stderr: e.clone(),
-        summary: e,
+    let val: Value = serde_json::from_str(&stdout).map_err(|e| {
+        let msg = e.to_string();
+        NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix {}", args.join(" ")),
+            exit_code: Some(0),
+            stdout,
+            stderr: msg.clone(),
+            summary: msg,
+        }
     })?;
     Ok(Some(val))
 }
@@ -322,7 +332,7 @@ pub fn discover_packages_via_module(
             kind: NixErrorKind::EvalOrBuildFailure,
             command: format!("nix eval {} --apply '{}'", installable, apply),
             exit_code: Some(0),
-            stdout: val.to_compact_string(),
+            stdout: val.to_string(),
             stderr: msg.clone(),
             summary: msg,
         }
@@ -463,7 +473,7 @@ in map (attr:
             kind: NixErrorKind::EvalOrBuildFailure,
             command: format!("nix eval {} --apply <auto-discovery>", installable),
             exit_code: Some(0),
-            stdout: val.to_compact_string(),
+            stdout: val.to_string(),
             stderr: msg.clone(),
             summary: msg,
         }
@@ -546,7 +556,7 @@ in map (sp:
             kind: NixErrorKind::EvalOrBuildFailure,
             command: format!("nix eval {} --apply <explicit>", pkgs_root),
             exit_code: Some(0),
-            stdout: val.to_compact_string(),
+            stdout: val.to_string(),
             stderr: msg.clone(),
             summary: msg,
         }
@@ -711,7 +721,7 @@ fn query_batch_path_info(
     // while still printing JSON for found paths (or printing nothing). Parse what is valid.
     let mut found = BTreeSet::new();
     let mut refs = Vec::new();
-    if let Ok(val) = json::parse(stdout.trim()) {
+    if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
         // Nix 2.19+ object format: { "/nix/store/...": { "references": [...] } | null }
         if let Some(obj) = val.as_object() {
             for (path_key, info) in obj {
