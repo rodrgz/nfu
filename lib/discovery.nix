@@ -1,164 +1,33 @@
 let
   overlaysLib = import ./overlays.nix;
 
-  # Conservative default exclusions so automatic discovery focuses on
-  # independent user applications and never swaps system libraries, drivers,
-  # desktop/WM infrastructure, core shells, or coupled dev toolchains.
-  defaultExclude = [
-    # Wayland/X11 compositors, shells, bars, lockers, portals, desktop helpers
-    "adw-gtk3"
-    "cage"
-    "cliphist"
-    "ddcutil"
-    "dms"
-    "dragon-drop"
-    "dunst"
-    "fuzzel"
-    "grim"
-    "hyprland"
-    "kanshi"
-    "libnotify"
-    "lswt"
-    "mako"
-    "mpvpaper"
-    "niri"
-    "pavucontrol"
-    "pinentry-gnome3"
-    "playerctl"
-    "polkit_gnome"
-    "river"
-    "river-classic"
-    "rofi"
-    "rofi-rbw"
-    "shared-mime-info"
-    "slurp"
-    "swappy"
-    "sway"
-    "sway-contrib"
-    "swaybg"
-    "swayidle"
-    "swaylock"
-    "waybar"
-    "wf-recorder"
-    "wideriver"
-    "wl-clipboard"
-    "wlr-randr"
-    "wluma"
-    "wofi"
-    "xdg-user-dirs"
-    "xdg-utils"
-    "xwayland-satellite"
-    "ydotool"
-
-    # System libraries, core shells, VCS, Nix tooling, secrets, terminals, containers
-    "alacritty"
-    "bash"
-    "bashInteractive"
-    "deadnix"
-    "dix"
-    "distrobox"
-    "docker"
-    "ffmpeg"
-    "fish"
-    "foot"
-    "git"
-    "git-lfs"
-    "gitFull"
-    "glib"
-    "glibc"
-    "gnupg"
-    "imagemagick"
-    "kitty"
-    "libsecret"
-    "man"
-    "man-db"
-    "networkmanager"
-    "nfu"
-    "nil"
-    "nix"
-    "nix-index"
-    "nix-output-monitor"
-    "nixfmt"
-    "nushell"
-    "openssh"
-    "pass"
-    "podman"
-    "qemu"
-    "rbw"
-    "starship"
-    "statix"
-    "tailscale"
-    "tmux"
-    "wezterm"
-    "zellij"
-    "zlib"
-    "zsh"
-
-    # Coupled dev toolchains and compilers
-    "cargo"
-    "clang"
-    "gcc"
-    "go"
-    "google-java-format"
-    "gradle"
-    "jdk"
-    "jdt-language-server"
-    "maven"
-    "nodejs"
-    "nodejs_latest"
-    "pnpm"
-    "python3"
-    "quarkus"
-    "rustc"
-    "temurin-bin-25"
-    "yarn"
-
-    # Themes, icons, cursors, fonts
-    "capitaine-cursors"
-    "nerd-fonts"
-    "noto-fonts"
-    "papirus-icon-theme"
-  ];
-
-  defaultExcludePnameSuffixes = [
-    "-cursors"
-    "-font"
-    "-fonts"
-    "-icon-theme"
-    "-theme"
-  ];
-
-  internalNixpkgsAttrs = [
+  # Nixpkgs fixed-point / package-set API attributes (not installable packages).
+  nixpkgsInternalAttrs = [
     "appendOverlays"
     "buildPackages"
     "callPackage"
     "config"
     "extend"
-    "inputs"
     "lib"
-    "master"
     "newScope"
-    "nfu"
     "override"
     "overlays"
     "pkgs"
     "pkgsCross"
     "pkgsHostTarget"
     "pkgsStatic"
-    "stable"
     "stdenv"
     "system"
     "targetPackages"
-    "unstable"
   ];
 
-  hasSuffix =
-    suffix: str:
-    let
-      sLen = builtins.stringLength suffix;
-      len = builtins.stringLength str;
-    in
-    len >= sLen && builtins.substring (len - sLen) sLen str == suffix;
+  # Structural nixpkgs source subtrees that hold libraries, OS internals, or
+  # pure data/theme/font assets rather than independent user applications.
+  excludedSourceTrees = [
+    "/pkgs/data/"
+    "/pkgs/development/libraries/"
+    "/pkgs/os-specific/"
+  ];
 
   hasPrefix =
     prefix: str:
@@ -177,7 +46,7 @@ let
         map (name: {
           inherit name;
           value = true;
-        }) internalNixpkgsAttrs
+        }) nixpkgsInternalAttrs
       );
     in
     builtins.mapAttrs (
@@ -239,13 +108,6 @@ let
     in
     if res.success && builtins.isBool res.value then res.value else false;
 
-  safePname =
-    pkg:
-    let
-      res = builtins.tryEval (pkg.pname or "");
-    in
-    if res.success && builtins.isString res.value then res.value else "";
-
   safePosition =
     pkg:
     let
@@ -258,24 +120,14 @@ let
     let
       res = builtins.tryEval (pkg.meta.mainProgram or null);
     in
-    if res.success && builtins.isString res.value then res.value else null;
+    if res.success && builtins.isString res.value && res.value != "" then res.value else null;
 
-  safeOutputs =
+  isIndependentApp =
     pkg:
     let
-      res = builtins.tryEval (pkg.outputs or [ ]);
-    in
-    if res.success && builtins.isList res.value then res.value else [ ];
-
-  isSystemLibrary =
-    pkg:
-    let
-      mainProgram = safeMainProgram pkg;
-      outputs = safeOutputs pkg;
       pos = safePosition pkg;
-      hasDevOrStatic = builtins.elem "dev" outputs || builtins.elem "static" outputs;
     in
-    (mainProgram == null && hasDevOrStatic) || hasInfix "/pkgs/development/libraries/" pos;
+    (safeMainProgram pkg) != null && !(builtins.any (tree: hasInfix tree pos) excludedSourceTrees);
 
   collectFromHomeConfig =
     hmCfg:
@@ -389,8 +241,9 @@ let
     ) sortedAttrs;
 
   # Pure automatic discovery for a NixOS, nix-darwin, or Home Manager
-  # evaluation object (`cfg` that exposes `config`, `pkgs`, and optionally
-  # `extendModules`).
+  # evaluation object (`target` exposing `config`, `pkgs`, and optionally
+  # `extendModules`). Uses strictly structural predicates (no hardcoded
+  # package-name denylist); users declare host/session exclusions via `exclude`.
   discoverFromTarget =
     {
       target,
@@ -438,7 +291,7 @@ let
           map (name: {
             inherit name;
             value = true;
-          }) (defaultExclude ++ exclude)
+          }) exclude
         );
         nixpkgsPathStr = toString targetPkgs.path;
         rawPrimaryPkgs =
@@ -465,13 +318,6 @@ let
             in
             pos != "" && hasPrefix nixpkgsPathStr pos;
 
-        isExcludedByPname =
-          pkg:
-          let
-            pname = safePname pkg;
-          in
-          builtins.any (suffix: hasSuffix suffix pname) defaultExcludePnameSuffixes;
-
         discoveredList = builtins.concatLists (
           map (
             pkg:
@@ -488,7 +334,7 @@ let
               in
               if builtins.hasAttr attr excludeSet then
                 [ ]
-              else if isExcludedByPname pkg || isSystemLibrary pkg then
+              else if !(isIndependentApp pkg) then
                 [ ]
               else if !(isUpstreamPackage attr checkAttr pkg) then
                 [ ]
@@ -512,7 +358,6 @@ let
           };
         }) include;
 
-        # Explicit additions override auto-discovered checkAttr if both exist.
         mergedByAttr = builtins.listToAttrs (discoveredList ++ explicitAdditions);
         sortedAttrs = builtins.sort builtins.lessThan (builtins.attrNames mergedByAttr);
       in
@@ -532,10 +377,9 @@ let
 in
 {
   inherit
-    defaultExclude
-    defaultExcludePnameSuffixes
     discoverExplicit
     discoverFromTarget
+    isIndependentApp
     mkTagOverlay
     ;
 }

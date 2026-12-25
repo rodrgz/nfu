@@ -16,10 +16,9 @@ in
     mkOverlay
     ;
   inherit (discovery)
-    defaultExclude
-    defaultExcludePnameSuffixes
     discoverExplicit
     discoverFromTarget
+    isIndependentApp
     mkTagOverlay
     ;
 }
