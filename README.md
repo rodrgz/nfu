@@ -6,15 +6,31 @@ Every update starts from the original package in your primary `nixpkgs` channel 
 
 Your running system is never activated automatically, and `nfu.lock` records exact revisions and `narHash`es so anyone cloning your repository can run a plain `nix build` or `nixos-rebuild` without installing `nfu`.
 
-## Quick start
+## Getting started inside an existing `nix-config`
 
-Run directly with `nix run`:
+### 1. Initialize `nfu` in your flake repository
+
+From the root of your `nix-config` Git repository:
 
 ```bash
+cd /path/to/nix-config
 nix run github:rodrgz/nfu -- init
 ```
 
-Or add `nfu` as a flake input:
+This inspects your flake (`nix flake show --json` and `flake.lock`) and creates:
+
+- `nfu.toml` — target definition (`nixos`, `darwin`, `home-manager`, or `flake-attr`) and input names (`nixpkgs`, `nixpkgs-stable`).
+- `nfu.lock` — versioned override lockfile, starting empty (`{"overrides": {}, "version": 1}`).
+
+You can also pass flags if you have multiple hosts or prefer automatic discovery:
+
+```bash
+nix run github:rodrgz/nfu -- init --target myhost --mode auto
+```
+
+### 2. Wire `nfu` into `flake.nix`
+
+Add `nfu` to `inputs` and apply `nfu.lib.mkOverlay` to your `nixpkgs` overlays:
 
 ```nix
 {
@@ -32,11 +48,23 @@ Or add `nfu` as a flake input:
       inherit inputs;
       lockFile = ./nfu.lock;
     };
+
+    # Pass outputs.overlays.nfu into your NixOS / Darwin / Home Manager pkgs overlays.
   };
 }
 ```
 
-### Optional NixOS / Home Manager / nix-darwin module
+Because `nfu.lib.mkOverlay` is a pure overlay, it works identically for NixOS (including `home-manager.useGlobalPkgs = true`), `nix-darwin`, standalone Home Manager, and `devShells`.
+
+### 3. (Optional) Declare policy with the NixOS, Home Manager, or nix-darwin module
+
+If you want `nfu` installed in your `PATH` and your fallback policy declared in Nix instead of `nfu.toml`, import one of:
+
+- `inputs.nfu.nixosModules.default`
+- `inputs.nfu.homeManagerModules.default`
+- `inputs.nfu.darwinModules.default`
+
+Then configure `programs.nfu`:
 
 ```nix
 {
@@ -56,17 +84,76 @@ Or add `nfu` as a flake input:
       allowLastKnownGood = true;
     };
 
+    # Option A: explicit package list
     packages = {
-      mode = "explicit"; # or "auto"
+      mode = "explicit";
       include = [
         "qutebrowser"
         "codex"
         "firefox"
       ];
     };
+
+    # Option B: automatic discovery of independent user apps
+    # packages = {
+    #   mode = "auto";
+    #   exclude = [ "niri" "waybar" "fish" ]; # optional host/session exclusions
+    # };
   };
 }
 ```
+
+### 4. Track the new files, lock the `nfu` input, and commit
+
+Git flakes ignore untracked files, so stage `nfu.toml` and `nfu.lock` before locking and testing:
+
+```bash
+git add nfu.toml nfu.lock
+nix flake update nfu
+nix flake check
+git add flake.nix flake.lock
+git commit -m "feat(flake): integrate nfu transactional updater"
+```
+
+### 5. Run your first update
+
+Before installing `nfu` into your active system profile, you can invoke it directly via `nix run`:
+
+```bash
+# Inspect current state
+nix run github:rodrgz/nfu -- status
+
+# Preview what an update would change (read-only, no files or refs modified)
+nix run github:rodrgz/nfu -- plan
+
+# Run a transactional update (on the first run, confirms HEAD as the initial baseline)
+nix run github:rodrgz/nfu -- update
+
+# Or validate a flake.lock that was already updated externally (without fetching new inputs)
+nix run github:rodrgz/nfu -- retry
+```
+
+Once a build passes and you want to activate the new configuration (including placing `nfu` on your `PATH` if you enabled `programs.nfu`), run your usual activation command explicitly:
+
+```bash
+sudo nixos-rebuild switch --flake .#myhost
+# or: home-manager switch --flake .#user@host
+```
+
+Afterwards, run `nfu status`, `nfu plan`, `nfu update`, `nfu retry`, and `nfu rollback` directly.
+
+## What lives in your repository
+
+```text
+nix-config/
+├── flake.nix      # declares inputs.nfu and applies nfu.lib.mkOverlay
+├── flake.lock     # standard Nix flake lock
+├── nfu.toml       # target and default input configuration
+├── nfu.lock       # active per-package overrides (versioned with flake.lock)
+└── .git/nfu/      # local-only history ledger (history.jsonl) and failure logs
+```
+
+Anyone cloning `nix-config` can run a standard `nix build` or `nixos-rebuild` directly—`nfu` is not required to evaluate or build an existing `nfu.lock`.
 
 ## Commands
 
