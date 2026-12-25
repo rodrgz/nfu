@@ -6,5 +6,4 @@ pub mod history;
 pub mod json;
 pub mod lockfile;
 pub mod nixops;
-pub mod sha256;
 pub mod toml_lite;

@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::sha256::sha256_hex;
-
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -229,15 +227,15 @@ impl RepoContext {
     pub fn recent_commits_with_distinct_lock(&self, limit: usize) -> Result<Vec<String>, String> {
         let out = run_git_checked(&self.root, &["rev-list", "--max-count=30", "HEAD"])?;
         let mut results = Vec::new();
-        let mut last_hash: Option<String> = None;
+        let mut last_hash: Option<blake3::Hash> = None;
         for line in out.lines() {
             let sha = line.trim();
             if sha.is_empty() {
                 continue;
             }
             if let Some(lock_content) = self.show_file_at(sha, "flake.lock")? {
-                let h = sha256_hex(lock_content.as_bytes());
-                if last_hash.as_deref() != Some(h.as_str()) {
+                let h = blake3::hash(lock_content.as_bytes());
+                if last_hash != Some(h) {
                     results.push(sha.to_string());
                     last_hash = Some(h);
                     if results.len() >= limit {
@@ -291,16 +289,16 @@ impl RepoContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseSnapshot {
     pub head_sha: String,
-    pub flake_lock_hash: Option<String>,
-    pub nfu_lock_hash: Option<String>,
+    pub flake_lock_hash: Option<blake3::Hash>,
+    pub nfu_lock_hash: Option<blake3::Hash>,
 }
 
 impl BaseSnapshot {
     pub fn capture(repo: &RepoContext, lock_file: &str) -> Result<Self, String> {
         Ok(Self {
             head_sha: repo.head_sha()?,
-            flake_lock_hash: file_sha256(&repo.root.join("flake.lock"))?,
-            nfu_lock_hash: file_sha256(&repo.root.join(lock_file))?,
+            flake_lock_hash: file_hash(&repo.root.join("flake.lock"))?,
+            nfu_lock_hash: file_hash(&repo.root.join(lock_file))?,
         })
     }
 
@@ -426,13 +424,13 @@ pub fn atomic_write_file(dest: &Path, content: &str) -> Result<(), String> {
     })
 }
 
-pub fn file_sha256(path: &Path) -> Result<Option<String>, String> {
+pub fn file_hash(path: &Path) -> Result<Option<blake3::Hash>, String> {
     if !path.exists() {
         return Ok(None);
     }
     let bytes = fs::read(path)
         .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
-    Ok(Some(sha256_hex(&bytes)))
+    Ok(Some(blake3::hash(&bytes)))
 }
 
 pub fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {

@@ -11,3 +11,4 @@ name = "nfu"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = "1"
