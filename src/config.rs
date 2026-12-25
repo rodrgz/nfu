@@ -179,6 +179,7 @@ pub struct TargetConfig {
 pub struct RepoConfig {
     pub version: i64,
     pub lock_file: String,
+    pub build_command: Option<String>,
     pub inputs: InputsConfig,
     pub fallback: FallbackConfig,
     pub packages: PackagesConfig,
@@ -190,6 +191,7 @@ pub struct RepoConfig {
 #[derive(Debug, Clone)]
 pub struct EffectivePolicy {
     pub from_nix_module: bool,
+    pub build_command: Option<String>,
     pub inputs: InputsConfig,
     pub fallback: FallbackConfig,
     pub packages: PackagesConfig,
@@ -229,6 +231,11 @@ impl RepoConfig {
             .and_then(|v| v.as_str())
             .unwrap_or("nfu.lock")
             .to_string();
+        let build_command = root
+            .get("build_command")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
 
         let mut inputs = InputsConfig::default();
         if let Some(tbl) = root.get("inputs").and_then(|v| v.as_table()) {
@@ -344,6 +351,7 @@ impl RepoConfig {
         Ok(Self {
             version,
             lock_file,
+            build_command,
             inputs,
             fallback,
             packages,
@@ -382,6 +390,7 @@ impl RepoConfig {
     pub fn fallback_policy(&self) -> EffectivePolicy {
         EffectivePolicy {
             from_nix_module: false,
+            build_command: self.build_command.clone(),
             inputs: self.inputs.clone(),
             fallback: self.fallback.clone(),
             packages: self.packages.clone(),
@@ -394,6 +403,12 @@ impl EffectivePolicy {
         let obj = spec
             .as_object()
             .ok_or_else(|| "programs.nfu._internal.spec must be a JSON object".to_string())?;
+        let build_command = obj
+            .get("buildCommand")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| base.build_command.clone());
         let mut inputs = base.inputs.clone();
         if let Some(in_obj) = obj.get("inputs").and_then(|v| v.as_object()) {
             if let Some(p) = in_obj.get("primary").and_then(|v| v.as_str()) {
@@ -471,6 +486,7 @@ impl EffectivePolicy {
 
         Ok(Self {
             from_nix_module: true,
+            build_command,
             inputs,
             fallback,
             packages,

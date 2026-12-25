@@ -354,7 +354,7 @@ Commands:
   rollback   Revert flake.lock + nfu.lock together, revert one input, or show validated recovery
 
 Options:
-  -v, --verbose   Stream live build/check output (including nom when in TTY) and detailed logs
+  -v, --verbose   Stream live build/check output and detailed logs
   -h, --help      Show this help message
   -V, --version   Show version
 "#

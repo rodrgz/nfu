@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -7,10 +6,6 @@ use std::process::{Command, Output, Stdio};
 use crate::config::{ManagedPackage, PackagesConfig, TargetConfig};
 use crate::gitops::check_interrupted;
 use crate::json::{self, JsonValue};
-
-extern "C" {
-    fn isatty(fd: i32) -> i32;
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NixErrorKind {
@@ -742,7 +737,7 @@ fn query_batch_path_info(
 pub fn build_no_link(
     cwd: &Path,
     installable: &str,
-    prefer_nom: bool,
+    build_command: Option<&str>,
     stream_output: bool,
 ) -> Result<(), NixError> {
     check_interrupted().map_err(|msg| NixError {
@@ -754,18 +749,15 @@ pub fn build_no_link(
         summary: msg,
     })?;
 
-    let use_nom = prefer_nom && should_use_nom();
-    let (bin, args) = if use_nom {
-        (
-            "nom",
-            vec!["build", "--no-link", "--no-update-lock-file", installable],
-        )
+    // Only delegate to a user-configured build wrapper when streaming live
+    // verbose output; captured runs always invoke `nix` directly so stderr
+    // error classification remains deterministic.
+    let bin = if stream_output {
+        build_command.unwrap_or("nix")
     } else {
-        (
-            "nix",
-            vec!["build", "--no-link", "--no-update-lock-file", installable],
-        )
+        "nix"
     };
+    let args = vec!["build", "--no-link", "--no-update-lock-file", installable];
     let cmd_desc = format!("{} {}", bin, args.join(" "));
 
     if stream_output {
@@ -896,27 +888,6 @@ pub fn drv_short_names(drvs: &[String], max_items: usize) -> String {
     }
     let collected: Vec<String> = names.into_iter().take(max_items).collect();
     collected.join(", ")
-}
-
-fn should_use_nom() -> bool {
-    if env::var_os("NFU_NO_NOM").is_some() {
-        return false;
-    }
-    let tty = unsafe { isatty(1) == 1 };
-    if !tty {
-        return false;
-    }
-    command_in_path("nom")
-}
-
-fn command_in_path(name: &str) -> bool {
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var).any(|dir| {
-        let p = dir.join(name);
-        p.is_file()
-    })
 }
 
 fn nix_string(s: &str) -> String {

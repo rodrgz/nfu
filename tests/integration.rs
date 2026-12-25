@@ -315,7 +315,6 @@ exit 1
         Command::new(bin)
             .current_dir(&self.repo_dir)
             .env("PATH", new_path)
-            .env("NFU_NO_NOM", "1")
             .args(args)
             .output()
             .expect("run nfu")

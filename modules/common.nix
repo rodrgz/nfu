@@ -52,6 +52,15 @@ in
       description = "Path to nfu.lock relative to the flake or as a Nix path.";
     };
 
+    buildCommand = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        Optional Nix-compatible build command used when streaming live build output
+        with -v/--verbose (e.g. "nom"). Defaults to standard "nix".
+      '';
+    };
+
     inputs = {
       primary = mkOption {
         type = types.str;
@@ -163,6 +172,7 @@ in
       spec = {
         version = 1;
         enable = cfg.enable;
+        buildCommand = cfg.buildCommand;
         inputs = {
           inherit (cfg.inputs) primary stable;
         };

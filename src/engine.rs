@@ -564,7 +564,13 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
         opts.quiet,
         &format!("Running full validation for '{}'...", target.name),
     );
-    run_full_validation(&wt, target, opts.verbose).map_err(|e| {
+    run_full_validation(
+        &wt,
+        target,
+        eval.policy.build_command.as_deref(),
+        opts.verbose,
+    )
+    .map_err(|e| {
         record_failure(
             &history,
             "update",
@@ -681,7 +687,12 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
         opts.quiet,
         &format!("Running full validation for '{}'...", target.name),
     );
-    if let Err(e) = run_full_validation(&wt, target, opts.verbose) {
+    if let Err(e) = run_full_validation(
+        &wt,
+        target,
+        eval.policy.build_command.as_deref(),
+        opts.verbose,
+    ) {
         drop(wt);
         let mut msg = record_failure(
             &history,
@@ -978,7 +989,7 @@ fn validate_commit_as_baseline(
     })?;
     let packages = discover_packages(&wt, target, &policy).unwrap_or_default();
 
-    run_full_validation(&wt, target, verbose).map_err(|e| {
+    run_full_validation(&wt, target, policy.build_command.as_deref(), verbose).map_err(|e| {
         if e.kind == NixErrorKind::NetworkInconclusive {
             BaselineError::Network(e.format_diagnostic())
         } else {
@@ -1523,7 +1534,12 @@ fn probe_package_candidate(
             pkg.attr, source_label
         );
     }
-    match nixops::build_no_link(wt_path, installable, verbose, verbose) {
+    match nixops::build_no_link(
+        wt_path,
+        installable,
+        policy.build_command.as_deref(),
+        verbose,
+    ) {
         Ok(()) => Ok(ProbeOutcome::Passed),
         Err(e) if e.kind == NixErrorKind::NetworkInconclusive => Err(EvalDiag {
             headline: format!(
@@ -1690,13 +1706,14 @@ fn probe_baseline_packages_in_candidate(
 fn run_full_validation(
     wt: &WorktreeGuard,
     target: &TargetConfig,
+    build_command: Option<&str>,
     verbose: bool,
 ) -> Result<(), NixError> {
     if target.checks {
         nixops::flake_check(wt.path(), verbose)?;
     }
     let build_inst = target.target_type.build_installable(&target.attr);
-    nixops::build_no_link(wt.path(), &build_inst, true, verbose)?;
+    nixops::build_no_link(wt.path(), &build_inst, build_command, verbose)?;
     Ok(())
 }
 
