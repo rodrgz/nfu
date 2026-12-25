@@ -106,6 +106,7 @@ pub struct FallbackConfig {
     pub allow_stable: bool,
     pub allow_last_known_good: bool,
     pub remote_cache_check: bool,
+    pub remote_caches: Vec<String>,
 }
 
 impl Default for FallbackConfig {
@@ -116,6 +117,7 @@ impl Default for FallbackConfig {
             allow_stable: true,
             allow_last_known_good: true,
             remote_cache_check: false,
+            remote_caches: Vec::new(),
         }
     }
 }
@@ -258,6 +260,9 @@ impl RepoConfig {
             }
             if let Some(b) = tbl.get("remote_cache_check").and_then(|v| v.as_bool()) {
                 fallback.remote_cache_check = b;
+            }
+            if let Some(arr) = tbl.get("remote_caches").and_then(|v| v.as_array()) {
+                fallback.remote_caches = toml_string_vec(arr, "fallback.remote_caches")?;
             }
         }
 
@@ -418,6 +423,12 @@ impl EffectivePolicy {
             }
             if let Some(b) = fb.get("remoteCacheCheck").and_then(|v| v.as_bool()) {
                 fallback.remote_cache_check = b;
+            }
+            if let Some(arr) = fb.get("remoteCaches").and_then(|v| v.as_array()) {
+                fallback.remote_caches = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
             }
         }
 

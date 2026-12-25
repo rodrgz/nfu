@@ -94,7 +94,16 @@ in
       remoteCacheCheck = mkOption {
         type = types.bool;
         default = false;
-        description = "When true, also verify transitive closure availability on cache.nixos.org.";
+        description = "When true, also verify transitive closure availability on remote binary caches.";
+      };
+
+      remoteCaches = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = ''
+          Remote binary cache URLs checked when remoteCacheCheck is true.
+          When empty, nfu uses the configured Nix substituters (falling back to https://cache.nixos.org).
+        '';
       };
     };
 
@@ -164,6 +173,7 @@ in
             allowStable
             allowLastKnownGood
             remoteCacheCheck
+            remoteCaches
             ;
         };
         packages = {

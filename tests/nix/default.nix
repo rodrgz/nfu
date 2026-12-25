@@ -178,6 +178,10 @@ let
             primary = "nixpkgs";
             stable = "nixpkgs-stable";
           };
+          fallback.remoteCaches = [
+            "https://cache.nixos.org"
+            "https://custom.cachix.org"
+          ];
           packages = {
             mode = "explicit";
             include = [ "hello" ];
@@ -304,9 +308,14 @@ in
     {
       condition =
         evalNixosModule.config.programs.nfu._internal.spec.inputs.primary == "nixpkgs"
+        &&
+          evalNixosModule.config.programs.nfu._internal.spec.fallback.remoteCaches == [
+            "https://cache.nixos.org"
+            "https://custom.cachix.org"
+          ]
         && evalNixosModule.config.programs.nfu._internal.spec.packages.include == [ "hello" ]
         && builtins.elem nfuPackage evalNixosModule.config.environment.systemPackages;
-      message = "nixosModules.default must export _internal.spec and install nfu package";
+      message = "nixosModules.default must export _internal.spec (including remoteCaches) and install nfu package";
     }
     {
       condition =

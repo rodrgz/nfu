@@ -152,6 +152,12 @@ case "$sub" in
     ;;
   eval)
     all_args="$*"
+    if echo "$all_args" | grep -q ".outPath"; then
+      rev="$(cur_rev)"
+      src="$(qb_override_source)"
+      printf '/nix/store/out-%s-%s-qutebrowser\n' "$rev" "$src"
+      exit 0
+    fi
     if echo "$all_args" | grep -q "hello.drvPath"; then
       if [ "$(read_flag fail-local-module)" = "1" ]; then
         echo "error: syntax error, unexpected '}}', at hosts/lambda/default.nix:12:1" >&2
@@ -174,6 +180,51 @@ case "$sub" in
       printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev"
       exit 0
     fi
+    ;;
+  config)
+    sub2="${{1:-}}"
+    key="${{2:-}}"
+    if [ "$sub2" = "show" ] && [ "$key" = "substituters" ]; then
+      printf 'https://cache.nixos.org https://custom.cachix.org\n'
+      exit 0
+    fi
+    exit 0
+    ;;
+  path-info)
+    all_args="$*"
+    if echo "$all_args" | grep -q -- "--recursive"; then
+      # Simulate split closure: neither cache alone has the full recursive closure for rev-SPLIT:primary.
+      if echo "$all_args" | grep -q "out-rev-SPLIT-primary-qutebrowser"; then
+        exit 1
+      fi
+      if echo "$all_args" | grep -q "out-rev-MISS-primary-qutebrowser"; then
+        exit 1
+      fi
+      exit 0
+    fi
+    if echo "$all_args" | grep -q -- "--json"; then
+      if echo "$all_args" | grep -q "https://custom.cachix.org"; then
+        if echo "$all_args" | grep -q "out-rev-SPLIT-primary-qutebrowser"; then
+          printf '{{"/nix/store/out-rev-SPLIT-primary-qutebrowser":{{"references":["/nix/store/base-glibc"]}}}}\n'
+          exit 0
+        fi
+        if echo "$all_args" | grep -q "out-rev-MISS-primary-qutebrowser"; then
+          printf '{{"/nix/store/out-rev-MISS-primary-qutebrowser":{{"references":["/nix/store/missing-dep"]}}}}\n'
+          exit 0
+        fi
+        printf '{{}}\n'
+        exit 0
+      fi
+      if echo "$all_args" | grep -q "https://cache.nixos.org"; then
+        if echo "$all_args" | grep -q "/nix/store/base-glibc"; then
+          printf '{{"/nix/store/base-glibc":{{"references":[]}}}}\n'
+          exit 0
+        fi
+        printf '{{}}\n'
+        exit 0
+      fi
+    fi
+    exit 1
     ;;
   build)
     all_args="$*"
@@ -695,6 +746,64 @@ include = []
     let out_empty = h.run_nfu(&["plan"]);
     assert!(out_empty.status.success());
     assert!(String::from_utf8_lossy(&out_empty.stdout).contains("empty include list"));
+}
+
+#[test]
+fn multiple_remote_caches_support_split_closures_and_detect_missing_deps() {
+    let h = TestHarness::new("multi-remote-cache");
+    fs::write(
+        h.repo_dir.join("nfu.toml"),
+        r#"version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+stable = "nixpkgs-stable"
+
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+checks = true
+
+[fallback]
+enable = true
+prefer_binary_cache = true
+allow_stable = true
+allow_last_known_good = true
+remote_cache_check = true
+remote_caches = ["https://cache.nixos.org", "https://custom.cachix.org"]
+
+[packages]
+mode = "explicit"
+include = ["qutebrowser"]
+"#,
+    )
+    .unwrap();
+    h.git(&["add", "nfu.toml"]);
+    h.git(&["commit", "-m", "chore: enable multi-cache remote check"]);
+
+    // 1. Package hosted on custom.cachix.org referencing base-glibc on cache.nixos.org -> passes primary!
+    h.set_next_flake_lock("rev-SPLIT", "sha256-hash-SPLIT=", "other-SPLIT");
+    let out_split = h.run_nfu(&["plan"]);
+    assert!(
+        out_split.status.success(),
+        "split-cache plan failed: {}",
+        String::from_utf8_lossy(&out_split.stderr)
+    );
+    let stdout_split = String::from_utf8_lossy(&out_split.stdout);
+    assert!(stdout_split.contains("Overrides: none active"));
+
+    // 2. Package references missing-dep absent from ALL caches -> falls back to nixpkgs-stable!
+    h.set_next_flake_lock("rev-MISS", "sha256-hash-MISS=", "other-MISS");
+    let out_miss = h.run_nfu(&["plan"]);
+    assert!(
+        out_miss.status.success(),
+        "missing-dep plan failed: {}",
+        String::from_utf8_lossy(&out_miss.stderr)
+    );
+    let stdout_miss = String::from_utf8_lossy(&out_miss.stdout);
+    assert!(stdout_miss.contains("[opened] qutebrowser"));
+    assert!(stdout_miss.contains("nixpkgs-stable"));
 }
 
 #[test]

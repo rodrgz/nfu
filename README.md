@@ -82,6 +82,9 @@ Then configure `programs.nfu`:
       preferBinaryCache = true;
       allowStable = true;
       allowLastKnownGood = true;
+      # Optional: require transitive closure on remote caches (defaults to Nix's configured substituters)
+      # remoteCacheCheck = true;
+      # remoteCaches = [ "https://cache.nixos.org" "https://your-cache.cachix.org" ];
     };
 
     # Option A: explicit package list

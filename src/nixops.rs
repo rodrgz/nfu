@@ -564,14 +564,125 @@ pub fn dry_run_installables(cwd: &Path, installables: &[String]) -> Result<DryRu
     Ok(parse_dry_run_output(&stderr))
 }
 
-pub fn remote_cache_has_closure(
+pub const DEFAULT_REMOTE_CACHE: &str = "https://cache.nixos.org";
+
+/// Reads configured Nix substituters (`substituters` + `extra-substituters`) from
+/// `nix config show`, preserving order and deduplicating. Falls back to `https://cache.nixos.org`.
+pub fn configured_substituters(cwd: &Path) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = BTreeSet::new();
+    for key in ["substituters", "extra-substituters"] {
+        if let Ok(out) = run_nix(cwd, &["config", "show", key]) {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for token in text.split_whitespace() {
+                    if !token.is_empty() && seen.insert(token.to_string()) {
+                        urls.push(token.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if urls.is_empty() {
+        urls.push(DEFAULT_REMOTE_CACHE.to_string());
+    }
+    urls
+}
+
+/// Checks whether the transitive runtime closure of `installable` is available
+/// across the configured remote binary caches (`store_urls`).
+///
+/// - For a single cache, runs `nix path-info --recursive --store <url> <outPath>`.
+/// - For multiple caches, first checks if any single cache holds the full recursive
+///   closure; otherwise performs a batched BFS across the union of caches so packages
+///   hosted on a custom cache (e.g. Cachix/Attic) with base dependencies on
+///   `cache.nixos.org` are accurately recognized as cached.
+pub fn remote_caches_have_closure(
     cwd: &Path,
     installable: &str,
-    store_url: &str,
+    store_urls: &[String],
 ) -> Result<bool, NixError> {
+    let urls: Vec<String> = if store_urls.is_empty() {
+        vec![DEFAULT_REMOTE_CACHE.to_string()]
+    } else {
+        store_urls.to_vec()
+    };
+
     let out_path_attr = format!("{}.outPath", installable);
     let out_path = eval_raw(cwd, &out_path_attr)?;
-    let args = ["path-info", "--recursive", "--store", store_url, &out_path];
+
+    // Fast path: check if any single cache holds the entire recursive closure.
+    for url in &urls {
+        let args = ["path-info", "--recursive", "--store", url.as_str(), &out_path];
+        let out = run_nix(cwd, &args)?;
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let combined = format!("{}\n{}", stdout, stderr);
+        if is_network_error_text(&combined) {
+            return Err(NixError {
+                kind: NixErrorKind::NetworkInconclusive,
+                command: format!("nix {}", args.join(" ")),
+                exit_code: out.status.code(),
+                stdout,
+                stderr: stderr.clone(),
+                summary: first_meaningful_line(&stderr)
+                    .unwrap_or_else(|| format!("remote binary cache '{}' query failed", url)),
+            });
+        }
+        if out.status.success() {
+            return Ok(true);
+        }
+    }
+
+    if urls.len() <= 1 {
+        return Ok(false);
+    }
+
+    // Split-cache closure BFS: verify every reachable store path exists in at least one cache.
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut frontier: Vec<String> = vec![out_path];
+
+    while !frontier.is_empty() {
+        let mut unresolved: Vec<String> = frontier
+            .drain(..)
+            .filter(|p| visited.insert(p.clone()))
+            .collect();
+        if unresolved.is_empty() {
+            break;
+        }
+        let mut next_refs: BTreeSet<String> = BTreeSet::new();
+
+        for url in &urls {
+            if unresolved.is_empty() {
+                break;
+            }
+            let (found_paths, refs) = query_batch_path_info(cwd, url, &unresolved)?;
+            for r in refs {
+                if !visited.contains(&r) {
+                    next_refs.insert(r);
+                }
+            }
+            unresolved.retain(|p| !found_paths.contains(p));
+        }
+
+        if !unresolved.is_empty() {
+            return Ok(false);
+        }
+        frontier.extend(next_refs);
+    }
+
+    Ok(true)
+}
+
+fn query_batch_path_info(
+    cwd: &Path,
+    store_url: &str,
+    paths: &[String],
+) -> Result<(BTreeSet<String>, Vec<String>), NixError> {
+    let mut args = vec!["path-info", "--json", "--store", store_url];
+    for p in paths {
+        args.push(p.as_str());
+    }
     let out = run_nix(cwd, &args)?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -584,10 +695,48 @@ pub fn remote_cache_has_closure(
             stdout,
             stderr: stderr.clone(),
             summary: first_meaningful_line(&stderr)
-                .unwrap_or_else(|| "remote binary cache query failed".to_string()),
+                .unwrap_or_else(|| format!("remote binary cache '{}' query failed", store_url)),
         });
     }
-    Ok(out.status.success())
+
+    // Note: `nix path-info --json` may exit non-zero when some requested paths are missing
+    // while still printing JSON for found paths (or printing nothing). Parse what is valid.
+    let mut found = BTreeSet::new();
+    let mut refs = Vec::new();
+    if let Ok(val) = json::parse(stdout.trim()) {
+        // Nix 2.19+ object format: { "/nix/store/...": { "references": [...] } | null }
+        if let Some(obj) = val.as_object() {
+            for (path_key, info) in obj {
+                if let Some(info_obj) = info.as_object() {
+                    found.insert(path_key.clone());
+                    if let Some(ref_arr) = info_obj.get("references").and_then(|v| v.as_array()) {
+                        for r in ref_arr {
+                            if let Some(rs) = r.as_str() {
+                                refs.push(rs.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(arr) = val.as_array() {
+            // Older Nix array format: [ { "path": "/nix/store/...", "references": [...] } ]
+            for entry in arr {
+                if let Some(eobj) = entry.as_object() {
+                    if let Some(p) = eobj.get("path").and_then(|v| v.as_str()) {
+                        found.insert(p.to_string());
+                        if let Some(ref_arr) = eobj.get("references").and_then(|v| v.as_array()) {
+                            for r in ref_arr {
+                                if let Some(rs) = r.as_str() {
+                                    refs.push(rs.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((found, refs))
 }
 
 pub fn build_no_link(cwd: &Path, installable: &str, prefer_nom: bool) -> Result<(), NixError> {

@@ -1389,19 +1389,26 @@ fn probe_package_candidate(
 
     if non_trivial_builds.is_empty() {
         if policy.fallback.remote_cache_check {
-            match nixops::remote_cache_has_closure(wt_path, installable, "https://cache.nixos.org")
-            {
+            let caches = if policy.fallback.remote_caches.is_empty() {
+                nixops::configured_substituters(wt_path)
+            } else {
+                policy.fallback.remote_caches.clone()
+            };
+            match nixops::remote_caches_have_closure(wt_path, installable, &caches) {
                 Ok(true) => return Ok(ProbeOutcome::Passed),
                 Ok(false) => {
                     return Ok(ProbeOutcome::Failed {
                         reason: OverrideReason::CacheMiss,
                         detail: format!(
-                            "{} missing transitive closure on https://cache.nixos.org",
-                            source_label
+                            "{} missing transitive closure on remote caches ({})",
+                            source_label,
+                            caches.join(", ")
                         ),
                         log: format!(
-                            "Remote cache check failed for {} ({})\n",
-                            installable, source_label
+                            "Remote cache check failed for {} ({}) across [{}]\n",
+                            installable,
+                            source_label,
+                            caches.join(", ")
                         ),
                     });
                 }
