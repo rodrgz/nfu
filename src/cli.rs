@@ -165,7 +165,11 @@ fn parse_plan(args: &[String]) -> Result<ParsedCommand, String> {
         i += 1;
     }
     Ok(ParsedCommand::Plan {
-        opts: PlanOptions { target, inputs },
+        opts: PlanOptions {
+            target,
+            inputs,
+            quiet: json,
+        },
         json,
     })
 }
@@ -198,6 +202,7 @@ fn parse_update(args: &[String]) -> Result<ParsedCommand, String> {
             target,
             inputs,
             no_commit,
+            quiet: json,
         },
         json,
     })
@@ -222,7 +227,11 @@ fn parse_retry(args: &[String]) -> Result<ParsedCommand, String> {
         i += 1;
     }
     Ok(ParsedCommand::Retry {
-        opts: RetryOptions { target, no_commit },
+        opts: RetryOptions {
+            target,
+            no_commit,
+            quiet: json,
+        },
         json,
     })
 }

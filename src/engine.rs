@@ -33,6 +33,7 @@ pub struct InitOptions {
 pub struct PlanOptions {
     pub target: Option<String>,
     pub inputs: Vec<String>,
+    pub quiet: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -40,12 +41,14 @@ pub struct UpdateOptions {
     pub target: Option<String>,
     pub inputs: Vec<String>,
     pub no_commit: bool,
+    pub quiet: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct RetryOptions {
     pub target: Option<String>,
     pub no_commit: bool,
+    pub quiet: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -366,6 +369,12 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
     let old_overrides = old_nfu_lock.effective_overrides(&target.name);
 
     let wt = repo.create_worktree(&base_head)?;
+    // Mirror any uncommitted local tracked changes into the read-only plan worktree
+    // so users can preview `nfu plan` even before committing flake/config edits.
+    let dirty_files = repo.dirty_tracked_files()?;
+    wt.overlay_local_tracked_changes(repo, &dirty_files)?;
+
+    progress(opts.quiet, "Updating flake inputs in isolated worktree...");
     if let Err(e) = nixops::flake_update(wt.path(), &opts.inputs) {
         return Err(record_failure(
             &history,
@@ -387,6 +396,8 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
         &history,
         &cand_flake_lock,
         &base_head,
+        true,
+        opts.quiet,
     )
     .map_err(|diag| record_failure(&history, "plan", &target.name, &diag.headline, &diag.log))?;
 
@@ -398,6 +409,12 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
     let mut notes = vec![
         "Dry-run plan only: working directory, locks, and refs were not modified.".to_string(),
     ];
+    if !eval.planned_local_builds.is_empty() {
+        notes.push(format!(
+            "Packages permitted to build locally (skipped during dry-run plan, verified during update): {}",
+            eval.planned_local_builds.join(", ")
+        ));
+    }
     append_empty_packages_warning(&eval, &mut notes);
 
     Ok(RunReport {
@@ -454,6 +471,13 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
 
     // Step 1: On first run (no validated ref yet), confirm HEAD baseline with a build.
     if repo.get_validated_commit(&target.name).is_none() {
+        progress(
+            opts.quiet,
+            &format!(
+                "No validated baseline yet; confirming current HEAD ({})...",
+                short_sha(&snapshot.head_sha)
+            ),
+        );
         match validate_commit_as_baseline(repo, &config, target, &history, &snapshot.head_sha) {
             Ok(()) => {
                 notes.push(format!(
@@ -487,6 +511,7 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
     let old_overrides = old_nfu_lock.effective_overrides(&target.name);
 
     let wt = repo.create_worktree(&snapshot.head_sha)?;
+    progress(opts.quiet, "Updating flake inputs in isolated worktree...");
     if let Err(e) = nixops::flake_update(wt.path(), &opts.inputs) {
         return Err(record_failure(
             &history,
@@ -511,10 +536,16 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
         &history,
         &cand_flake_lock,
         &snapshot.head_sha,
+        false,
+        opts.quiet,
     )
     .map_err(|diag| record_failure(&history, "update", &target.name, &diag.headline, &diag.log))?;
 
     // Step 4: Full validation (nix flake check + full target build with --no-link).
+    progress(
+        opts.quiet,
+        &format!("Running full validation for '{}'...", target.name),
+    );
     run_full_validation(&wt, target).map_err(|e| {
         record_failure(
             &history,
@@ -602,6 +633,8 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
         &history,
         &cand_flake_lock,
         &snapshot.head_sha,
+        false,
+        opts.quiet,
     );
 
     let eval = match eval_res {
@@ -616,6 +649,10 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
         }
     };
 
+    progress(
+        opts.quiet,
+        &format!("Running full validation for '{}'...", target.name),
+    );
     if let Err(e) = run_full_validation(&wt, target) {
         drop(wt);
         let mut msg = record_failure(
@@ -935,6 +972,7 @@ struct CandidateEvalResult {
     policy: EffectivePolicy,
     packages: Vec<ManagedPackage>,
     selected_overrides: BTreeMap<String, OverrideEntry>,
+    planned_local_builds: Vec<String>,
 }
 
 struct EvalDiag {
@@ -944,6 +982,7 @@ struct EvalDiag {
     is_local_module: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_candidate_in_worktree(
     wt: &WorktreeGuard,
     repo: &RepoContext,
@@ -952,6 +991,8 @@ fn evaluate_candidate_in_worktree(
     history: &HistoryStore,
     candidate_flake_lock: &FlakeLock,
     base_head: &str,
+    dry_run_only: bool,
+    quiet: bool,
 ) -> Result<CandidateEvalResult, EvalDiag> {
     // 1. Reset overrides for this target to empty in the worktree (zero-trust reevaluation).
     let wt_lock_path = wt.path().join(&config.lock_file);
@@ -992,6 +1033,10 @@ fn evaluate_candidate_in_worktree(
     })?;
 
     // 4. Discover managed packages (with baseline fallback if a newly broken package broke discovery).
+    progress(
+        quiet,
+        &format!("Discovering managed packages for '{}'...", target.name),
+    );
     let packages = match discover_packages(wt, target, &policy) {
         Ok(pkgs) => pkgs,
         Err(e) if e.kind == NixErrorKind::NetworkInconclusive => {
@@ -1028,12 +1073,20 @@ fn evaluate_candidate_in_worktree(
             policy,
             packages,
             selected_overrides: BTreeMap::new(),
+            planned_local_builds: Vec::new(),
         });
     }
 
     let candidate_primary_rev = candidate_flake_lock.root_input_rev(&policy.inputs.primary);
 
     // 5. Single batched dry-run for all evaluable packages on the primary channel.
+    progress(
+        quiet,
+        &format!(
+            "Querying binary cache for {} managed package(s)...",
+            packages.len()
+        ),
+    );
     let mut batch_installables = Vec::new();
     for pkg in &packages {
         if pkg.eval_ok {
@@ -1063,14 +1116,17 @@ fn evaluate_candidate_in_worktree(
         }
     })?;
 
-    let built_set: BTreeSet<String> = batch_plan.will_be_built.iter().cloned().collect();
+    let non_trivial_batch = nixops::filter_non_trivial_drvs(&batch_plan.will_be_built);
+    let raw_built_set: BTreeSet<String> = batch_plan.will_be_built.iter().cloned().collect();
+    let has_non_trivial_builds = !non_trivial_batch.is_empty();
     let any_direct_drv_match = packages
         .iter()
-        .any(|p| p.eval_ok && !p.drv_path.is_empty() && built_set.contains(&p.drv_path));
-    let force_individual_probe = !built_set.is_empty() && !any_direct_drv_match;
+        .any(|p| p.eval_ok && !p.drv_path.is_empty() && raw_built_set.contains(&p.drv_path));
+    let force_individual_probe = has_non_trivial_builds && !any_direct_drv_match;
 
     // 6. Per-package 4-step selection waterfall.
     let mut selected_overrides: BTreeMap<String, OverrideEntry> = BTreeMap::new();
+    let mut planned_local_builds: Vec<String> = Vec::new();
 
     for pkg in &packages {
         check_interrupted().map_err(|e| EvalDiag {
@@ -1092,7 +1148,9 @@ fn evaluate_candidate_in_worktree(
 
         let primary_needs_probe = !pkg.eval_ok
             || force_individual_probe
-            || (!pkg.drv_path.is_empty() && built_set.contains(&pkg.drv_path))
+            || (has_non_trivial_builds
+                && !pkg.drv_path.is_empty()
+                && raw_built_set.contains(&pkg.drv_path))
             || policy.fallback.remote_cache_check;
 
         if !primary_needs_probe {
@@ -1117,16 +1175,33 @@ fn evaluate_candidate_in_worktree(
                 log: format!("Package '{}' failed evaluation on primary channel.\n", pkg.attr),
             }
         } else {
-            probe_package_candidate(wt.path(), &inst, pkg, &policy, &policy.inputs.primary)?
+            probe_package_candidate(
+                wt.path(),
+                &inst,
+                pkg,
+                &policy,
+                &policy.inputs.primary,
+                dry_run_only,
+            )?
         };
 
         let (primary_reason, primary_detail, mut failure_log) = match primary_outcome {
             ProbeOutcome::Passed => continue,
+            ProbeOutcome::PlannedLocalBuild => {
+                planned_local_builds.push(pkg.attr.clone());
+                continue;
+            }
             ProbeOutcome::Failed {
                 reason,
                 detail,
                 log,
-            } => (reason, detail, log),
+            } => {
+                progress(
+                    quiet,
+                    &format!("Probing fallback for '{}' ({})...", pkg.attr, detail),
+                );
+                (reason, detail, log)
+            }
         };
 
         // Fallback Step 3: Stable input
@@ -1150,8 +1225,15 @@ fn evaluate_candidate_in_worktree(
                     Some((pkg.attr.clone(), probe_entry.clone())),
                 )?;
 
-                match probe_package_candidate(wt.path(), &inst, pkg, &policy, stable_input)? {
-                    ProbeOutcome::Passed => {
+                match probe_package_candidate(
+                    wt.path(),
+                    &inst,
+                    pkg,
+                    &policy,
+                    stable_input,
+                    dry_run_only,
+                )? {
+                    ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild => {
                         selected_overrides.insert(pkg.attr.clone(), probe_entry);
                         continue;
                     }
@@ -1203,8 +1285,9 @@ fn evaluate_candidate_in_worktree(
                     pkg,
                     &policy,
                     &format!("last-known-good ({})", lkg_rec.locked.short_rev()),
+                    dry_run_only,
                 )? {
-                    ProbeOutcome::Passed => {
+                    ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild => {
                         selected_overrides.insert(pkg.attr.clone(), probe_entry);
                         continue;
                     }
@@ -1257,11 +1340,13 @@ fn evaluate_candidate_in_worktree(
         policy,
         packages,
         selected_overrides,
+        planned_local_builds,
     })
 }
 
 enum ProbeOutcome {
     Passed,
+    PlannedLocalBuild,
     Failed {
         reason: OverrideReason,
         detail: String,
@@ -1275,6 +1360,7 @@ fn probe_package_candidate(
     pkg: &ManagedPackage,
     policy: &EffectivePolicy,
     source_label: &str,
+    dry_run_only: bool,
 ) -> Result<ProbeOutcome, EvalDiag> {
     let dry_res = nixops::dry_run_installables(wt_path, &[installable.to_string()]);
     let plan = match dry_res {
@@ -1299,7 +1385,9 @@ fn probe_package_candidate(
         }
     };
 
-    if plan.will_be_built.is_empty() {
+    let non_trivial_builds = nixops::filter_non_trivial_drvs(&plan.will_be_built);
+
+    if non_trivial_builds.is_empty() {
         if policy.fallback.remote_cache_check {
             match nixops::remote_cache_has_closure(wt_path, installable, "https://cache.nixos.org")
             {
@@ -1340,10 +1428,10 @@ fn probe_package_candidate(
         return Ok(ProbeOutcome::Passed);
     }
 
-    // Derivations need to be built locally.
+    // Non-trivial derivations need to be built locally.
     let must_have_binary = policy.fallback.prefer_binary_cache && !pkg.allow_local_build;
     if must_have_binary {
-        let drvs = nixops::drv_short_names(&plan.will_be_built, 4);
+        let drvs = nixops::drv_short_names(&non_trivial_builds, 4);
         return Ok(ProbeOutcome::Failed {
             reason: OverrideReason::CacheMiss,
             detail: format!("{} requires local build ({})", source_label, drvs),
@@ -1352,6 +1440,11 @@ fn probe_package_candidate(
                 installable, source_label, plan.raw_stderr
             ),
         });
+    }
+
+    // In `nfu plan` (dry-run), skip downloading/compiling large unfree packages locally.
+    if dry_run_only {
+        return Ok(ProbeOutcome::PlannedLocalBuild);
     }
 
     // Local build is permitted: actually build it with --no-link to prove it succeeds!
@@ -1371,6 +1464,12 @@ fn probe_package_candidate(
             detail: format!("{} local build failed ({})", source_label, e.summary),
             log: e.format_diagnostic(),
         }),
+    }
+}
+
+fn progress(quiet: bool, msg: &str) {
+    if !quiet {
+        eprintln!("[nfu] {}", msg);
     }
 }
 

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::env;
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -635,6 +636,34 @@ pub fn flake_check(cwd: &Path) -> Result<(), NixError> {
     Ok(())
 }
 
+/// Returns true when a `.drv` file explicitly declares itself as a trivial
+/// local-only derivation (`preferLocalBuild = true` or `allowSubstitutes = false`),
+/// such as lightweight `makeWrapper`/`symlinkJoin` wrappers (e.g. `gradle`, `zathura`).
+/// Hydra does not cache these; only non-trivial derivations represent a real cache miss.
+pub fn is_trivial_local_drv(drv_path: &str) -> bool {
+    let Ok(content) = fs::read_to_string(drv_path) else {
+        return false;
+    };
+    is_trivial_local_drv_content(&content)
+}
+
+pub fn is_trivial_local_drv_content(content: &str) -> bool {
+    // Classic ATerm .drv env entries
+    content.contains("(\"preferLocalBuild\",\"1\")")
+        || content.contains("(\"allowSubstitutes\",\"\")")
+        || content.contains("(\"allowSubstitutes\",\"0\")")
+        // __structuredAttrs JSON embedded in .drv env
+        || content.contains("\\\"preferLocalBuild\\\":true")
+        || content.contains("\\\"allowSubstitutes\\\":false")
+}
+
+pub fn filter_non_trivial_drvs(drvs: &[String]) -> Vec<String> {
+    drvs.iter()
+        .filter(|d| !is_trivial_local_drv(d))
+        .cloned()
+        .collect()
+}
+
 pub fn drv_short_names(drvs: &[String], max_items: usize) -> String {
     let mut names = BTreeSet::new();
     for drv in drvs {
@@ -713,5 +742,18 @@ these 1 paths will be fetched (1.2 MiB download, 5.0 MiB unpacked):
     fn detects_network_warning_even_on_exit_zero() {
         let stderr = "warning: unable to download 'https://cache.nixos.org/abc.narinfo': Couldn't resolve host name (6)\nthese 1 derivations will be built:\n  /nix/store/x-qutebrowser.drv\n";
         assert!(is_network_error_text(stderr));
+    }
+
+    #[test]
+    fn detects_trivial_local_drv_flags() {
+        assert!(is_trivial_local_drv_content(
+            r#"Derive([("out","/nix/store/x","","")],[],[],"x86_64-linux","/bin/sh",[], [("allowSubstitutes",""),("preferLocalBuild","1")])"#
+        ));
+        assert!(is_trivial_local_drv_content(
+            r#"Derive([],[],[],"x86_64-linux","/bin/sh",[], [("__json","{\"allowSubstitutes\":false,\"preferLocalBuild\":true}")])"#
+        ));
+        assert!(!is_trivial_local_drv_content(
+            r#"Derive([],[],[],"x86_64-linux","/bin/sh",[], [("name","television-0.15.9")])"#
+        ));
     }
 }
