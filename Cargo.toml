@@ -12,3 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 blake3 = "1"
+signal-hook = "0.4"

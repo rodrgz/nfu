@@ -1,33 +1,27 @@
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Once};
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+use signal_hook::consts::signal::{SIGINT, SIGTERM};
+use signal_hook::flag;
+
+static INTERRUPTED: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| Arc::new(AtomicBool::new(false)));
+static SIGNAL_HANDLERS_INSTALLED: Once = Once::new();
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const SIGINT: i32 = 2;
-const SIGTERM: i32 = 15;
-const LOCK_EX: i32 = 2;
-const LOCK_NB: i32 = 4;
-
-extern "C" {
-    fn signal(sig: i32, handler: usize) -> usize;
-    fn flock(fd: i32, operation: i32) -> i32;
-}
-
-extern "C" fn handle_signal(_sig: i32) {
-    INTERRUPTED.store(true, Ordering::SeqCst);
-}
-
 pub fn install_signal_handlers() {
-    unsafe {
-        signal(SIGINT, handle_signal as *const () as usize);
-        signal(SIGTERM, handle_signal as *const () as usize);
-    }
+    SIGNAL_HANDLERS_INSTALLED.call_once(|| {
+        // On a second SIGINT/SIGTERM while cleaning up or stuck in a subprocess,
+        // terminate immediately with the standard signal exit code.
+        let _ = flag::register_conditional_shutdown(SIGINT, 130, Arc::clone(&INTERRUPTED));
+        let _ = flag::register_conditional_shutdown(SIGTERM, 143, Arc::clone(&INTERRUPTED));
+        let _ = flag::register(SIGINT, Arc::clone(&INTERRUPTED));
+        let _ = flag::register(SIGTERM, Arc::clone(&INTERRUPTED));
+    });
 }
 
 pub fn is_interrupted() -> bool {
@@ -57,16 +51,19 @@ impl RunLock {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)
             .map_err(|e| format!("failed to open lock '{}': {}", path.display(), e))?;
-        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-        if rc != 0 {
-            return Err(format!(
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file, path }),
+            Err(TryLockError::WouldBlock) => Err(format!(
                 "another nfu instance is already running (lock held on '{}')",
                 path.display()
-            ));
+            )),
+            Err(TryLockError::Error(e)) => {
+                Err(format!("failed to acquire lock '{}': {}", path.display(), e))
+            }
         }
-        Ok(Self { _file: file, path })
     }
 
     pub fn path(&self) -> &Path {
