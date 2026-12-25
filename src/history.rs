@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::gitops::atomic_write_file;
 use crate::json::{self, JsonValue};
 use crate::lockfile::LockedSource;
 
@@ -259,11 +260,7 @@ impl HistoryStore {
     pub fn write_failure_log(&self, content: &str) -> Result<PathBuf, String> {
         self.ensure_dir()?;
         let path = self.failure_log_path();
-        let tmp = self.meta_dir.join(format!("last-failure.log.tmp.{}", std::process::id()));
-        fs::write(&tmp, content)
-            .map_err(|e| format!("failed to write diagnostic log '{}': {}", tmp.display(), e))?;
-        fs::rename(&tmp, &path)
-            .map_err(|e| format!("failed to finalize diagnostic log '{}': {}", path.display(), e))?;
+        atomic_write_file(&path, content)?;
         Ok(path)
     }
 }

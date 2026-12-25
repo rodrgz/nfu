@@ -1,17 +1,18 @@
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Once};
 
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use signal_hook::flag;
+use tempfile::TempDir;
 
 static INTERRUPTED: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| Arc::new(AtomicBool::new(false)));
 static SIGNAL_HANDLERS_INSTALLED: Once = Once::new();
-static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn install_signal_handlers() {
     SIGNAL_HANDLERS_INSTALLED.call_once(|| {
@@ -262,15 +263,11 @@ impl RepoContext {
 
     pub fn create_worktree(&self, commit_ref: &str) -> Result<WorktreeGuard, String> {
         check_interrupted()?;
-        let id = WORKTREE_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let wt_path = env::temp_dir().join(format!(
-            "nfu-worktree-{}-{}",
-            std::process::id(),
-            id
-        ));
-        if wt_path.exists() {
-            let _ = fs::remove_dir_all(&wt_path);
-        }
+        let temp_dir = tempfile::Builder::new()
+            .prefix("nfu-worktree-")
+            .tempdir()
+            .map_err(|e| format!("failed to create temporary worktree dir: {}", e))?;
+        let wt_path = temp_dir.path().join("wt");
         let path_str = wt_path.to_string_lossy().to_string();
         run_git_checked(
             &self.root,
@@ -279,6 +276,7 @@ impl RepoContext {
         Ok(WorktreeGuard {
             repo_root: self.root.clone(),
             path: wt_path,
+            _temp_dir: temp_dir,
         })
     }
 }
@@ -327,6 +325,7 @@ impl BaseSnapshot {
 pub struct WorktreeGuard {
     repo_root: PathBuf,
     path: PathBuf,
+    _temp_dir: TempDir,
 }
 
 impl WorktreeGuard {
@@ -383,42 +382,41 @@ impl Drop for WorktreeGuard {
     fn drop(&mut self) {
         let path_str = self.path.to_string_lossy().to_string();
         let _ = run_git(&self.repo_root, &["worktree", "remove", "--force", &path_str]);
-        if self.path.exists() {
-            let _ = fs::remove_dir_all(&self.path);
-        }
         let _ = run_git(&self.repo_root, &["worktree", "prune"]);
     }
 }
 
 pub fn atomic_write_file(dest: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory '{}': {}", parent.display(), e))?;
-    }
-    let tmp_name = format!(
-        ".{}.nfu.tmp.{}",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
-        std::process::id()
-    );
-    let tmp_path = dest.with_file_name(tmp_name);
-    {
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| format!("failed to create temp file '{}': {}", tmp_path.display(), e))?;
-        f.write_all(content.as_bytes())
-            .map_err(|e| format!("failed to write temp file '{}': {}", tmp_path.display(), e))?;
-        f.sync_all()
-            .map_err(|e| format!("failed to sync temp file '{}': {}", tmp_path.display(), e))?;
-    }
-    fs::rename(&tmp_path, dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory '{}': {}", parent.display(), e))?;
+
+    let target_perms = fs::metadata(dest)
+        .ok()
+        .map(|m| m.permissions())
+        .unwrap_or_else(|| fs::Permissions::from_mode(0o644));
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".nfu.tmp.")
+        .tempfile_in(parent)
+        .map_err(|e| format!("failed to create temp file in '{}': {}", parent.display(), e))?;
+    tmp.write_all(content.as_bytes())
+        .map_err(|e| format!("failed to write temp file '{}': {}", tmp.path().display(), e))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("failed to sync temp file '{}': {}", tmp.path().display(), e))?;
+    let _ = tmp.as_file().set_permissions(target_perms);
+    tmp.persist(dest).map_err(|e| {
         format!(
             "failed to atomically replace '{}': {}",
             dest.display(),
-            e
+            e.error
         )
-    })
+    })?;
+    Ok(())
 }
 
 pub fn file_hash(path: &Path) -> Result<Option<blake3::Hash>, String> {
@@ -456,4 +454,30 @@ pub fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_lock_blocks_concurrent_holder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _first = RunLock::acquire(tmp.path()).expect("first lock succeeds");
+        let second = RunLock::acquire(tmp.path());
+        assert!(second.is_err());
+        assert!(second.err().unwrap().contains("already running"));
+    }
+
+    #[test]
+    fn atomic_write_and_blake3_hash_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nested/file.txt");
+        atomic_write_file(&path, "hello world").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello world");
+        assert_eq!(
+            file_hash(&path).unwrap(),
+            Some(blake3::hash(b"hello world"))
+        );
+    }
 }
