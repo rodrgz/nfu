@@ -527,12 +527,15 @@ fn plan_is_strictly_read_only() {
     h.set_next_flake_lock("rev-P", "sha256-hash-P=", "other-P");
     h.set_state("rule-rev-P:primary", "cache-miss");
 
-    let out = h.run_nfu(&["plan"]);
+    let out = h.run_nfu(&["plan", "-v"]);
     assert!(
         out.status.success(),
         "plan failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("batch dry-run:"));
+    assert!(stderr.contains("resolved via nixpkgs-stable"));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[opened] qutebrowser"));
     assert!(stdout.contains("nixpkgs"));

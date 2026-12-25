@@ -146,6 +146,7 @@ fn parse_init(args: &[String]) -> Result<ParsedCommand, String> {
 fn parse_plan(args: &[String]) -> Result<ParsedCommand, String> {
     let mut target = None;
     let mut inputs = Vec::new();
+    let mut verbose = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -159,6 +160,7 @@ fn parse_plan(args: &[String]) -> Result<ParsedCommand, String> {
                 i += 1;
                 inputs.push(next_arg(args, i, "--input")?);
             }
+            "-v" | "--verbose" => verbose = true,
             "--json" => json = true,
             other => return Err(format!("unknown option for plan: {}", other)),
         }
@@ -168,6 +170,7 @@ fn parse_plan(args: &[String]) -> Result<ParsedCommand, String> {
         opts: PlanOptions {
             target,
             inputs,
+            verbose: verbose && !json,
             quiet: json,
         },
         json,
@@ -178,6 +181,7 @@ fn parse_update(args: &[String]) -> Result<ParsedCommand, String> {
     let mut target = None;
     let mut inputs = Vec::new();
     let mut no_commit = false;
+    let mut verbose = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -192,6 +196,7 @@ fn parse_update(args: &[String]) -> Result<ParsedCommand, String> {
                 inputs.push(next_arg(args, i, "--input")?);
             }
             "--no-commit" => no_commit = true,
+            "-v" | "--verbose" => verbose = true,
             "--json" => json = true,
             other => return Err(format!("unknown option for update: {}", other)),
         }
@@ -202,6 +207,7 @@ fn parse_update(args: &[String]) -> Result<ParsedCommand, String> {
             target,
             inputs,
             no_commit,
+            verbose: verbose && !json,
             quiet: json,
         },
         json,
@@ -211,6 +217,7 @@ fn parse_update(args: &[String]) -> Result<ParsedCommand, String> {
 fn parse_retry(args: &[String]) -> Result<ParsedCommand, String> {
     let mut target = None;
     let mut no_commit = false;
+    let mut verbose = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -221,6 +228,7 @@ fn parse_retry(args: &[String]) -> Result<ParsedCommand, String> {
                 target = Some(next_arg(args, i, "--target")?);
             }
             "--no-commit" => no_commit = true,
+            "-v" | "--verbose" => verbose = true,
             "--json" => json = true,
             other => return Err(format!("unknown option for retry: {}", other)),
         }
@@ -230,6 +238,7 @@ fn parse_retry(args: &[String]) -> Result<ParsedCommand, String> {
         opts: RetryOptions {
             target,
             no_commit,
+            verbose: verbose && !json,
             quiet: json,
         },
         json,
@@ -330,9 +339,9 @@ fn usage_text() -> String {
 
 Usage:
   nfu init [--target <name>] [--mode explicit|auto] [--validate-baseline] [--force] [--json]
-  nfu plan [--target <name>] [--input <name>...] [--json]
-  nfu update [--target <name>] [--input <name>...] [--no-commit] [--json]
-  nfu retry [--target <name>] [--no-commit] [--json]
+  nfu plan [--target <name>] [--input <name>...] [-v|--verbose] [--json]
+  nfu update [--target <name>] [--input <name>...] [--no-commit] [-v|--verbose] [--json]
+  nfu retry [--target <name>] [--no-commit] [-v|--verbose] [--json]
   nfu status [--target <name>] [-v|--verbose] [--json]
   nfu rollback [--all | --input <name> | --to-validated] [--target <name>] [--no-commit] [--json]
 
@@ -345,6 +354,7 @@ Commands:
   rollback   Revert flake.lock + nfu.lock together, revert one input, or show validated recovery
 
 Options:
+  -v, --verbose   Stream live build/check output (including nom when in TTY) and detailed logs
   -h, --help      Show this help message
   -V, --version   Show version
 "#

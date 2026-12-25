@@ -33,6 +33,7 @@ pub struct InitOptions {
 pub struct PlanOptions {
     pub target: Option<String>,
     pub inputs: Vec<String>,
+    pub verbose: bool,
     pub quiet: bool,
 }
 
@@ -41,6 +42,7 @@ pub struct UpdateOptions {
     pub target: Option<String>,
     pub inputs: Vec<String>,
     pub no_commit: bool,
+    pub verbose: bool,
     pub quiet: bool,
 }
 
@@ -48,6 +50,7 @@ pub struct UpdateOptions {
 pub struct RetryOptions {
     pub target: Option<String>,
     pub no_commit: bool,
+    pub verbose: bool,
     pub quiet: bool,
 }
 
@@ -233,7 +236,7 @@ allow_last_known_good = true
         let target_cfg = cfg.select_target(Some(&detected_target))?;
         let history = HistoryStore::new(&repo.git_common_dir);
         let head = repo.head_sha()?;
-        let res = validate_commit_as_baseline(repo, &cfg, target_cfg, &history, &head);
+        let res = validate_commit_as_baseline(repo, &cfg, target_cfg, &history, &head, false);
         match res {
             Ok(()) => baseline_validated_sha = Some(head),
             Err(BaselineError::Network(msg)) | Err(BaselineError::Failed(msg)) => {
@@ -375,12 +378,15 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
     wt.overlay_local_tracked_changes(repo, &dirty_files)?;
 
     progress(opts.quiet, "Updating flake inputs in isolated worktree...");
+    if opts.verbose {
+        eprintln!("[nfu] worktree: {}", wt.path().display());
+    }
     if let Err(e) = nixops::flake_update(wt.path(), &opts.inputs) {
         return Err(record_failure(
             &history,
             "plan",
             &target.name,
-            "flake update failed",
+            &format!("flake update failed: {}", e.summary),
             &e.format_diagnostic(),
         ));
     }
@@ -397,6 +403,7 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
         &cand_flake_lock,
         &base_head,
         true,
+        opts.verbose,
         opts.quiet,
     )
     .map_err(|diag| record_failure(&history, "plan", &target.name, &diag.headline, &diag.log))?;
@@ -478,7 +485,14 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
                 short_sha(&snapshot.head_sha)
             ),
         );
-        match validate_commit_as_baseline(repo, &config, target, &history, &snapshot.head_sha) {
+        match validate_commit_as_baseline(
+            repo,
+            &config,
+            target,
+            &history,
+            &snapshot.head_sha,
+            opts.verbose,
+        ) {
             Ok(()) => {
                 notes.push(format!(
                     "Confirmed initial validated baseline at {} ({}).",
@@ -511,13 +525,16 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
     let old_overrides = old_nfu_lock.effective_overrides(&target.name);
 
     let wt = repo.create_worktree(&snapshot.head_sha)?;
+    if opts.verbose {
+        eprintln!("[nfu] worktree: {}", wt.path().display());
+    }
     progress(opts.quiet, "Updating flake inputs in isolated worktree...");
     if let Err(e) = nixops::flake_update(wt.path(), &opts.inputs) {
         return Err(record_failure(
             &history,
             "update",
             &target.name,
-            "nix flake update failed",
+            &format!("nix flake update failed: {}", e.summary),
             &e.format_diagnostic(),
         ));
     }
@@ -537,6 +554,7 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
         &cand_flake_lock,
         &snapshot.head_sha,
         false,
+        opts.verbose,
         opts.quiet,
     )
     .map_err(|diag| record_failure(&history, "update", &target.name, &diag.headline, &diag.log))?;
@@ -546,7 +564,7 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
         opts.quiet,
         &format!("Running full validation for '{}'...", target.name),
     );
-    run_full_validation(&wt, target).map_err(|e| {
+    run_full_validation(&wt, target, opts.verbose).map_err(|e| {
         record_failure(
             &history,
             "update",
@@ -621,6 +639,9 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
 
     // Isolated worktree seeded with HEAD + all current local tracked modifications (including flake.lock).
     let wt = repo.create_worktree(&snapshot.head_sha)?;
+    if opts.verbose {
+        eprintln!("[nfu] worktree: {}", wt.path().display());
+    }
     wt.overlay_local_tracked_changes(repo, &dirty_files)?;
     // Always ensure current flake.lock is copied even if untracked or unchanged.
     atomic_write_file(&wt.path().join("flake.lock"), &cand_flake_lock_bytes)?;
@@ -634,6 +655,7 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
         &cand_flake_lock,
         &snapshot.head_sha,
         false,
+        opts.verbose,
         opts.quiet,
     );
 
@@ -643,7 +665,13 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
             drop(wt);
             let mut msg = record_failure(&history, "retry", &target.name, &diag.headline, &diag.log);
             if !diag.is_network && !diag.is_local_module {
-                msg.push_str(&retry_recovery_guidance(repo, &config, target, &history));
+                msg.push_str(&retry_recovery_guidance(
+                    repo,
+                    &config,
+                    target,
+                    &history,
+                    opts.verbose,
+                ));
             }
             return Err(msg);
         }
@@ -653,7 +681,7 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
         opts.quiet,
         &format!("Running full validation for '{}'...", target.name),
     );
-    if let Err(e) = run_full_validation(&wt, target) {
+    if let Err(e) = run_full_validation(&wt, target, opts.verbose) {
         drop(wt);
         let mut msg = record_failure(
             &history,
@@ -663,7 +691,13 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
             &e.format_diagnostic(),
         );
         if e.kind != NixErrorKind::NetworkInconclusive {
-            msg.push_str(&retry_recovery_guidance(repo, &config, target, &history));
+            msg.push_str(&retry_recovery_guidance(
+                repo,
+                &config,
+                target,
+                &history,
+                opts.verbose,
+            ));
         }
         return Err(msg);
     }
@@ -695,6 +729,7 @@ fn retry_recovery_guidance(
     config: &RepoConfig,
     target: &TargetConfig,
     history: &HistoryStore,
+    verbose: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str("\n\nWorking directory (flake.lock and all local edits) was left intact.\n");
@@ -725,7 +760,7 @@ fn retry_recovery_guidance(
         if !lock_dirty && head_sha.as_deref() == Some(sha.as_str()) {
             continue;
         }
-        if validate_commit_as_baseline(repo, config, target, history, &sha).is_ok() {
+        if validate_commit_as_baseline(repo, config, target, history, &sha, verbose).is_ok() {
             let short = short_sha(&sha);
             out.push_str(&format!(
                 "Verified recovery baseline found at {} (recorded in {}):\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",
@@ -925,6 +960,7 @@ fn validate_commit_as_baseline(
     target: &TargetConfig,
     history: &HistoryStore,
     commit_sha: &str,
+    verbose: bool,
 ) -> Result<(), BaselineError> {
     let wt = repo
         .create_worktree(commit_sha)
@@ -942,7 +978,7 @@ fn validate_commit_as_baseline(
     })?;
     let packages = discover_packages(&wt, target, &policy).unwrap_or_default();
 
-    run_full_validation(&wt, target).map_err(|e| {
+    run_full_validation(&wt, target, verbose).map_err(|e| {
         if e.kind == NixErrorKind::NetworkInconclusive {
             BaselineError::Network(e.format_diagnostic())
         } else {
@@ -992,6 +1028,7 @@ fn evaluate_candidate_in_worktree(
     candidate_flake_lock: &FlakeLock,
     base_head: &str,
     dry_run_only: bool,
+    verbose: bool,
     quiet: bool,
 ) -> Result<CandidateEvalResult, EvalDiag> {
     // 1. Reset overrides for this target to empty in the worktree (zero-trust reevaluation).
@@ -1117,6 +1154,14 @@ fn evaluate_candidate_in_worktree(
     })?;
 
     let non_trivial_batch = nixops::filter_non_trivial_drvs(&batch_plan.will_be_built);
+    if verbose {
+        eprintln!(
+            "[nfu] batch dry-run: {} total drv(s), {} non-trivial drv(s), {} path(s) to fetch",
+            batch_plan.will_be_built.len(),
+            non_trivial_batch.len(),
+            batch_plan.will_be_fetched.len()
+        );
+    }
     let raw_built_set: BTreeSet<String> = batch_plan.will_be_built.iter().cloned().collect();
     let has_non_trivial_builds = !non_trivial_batch.is_empty();
     let any_direct_drv_match = packages
@@ -1182,6 +1227,7 @@ fn evaluate_candidate_in_worktree(
                 &policy,
                 &policy.inputs.primary,
                 dry_run_only,
+                verbose,
             )?
         };
 
@@ -1232,12 +1278,19 @@ fn evaluate_candidate_in_worktree(
                     &policy,
                     stable_input,
                     dry_run_only,
+                    verbose,
                 )? {
                     ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild => {
+                        if verbose {
+                            eprintln!("[nfu]   -> '{}' resolved via {}", pkg.attr, stable_input);
+                        }
                         selected_overrides.insert(pkg.attr.clone(), probe_entry);
                         continue;
                     }
                     ProbeOutcome::Failed { detail, log, .. } => {
+                        if verbose {
+                            eprintln!("[nfu]   -> '{}' failed on {}: {}", pkg.attr, stable_input, detail);
+                        }
                         stable_detail_opt = Some(detail);
                         failure_log.push_str(&log);
                     }
@@ -1286,8 +1339,16 @@ fn evaluate_candidate_in_worktree(
                     &policy,
                     &format!("last-known-good ({})", lkg_rec.locked.short_rev()),
                     dry_run_only,
+                    verbose,
                 )? {
                     ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild => {
+                        if verbose {
+                            eprintln!(
+                                "[nfu]   -> '{}' resolved via last-known-good ({})",
+                                pkg.attr,
+                                lkg_rec.locked.short_rev()
+                            );
+                        }
                         selected_overrides.insert(pkg.attr.clone(), probe_entry);
                         continue;
                     }
@@ -1361,6 +1422,7 @@ fn probe_package_candidate(
     policy: &EffectivePolicy,
     source_label: &str,
     dry_run_only: bool,
+    verbose: bool,
 ) -> Result<ProbeOutcome, EvalDiag> {
     let dry_res = nixops::dry_run_installables(wt_path, &[installable.to_string()]);
     let plan = match dry_res {
@@ -1455,7 +1517,13 @@ fn probe_package_candidate(
     }
 
     // Local build is permitted: actually build it with --no-link to prove it succeeds!
-    match nixops::build_no_link(wt_path, installable, false) {
+    if verbose {
+        eprintln!(
+            "[nfu] Building '{}' ({}) locally (allowLocalBuild = true)...",
+            pkg.attr, source_label
+        );
+    }
+    match nixops::build_no_link(wt_path, installable, verbose, verbose) {
         Ok(()) => Ok(ProbeOutcome::Passed),
         Err(e) if e.kind == NixErrorKind::NetworkInconclusive => Err(EvalDiag {
             headline: format!(
@@ -1619,12 +1687,16 @@ fn probe_baseline_packages_in_candidate(
     out
 }
 
-fn run_full_validation(wt: &WorktreeGuard, target: &TargetConfig) -> Result<(), NixError> {
+fn run_full_validation(
+    wt: &WorktreeGuard,
+    target: &TargetConfig,
+    verbose: bool,
+) -> Result<(), NixError> {
     if target.checks {
-        nixops::flake_check(wt.path())?;
+        nixops::flake_check(wt.path(), verbose)?;
     }
     let build_inst = target.target_type.build_installable(&target.attr);
-    nixops::build_no_link(wt.path(), &build_inst, true)?;
+    nixops::build_no_link(wt.path(), &build_inst, true, verbose)?;
     Ok(())
 }
 

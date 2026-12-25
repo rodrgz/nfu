@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use crate::config::{ManagedPackage, PackagesConfig, TargetConfig};
 use crate::gitops::check_interrupted;
@@ -739,7 +739,12 @@ fn query_batch_path_info(
     Ok((found, refs))
 }
 
-pub fn build_no_link(cwd: &Path, installable: &str, prefer_nom: bool) -> Result<(), NixError> {
+pub fn build_no_link(
+    cwd: &Path,
+    installable: &str,
+    prefer_nom: bool,
+    stream_output: bool,
+) -> Result<(), NixError> {
     check_interrupted().map_err(|msg| NixError {
         kind: NixErrorKind::EvalOrBuildFailure,
         command: format!("nix build --no-link --no-update-lock-file {}", installable),
@@ -761,6 +766,38 @@ pub fn build_no_link(cwd: &Path, installable: &str, prefer_nom: bool) -> Result<
             vec!["build", "--no-link", "--no-update-lock-file", installable],
         )
     };
+    let cmd_desc = format!("{} {}", bin, args.join(" "));
+
+    if stream_output {
+        eprintln!("[nfu] $ {}", cmd_desc);
+        let status = Command::new(bin)
+            .current_dir(cwd)
+            .args(&args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| NixError {
+                kind: NixErrorKind::EvalOrBuildFailure,
+                command: cmd_desc.clone(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: e.to_string(),
+                summary: format!("failed to spawn {}: {}", bin, e),
+            })?;
+        if !status.success() {
+            return Err(NixError {
+                kind: NixErrorKind::EvalOrBuildFailure,
+                command: cmd_desc,
+                exit_code: status.code(),
+                stdout: String::new(),
+                stderr: "(output streamed live to terminal because --verbose was enabled)"
+                    .to_string(),
+                summary: format!("build exited with {:?}", status.code()),
+            });
+        }
+        return Ok(());
+    }
 
     let out = Command::new(bin)
         .current_dir(cwd)
@@ -768,20 +805,51 @@ pub fn build_no_link(cwd: &Path, installable: &str, prefer_nom: bool) -> Result<
         .output()
         .map_err(|e| NixError {
             kind: NixErrorKind::EvalOrBuildFailure,
-            command: format!("{} {}", bin, args.join(" ")),
+            command: cmd_desc.clone(),
             exit_code: None,
             stdout: String::new(),
             stderr: e.to_string(),
             summary: format!("failed to spawn {}: {}", bin, e),
         })?;
-    let _ = check_output(format!("{} {}", bin, args.join(" ")), out)?;
+    let _ = check_output(cmd_desc, out)?;
     Ok(())
 }
 
-pub fn flake_check(cwd: &Path) -> Result<(), NixError> {
+pub fn flake_check(cwd: &Path, stream_output: bool) -> Result<(), NixError> {
     let args = ["flake", "check", "--no-update-lock-file"];
+    let cmd_desc = format!("nix {}", args.join(" "));
+    if stream_output {
+        eprintln!("[nfu] $ {}", cmd_desc);
+        let status = Command::new("nix")
+            .current_dir(cwd)
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| NixError {
+                kind: NixErrorKind::EvalOrBuildFailure,
+                command: cmd_desc.clone(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: e.to_string(),
+                summary: format!("failed to spawn nix: {}", e),
+            })?;
+        if !status.success() {
+            return Err(NixError {
+                kind: NixErrorKind::EvalOrBuildFailure,
+                command: cmd_desc,
+                exit_code: status.code(),
+                stdout: String::new(),
+                stderr: "(output streamed live to terminal because --verbose was enabled)"
+                    .to_string(),
+                summary: format!("nix flake check exited with {:?}", status.code()),
+            });
+        }
+        return Ok(());
+    }
     let out = run_nix(cwd, &args)?;
-    let _ = check_output(format!("nix {}", args.join(" ")), out)?;
+    let _ = check_output(cmd_desc, out)?;
     Ok(())
 }
 
