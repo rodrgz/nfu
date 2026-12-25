@@ -1,7 +1,8 @@
 [package]
 name = "nfu"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 description = "Transactional Nix flake updater with binary-cache checks and per-package fallbacks"
 repository = "https://github.com/rodrgz/nfu"
@@ -22,3 +23,7 @@ signal-hook = "0.4"
 tempfile = "3"
 thiserror = "2"
 toml = "1"
+
+[profile.release]
+lto = "thin"
+strip = true

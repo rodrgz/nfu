@@ -362,10 +362,10 @@ fn detect_flake_target(
         ];
         for (section, ttype) in candidates {
             if let Some(obj) = show.get(section).and_then(|v| v.as_object()) {
-                if let Some(pref) = preferred {
-                    if obj.contains_key(pref) {
-                        return (pref.to_string(), ttype, format_attr(section, pref));
-                    }
+                if let Some(pref) = preferred
+                    && obj.contains_key(pref)
+                {
+                    return (pref.to_string(), ttype, format_attr(section, pref));
                 }
                 if let Some(first_key) = obj.keys().next() {
                     return (
@@ -1337,48 +1337,51 @@ fn evaluate_candidate_in_worktree(
 
         // Fallback Step 3: Stable input
         let mut stable_detail_opt: Option<String> = None;
-        if policy.fallback.allow_stable {
-            if let Some(stable_input) = &policy.inputs.stable {
-                let probe_entry = OverrideEntry {
-                    source: OverrideSource::Input {
-                        input: stable_input.clone(),
-                    },
-                    reason: primary_reason.clone(),
-                    detail: primary_detail.clone(),
-                    candidate_nixpkgs_rev: candidate_primary_rev.clone(),
-                };
-                set_single_probe_override(
-                    wt,
-                    &config.lock_file,
-                    &wt_nfu_lock,
-                    &target.name,
-                    config.is_multi_target(),
-                    Some((pkg.attr.clone(), probe_entry.clone())),
-                )?;
+        if policy.fallback.allow_stable
+            && let Some(stable_input) = &policy.inputs.stable
+        {
+            let probe_entry = OverrideEntry {
+                source: OverrideSource::Input {
+                    input: stable_input.clone(),
+                },
+                reason: primary_reason.clone(),
+                detail: primary_detail.clone(),
+                candidate_nixpkgs_rev: candidate_primary_rev.clone(),
+            };
+            set_single_probe_override(
+                wt,
+                &config.lock_file,
+                &wt_nfu_lock,
+                &target.name,
+                config.is_multi_target(),
+                Some((pkg.attr.clone(), probe_entry.clone())),
+            )?;
 
-                match probe_package_candidate(
-                    wt.path(),
-                    &inst,
-                    pkg,
-                    &policy,
-                    stable_input,
-                    dry_run_only,
-                    verbose,
-                )? {
-                    ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild => {
-                        if verbose {
-                            eprintln!("[nfu]   -> '{}' resolved via {}", pkg.attr, stable_input);
-                        }
-                        selected_overrides.insert(pkg.attr.clone(), probe_entry);
-                        continue;
+            match probe_package_candidate(
+                wt.path(),
+                &inst,
+                pkg,
+                &policy,
+                stable_input,
+                dry_run_only,
+                verbose,
+            )? {
+                ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild => {
+                    if verbose {
+                        eprintln!("[nfu]   -> '{}' resolved via {}", pkg.attr, stable_input);
                     }
-                    ProbeOutcome::Failed { detail, log, .. } => {
-                        if verbose {
-                            eprintln!("[nfu]   -> '{}' failed on {}: {}", pkg.attr, stable_input, detail);
-                        }
-                        stable_detail_opt = Some(detail);
-                        failure_log.push_str(&log);
+                    selected_overrides.insert(pkg.attr.clone(), probe_entry);
+                    continue;
+                }
+                ProbeOutcome::Failed { detail, log, .. } => {
+                    if verbose {
+                        eprintln!(
+                            "[nfu]   -> '{}' failed on {}: {}",
+                            pkg.attr, stable_input, detail
+                        );
                     }
+                    stable_detail_opt = Some(detail);
+                    failure_log.push_str(&log);
                 }
             }
         }

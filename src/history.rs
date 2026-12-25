@@ -134,14 +134,14 @@ impl HistoryStore {
             if rec.target != target {
                 continue;
             }
-            if let Some(pkg) = rec.packages.get(package) {
-                if pkg.source == "primary" {
-                    return Ok(Some(LastKnownGood {
-                        locked: rec.primary_locked.clone(),
-                        approved_commit: rec.commit.clone(),
-                        validated_at: rec.validated_at.clone(),
-                    }));
-                }
+            if let Some(pkg) = rec.packages.get(package)
+                && pkg.source == "primary"
+            {
+                return Ok(Some(LastKnownGood {
+                    locked: rec.primary_locked.clone(),
+                    approved_commit: rec.commit.clone(),
+                    validated_at: rec.validated_at.clone(),
+                }));
             }
         }
         Ok(None)

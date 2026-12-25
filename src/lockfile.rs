@@ -34,10 +34,10 @@ impl<'de> Deserialize<'de> for LockedSource {
         let raw = BTreeMap::<String, Value>::deserialize(deserializer)?;
         let mut fields = BTreeMap::new();
         for &key in ALLOWED_LOCKED_FIELDS {
-            if let Some(s) = raw.get(key).and_then(Value::as_str) {
-                if !s.is_empty() {
-                    fields.insert(key.to_string(), s.to_string());
-                }
+            if let Some(s) = raw.get(key).and_then(Value::as_str)
+                && !s.is_empty()
+            {
+                fields.insert(key.to_string(), s.to_string());
             }
         }
         if !fields.contains_key("type") || !fields.contains_key("narHash") {
@@ -203,10 +203,10 @@ impl FlakeLock {
             })?;
             if let Some(child_inputs) = node.get("inputs").and_then(Value::as_object) {
                 for child_ref in child_inputs.values() {
-                    if let Some(child_name) = child_ref.as_str() {
-                        if !seen.contains(child_name) {
-                            queue.push_back(child_name.to_string());
-                        }
+                    if let Some(child_name) = child_ref.as_str()
+                        && !seen.contains(child_name)
+                    {
+                        queue.push_back(child_name.to_string());
                     }
                 }
             }

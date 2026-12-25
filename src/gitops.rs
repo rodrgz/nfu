@@ -79,10 +79,10 @@ pub struct RepoContext {
 
 impl RepoContext {
     pub fn discover() -> Result<Self> {
-        if let Ok(cwd) = env::current_dir() {
-            if let Ok(ctx) = Self::from_dir(&cwd) {
-                return Ok(ctx);
-            }
+        if let Ok(cwd) = env::current_dir()
+            && let Ok(ctx) = Self::from_dir(&cwd)
+        {
+            return Ok(ctx);
         }
         if let Ok(flake_env) = env::var("FLAKE") {
             let p = PathBuf::from(&flake_env);

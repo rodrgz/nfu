@@ -590,13 +590,13 @@ pub fn configured_substituters(cwd: &Path) -> Vec<String> {
     let mut urls = Vec::new();
     let mut seen = BTreeSet::new();
     for key in ["substituters", "extra-substituters"] {
-        if let Ok(out) = run_nix(cwd, &["config", "show", key]) {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for token in text.split_whitespace() {
-                    if !token.is_empty() && seen.insert(token.to_string()) {
-                        urls.push(token.to_string());
-                    }
+        if let Ok(out) = run_nix(cwd, &["config", "show", key])
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for token in text.split_whitespace() {
+                if !token.is_empty() && seen.insert(token.to_string()) {
+                    urls.push(token.to_string());
                 }
             }
         }
@@ -739,14 +739,14 @@ fn query_batch_path_info(
         } else if let Some(arr) = val.as_array() {
             // Older Nix array format: [ { "path": "/nix/store/...", "references": [...] } ]
             for entry in arr {
-                if let Some(eobj) = entry.as_object() {
-                    if let Some(p) = eobj.get("path").and_then(|v| v.as_str()) {
-                        found.insert(p.to_string());
-                        if let Some(ref_arr) = eobj.get("references").and_then(|v| v.as_array()) {
-                            for r in ref_arr {
-                                if let Some(rs) = r.as_str() {
-                                    refs.push(rs.to_string());
-                                }
+                if let Some(eobj) = entry.as_object()
+                    && let Some(p) = eobj.get("path").and_then(|v| v.as_str())
+                {
+                    found.insert(p.to_string());
+                    if let Some(ref_arr) = eobj.get("references").and_then(|v| v.as_array()) {
+                        for r in ref_arr {
+                            if let Some(rs) = r.as_str() {
+                                refs.push(rs.to_string());
                             }
                         }
                     }
@@ -765,27 +765,26 @@ pub fn resolve_build_invocation(
     // Only delegate to a user-configured build wrapper when streaming live
     // verbose output; captured runs always invoke `nix` directly so stderr
     // error classification remains deterministic.
-    if stream_output {
-        if let Some(template) = build_command {
-            if let Some((bin, rest)) = template.split_first() {
-                let mut replaced = false;
-                let mut args: Vec<String> = rest
-                    .iter()
-                    .map(|arg| {
-                        if arg.contains("{target}") {
-                            replaced = true;
-                            arg.replace("{target}", installable)
-                        } else {
-                            arg.clone()
-                        }
-                    })
-                    .collect();
-                if !replaced {
-                    args.push(installable.to_string());
+    if stream_output
+        && let Some(template) = build_command
+        && let Some((bin, rest)) = template.split_first()
+    {
+        let mut replaced = false;
+        let mut args: Vec<String> = rest
+            .iter()
+            .map(|arg| {
+                if arg.contains("{target}") {
+                    replaced = true;
+                    arg.replace("{target}", installable)
+                } else {
+                    arg.clone()
                 }
-                return (bin.clone(), args);
-            }
+            })
+            .collect();
+        if !replaced {
+            args.push(installable.to_string());
         }
+        return (bin.clone(), args);
     }
     (
         "nix".to_string(),
