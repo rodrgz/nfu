@@ -169,6 +169,11 @@ case "$sub" in
       printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev"
       exit 0
     fi
+    if echo "$all_args" | grep -q "nixosConfigurations.lambda" && echo "$all_args" | grep -q "tagOverlay"; then
+      rev="$(cur_rev)"
+      printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev"
+      exit 0
+    fi
     ;;
   build)
     all_args="$*"
@@ -617,6 +622,79 @@ fn init_scaffolds_nfu_toml_and_nfu_lock() {
     assert!(toml.contains("[targets.\"lambda\"]"));
     assert!(toml.contains("primary = \"nixpkgs\""));
     assert!(toml.contains("stable = \"nixpkgs-stable\""));
+    assert!(toml.contains("mode = \"auto\""));
+
+    let out_exp = h.run_nfu(&["init", "--mode", "explicit", "--force"]);
+    assert!(out_exp.status.success());
+    let toml_exp = fs::read_to_string(h.repo_dir.join("nfu.toml")).unwrap();
+    assert!(toml_exp.contains("mode = \"explicit\""));
+    assert!(String::from_utf8_lossy(&out_exp.stdout).contains("include = []"));
+}
+
+#[test]
+fn auto_mode_works_without_nix_module_and_explicit_empty_warns() {
+    let h = TestHarness::new("auto-and-warn");
+    // 1. mode = "auto" in nfu.toml WITHOUT programs.nfu module discovers packages via standalone eval.
+    fs::write(
+        h.repo_dir.join("nfu.toml"),
+        r#"version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+stable = "nixpkgs-stable"
+
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+checks = true
+
+[packages]
+mode = "auto"
+exclude = []
+"#,
+    )
+    .unwrap();
+    h.git(&["add", "nfu.toml"]);
+    h.git(&["commit", "-m", "chore: switch to standalone auto mode"]);
+
+    h.set_next_flake_lock("rev-AUTO", "sha256-hash-AUTO=", "other-AUTO");
+    h.set_state("rule-rev-AUTO:primary", "cache-miss");
+    let out_plan = h.run_nfu(&["plan"]);
+    assert!(
+        out_plan.status.success(),
+        "standalone auto plan failed: {}",
+        String::from_utf8_lossy(&out_plan.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_plan.stdout).contains("[opened] qutebrowser"));
+
+    // 2. mode = "explicit" with empty include = [] emits a clear warning note.
+    fs::write(
+        h.repo_dir.join("nfu.toml"),
+        r#"version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+stable = "nixpkgs-stable"
+
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+checks = true
+
+[packages]
+mode = "explicit"
+include = []
+"#,
+    )
+    .unwrap();
+    h.git(&["add", "nfu.toml"]);
+    h.git(&["commit", "-m", "chore: empty explicit list"]);
+
+    let out_empty = h.run_nfu(&["plan"]);
+    assert!(out_empty.status.success());
+    assert!(String::from_utf8_lossy(&out_empty.stdout).contains("empty include list"));
 }
 
 #[test]

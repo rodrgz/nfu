@@ -109,7 +109,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCommand, String> {
 
 fn parse_init(args: &[String]) -> Result<ParsedCommand, String> {
     let mut target = None;
-    let mut mode = PackageMode::Explicit;
+    let mut mode: Option<PackageMode> = None;
     let mut validate_baseline = false;
     let mut force = false;
     let mut json = false;
@@ -123,7 +123,7 @@ fn parse_init(args: &[String]) -> Result<ParsedCommand, String> {
             }
             "--mode" => {
                 i += 1;
-                mode = PackageMode::parse(&next_arg(args, i, "--mode")?)?;
+                mode = Some(PackageMode::parse(&next_arg(args, i, "--mode")?)?);
             }
             "--validate-baseline" => validate_baseline = true,
             "--force" => force = true,

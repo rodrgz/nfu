@@ -19,13 +19,13 @@ nix run github:rodrgz/nfu -- init
 
 This inspects your flake (`nix flake show --json` and `flake.lock`) and creates:
 
-- `nfu.toml` — target definition (`nixos`, `darwin`, `home-manager`, or `flake-attr`) and input names (`nixpkgs`, `nixpkgs-stable`).
+- `nfu.toml` — target definition (`nixos`, `darwin`, `home-manager`, or `flake-attr`), input names (`nixpkgs`, `nixpkgs-stable`), and `packages.mode = "auto"` by default for NixOS/Darwin/Home Manager targets (works out of the box even without importing a Nix module).
 - `nfu.lock` — versioned override lockfile, starting empty (`{"overrides": {}, "version": 1}`).
 
-You can also pass flags if you have multiple hosts or prefer automatic discovery:
+You can also pass flags if you have multiple hosts or prefer an explicit package list:
 
 ```bash
-nix run github:rodrgz/nfu -- init --target myhost --mode auto
+nix run github:rodrgz/nfu -- init --target myhost --mode explicit
 ```
 
 ### 2. Wire `nfu` into `flake.nix`

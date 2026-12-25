@@ -24,7 +24,7 @@ pub const REVERT_ALL_COMMIT_MSG: &str = "revert(flake): restore all input update
 #[derive(Debug, Clone)]
 pub struct InitOptions {
     pub target: Option<String>,
-    pub mode: PackageMode,
+    pub mode: Option<PackageMode>,
     pub validate_baseline: bool,
     pub force: bool,
 }
@@ -156,14 +156,35 @@ pub fn run_init(repo: &RepoContext, opts: &InitOptions) -> Result<InitReport, St
     let (detected_target, detected_type, detected_attr) =
         detect_flake_target(&repo.root, opts.target.as_deref());
 
-    let mode_str = match opts.mode {
-        PackageMode::Auto => "auto",
-        PackageMode::Explicit => "explicit",
-    };
+    let effective_mode = opts.mode.clone().unwrap_or_else(|| {
+        if detected_type.supports_module_discovery() {
+            PackageMode::Auto
+        } else {
+            PackageMode::Explicit
+        }
+    });
+
+    if effective_mode == PackageMode::Auto && !detected_type.supports_module_discovery() {
+        return Err(
+            "--mode auto is only supported for nixos, darwin, and home-manager targets; use --mode explicit for flake-attr targets"
+                .to_string(),
+        );
+    }
 
     let stable_line = match &stable_input {
         Some(s) => format!("stable = \"{}\"\n", s),
         None => "# stable = \"nixpkgs-stable\"\n".to_string(),
+    };
+
+    let packages_block = match effective_mode {
+        PackageMode::Auto => {
+            "mode = \"auto\"\n# Optional host/session exclusions (e.g. WM or core shell):\nexclude = []\n"
+                .to_string()
+        }
+        PackageMode::Explicit => {
+            "mode = \"explicit\"\n# Add the package attribute names you want nfu to manage:\ninclude = []\n"
+                .to_string()
+        }
     };
 
     let toml_content = format!(
@@ -185,15 +206,13 @@ allow_stable = true
 allow_last_known_good = true
 
 [packages]
-mode = "{mode}"
-include = []
-"#,
+{packages_block}"#,
         primary = primary_input,
         stable_line = stable_line,
         target = detected_target,
         ttype = detected_type.as_str(),
         attr = detected_attr.replace('"', "\\\""),
-        mode = mode_str
+        packages_block = packages_block
     );
 
     atomic_write_file(&toml_path, &toml_content)?;
@@ -220,24 +239,35 @@ include = []
         }
     }
 
+    let explicit_note = if effective_mode == PackageMode::Explicit {
+        "\n# Note: mode = \"explicit\" starts with include = []. Add package names in nfu.toml\n# before running `nfu plan` / `nfu update` (or re-run `nfu init --mode auto --force`).\n"
+    } else {
+        ""
+    };
+
     let snippet = format!(
-        r#"# Add to your flake.nix inputs:
+        r#"# 1. Add to your flake.nix inputs:
 inputs.nfu = {{
   url = "github:rodrgz/nfu";
   inputs.nixpkgs.follows = "{primary}";
 }};
 
-# Add to your nixpkgs overlays:
-overlays = [
-  (inputs.nfu.lib.mkOverlay {{
-    inherit inputs;
-    lockFile = ./nfu.lock;
-  }})
-];
+# 2. Add to your nixpkgs overlays (in flake.nix or overlays/default.nix):
+nfu = inputs.nfu.lib.mkOverlay {{
+  inherit inputs;
+  lockFile = ./nfu.lock; # adjust relative path if inside overlays/default.nix
+}};
 
-# Remember to stage new files so Git flakes can see them:
-#   git add nfu.toml nfu.lock"#,
-        primary = primary_input
+# 3. (Optional) To install `nfu` in PATH and configure policy in Nix, import
+#    inputs.nfu.nixosModules.default (or homeManagerModules / darwinModules)
+#    and set `programs.nfu.enable = true;`.
+{explicit_note}
+# 4. Stage new files, lock the input, and preview your first plan:
+#   git add nfu.toml nfu.lock
+#   nix flake update nfu
+#   nix run github:rodrgz/nfu -- plan"#,
+        primary = primary_input,
+        explicit_note = explicit_note
     );
 
     Ok(InitReport {
@@ -365,6 +395,11 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
         fs::read(repo.root.join("flake.lock")).ok() != fs::read(wt.path().join("flake.lock")).ok();
     let nfu_lock_changed = !NfuLock::semantic_overrides_eq(&old_overrides, &eval.selected_overrides);
 
+    let mut notes = vec![
+        "Dry-run plan only: working directory, locks, and refs were not modified.".to_string(),
+    ];
+    append_empty_packages_warning(&eval, &mut notes);
+
     Ok(RunReport {
         action: "plan".to_string(),
         target: target.name.clone(),
@@ -376,7 +411,7 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
         promoted: false,
         committed_sha: None,
         validated_ref_updated: false,
-        notes: vec!["Dry-run plan only: working directory, locks, and refs were not modified.".to_string()],
+        notes,
     })
 }
 
@@ -1397,8 +1432,41 @@ fn discover_packages(
 ) -> Result<Vec<ManagedPackage>, NixError> {
     if policy.from_nix_module && target.target_type.supports_module_discovery() {
         nixops::discover_packages_via_module(wt.path(), target)
+    } else if policy.packages.mode == PackageMode::Auto {
+        if target.target_type.supports_module_discovery() {
+            nixops::discover_packages_auto_standalone(
+                wt.path(),
+                target,
+                &policy.inputs.primary,
+                &policy.packages,
+            )
+        } else {
+            Err(NixError {
+                kind: NixErrorKind::EvalOrBuildFailure,
+                command: "discover_packages".to_string(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: "packages.mode = \"auto\" is only supported for nixos, darwin, and home-manager targets; set mode = \"explicit\" with packages.include for flake-attr targets".to_string(),
+                summary: "packages.mode = \"auto\" is not supported for flake-attr targets".to_string(),
+            })
+        }
     } else {
         nixops::resolve_explicit_packages(wt.path(), target, &policy.packages)
+    }
+}
+
+fn append_empty_packages_warning(eval: &CandidateEvalResult, notes: &mut Vec<String>) {
+    if eval.policy.fallback.enable && eval.packages.is_empty() {
+        match eval.policy.packages.mode {
+            PackageMode::Explicit => notes.push(
+                "Warning: packages.mode = \"explicit\" has an empty include list; no packages are managed for fallback. Add package names to [packages].include in nfu.toml (or switch to mode = \"auto\")."
+                    .to_string(),
+            ),
+            PackageMode::Auto => notes.push(
+                "Warning: automatic package discovery found 0 independent user applications for this target."
+                    .to_string(),
+            ),
+        }
     }
 }
 
@@ -1470,8 +1538,11 @@ fn promote_validated_result(
     no_commit: bool,
     has_unrelated_dirty: bool,
     action: &str,
-    mut notes: Vec<String>,
+    notes: Vec<String>,
 ) -> Result<RunReport, String> {
+    let mut notes = notes;
+    append_empty_packages_warning(eval, &mut notes);
+
     let cur_flake_bytes = fs::read_to_string(repo.root.join("flake.lock")).unwrap_or_default();
     let flake_lock_changed = cur_flake_bytes != cand_flake_lock_bytes;
     let flake_lock_will_commit = flake_lock_changed || repo.is_file_dirty("flake.lock")?;

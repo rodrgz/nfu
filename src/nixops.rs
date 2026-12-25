@@ -326,6 +326,144 @@ pub fn discover_packages_via_module(
     })
 }
 
+/// Performs pure structural auto-discovery directly from `.#<target>` when
+/// `packages.mode = "auto"` is configured in `nfu.toml` without importing a
+/// `programs.nfu` NixOS/Home Manager/nix-darwin module.
+pub fn discover_packages_auto_standalone(
+    cwd: &Path,
+    target: &TargetConfig,
+    primary_input: &str,
+    packages_cfg: &PackagesConfig,
+) -> Result<Vec<ManagedPackage>, NixError> {
+    let installable = format!(".#{}", target.attr);
+    let include_nix: Vec<String> = packages_cfg.include.iter().map(|s| nix_string(s)).collect();
+    let exclude_nix: Vec<String> = packages_cfg.exclude.iter().map(|s| nix_string(s)).collect();
+    let mut policy_entries = Vec::new();
+    for (attr, pol) in &packages_cfg.policy {
+        let allow = match pol.allow_local_build {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        let check = match &pol.check_attr {
+            Some(c) => nix_string(c),
+            None => "null".to_string(),
+        };
+        policy_entries.push(format!(
+            "{} = {{ allowLocalBuild = {}; checkAttr = {}; }};",
+            nix_string(attr),
+            allow,
+            check
+        ));
+    }
+
+    let apply = format!(
+        r#"target:
+let
+  includeList = [ {include} ];
+  excludeList = [ {exclude} ];
+  policyMap = {{ {policy} }};
+  primaryName = {primary};
+  internalAttrs = [ "appendOverlays" "buildPackages" "callPackage" "config" "extend" "lib" "newScope" "override" "overlays" "pkgs" "pkgsCross" "pkgsHostTarget" "pkgsStatic" "stdenv" "system" "targetPackages" ];
+  excludedTrees = [ "/pkgs/data/" "/pkgs/development/libraries/" "/pkgs/os-specific/" ];
+  hasPrefix = p: s: let pl = builtins.stringLength p; sl = builtins.stringLength s; in sl >= pl && builtins.substring 0 pl s == p;
+  hasInfix = n: h: builtins.length (builtins.split n h) > 1;
+  getPath = p: s: builtins.foldl' (c: k: if c != null && builtins.isAttrs c && builtins.hasAttr k c then c.${{k}} else null) s (builtins.filter (x: builtins.isString x && x != "") (builtins.split "\\." p));
+  safeDrv = pkg: let r = builtins.tryEval (builtins.unsafeDiscardStringContext (builtins.toString pkg.drvPath)); in if r.success then r.value else null;
+  safeStr = v: let r = builtins.tryEval v; in if r.success && builtins.isString r.value then r.value else "";
+  safeBool = v: let r = builtins.tryEval v; in if r.success && builtins.isBool r.value then r.value else false;
+  safeMain = pkg: let s = safeStr (pkg.meta.mainProgram or null); in if s != "" then s else null;
+  isIndep = pkg: let pos = safeStr (pkg.meta.position or ""); in (safeMain pkg) != null && !(builtins.any (t: hasInfix t pos) excludedTrees);
+  skipSet = builtins.listToAttrs (map (n: {{ name = n; value = true; }}) internalAttrs);
+  tagOverlay = _final: prev: builtins.mapAttrs (name: value:
+    if builtins.hasAttr name skipSet then value
+    else if builtins.isAttrs value && (value.type or null) == "derivation" then
+      let hasFhs = (value ? fhs) && builtins.isAttrs value.fhs && (value.fhs.type or null) == "derivation"; in
+      value // {{ __nfuAttr = name; __nfuCheckAttr = name; }} // (if hasFhs then {{ fhs = value.fhs // {{ __nfuAttr = name; __nfuCheckAttr = "${{name}}.fhs"; }}; }} else {{ }})
+    else value
+  ) prev;
+  targetPkgs = target.pkgs or target.config._module.args.pkgs;
+  taggedTarget =
+    if (target ? extendModules) && !(target.config ? home) then
+      target.extendModules {{ modules = [ {{ nixpkgs.overlays = [ tagOverlay ]; }} ]; }}
+    else if (target ? extendModules) && (target.config ? home) && (targetPkgs ? extend) then
+      target.extendModules {{ modules = [ ({{ lib, ... }}: {{ _module.args.pkgs = lib.mkForce (targetPkgs.extend tagOverlay); }}) ]; }}
+    else target;
+  collectHm = hm:
+    let
+      direct = let r = builtins.tryEval (hm.home.packages or []); in if r.success && builtins.isList r.value then r.value else [];
+      progs = let r = builtins.tryEval (hm.programs or {{}}); in if r.success && builtins.isAttrs r.value then r.value else {{}};
+      fromProgs = builtins.concatLists (map (n:
+        let en = builtins.tryEval (progs.${{n}}.enable or false); pk = builtins.tryEval (progs.${{n}}.package or null); in
+        if en.success && en.value == true && pk.success && builtins.isAttrs pk.value && (pk.value.type or null) == "derivation" then [ pk.value ] else []
+      ) (builtins.attrNames progs));
+    in direct ++ fromProgs;
+  tCfg = taggedTarget.config;
+  rawCands =
+    (if (tCfg ? home) && builtins.isAttrs tCfg.home then collectHm tCfg else [])
+    ++ (let r = builtins.tryEval (tCfg.home-manager.users or {{}}); in if r.success && builtins.isAttrs r.value then builtins.concatLists (map (u: collectHm r.value.${{u}}) (builtins.attrNames r.value)) else []);
+  excludeSet = builtins.listToAttrs (map (n: {{ name = n; value = true; }}) excludeList);
+  nixpkgsPathStr = toString targetPkgs.path;
+  specialInputs = (target._module.specialArgs or {{}}).inputs or {{}};
+  rawPrimaryPkgs =
+    if builtins.hasAttr primaryName specialInputs then
+      import specialInputs.${{primaryName}} {{
+        localSystem.system = targetPkgs.stdenv.hostPlatform.system;
+        config = {{
+          allowUnfree = targetPkgs.config.allowUnfree or false;
+          permittedInsecurePackages = targetPkgs.config.permittedInsecurePackages or [];
+        }};
+      }}
+    else null;
+  isUpstream = attr: checkAttr: pkg:
+    if rawPrimaryPkgs != null then
+      let u = builtins.tryEval (getPath checkAttr rawPrimaryPkgs); uDrv = if u.success && u.value != null then safeDrv u.value else null; pDrv = safeDrv pkg; in
+      uDrv != null && pDrv != null && uDrv == pDrv
+    else let pos = safeStr (pkg.meta.position or ""); in pos != "" && hasPrefix nixpkgsPathStr pos;
+  discovered = builtins.concatLists (map (pkg:
+    let a = builtins.tryEval (pkg.__nfuAttr or null); c = builtins.tryEval (pkg.__nfuCheckAttr or null); in
+    if !(a.success) || a.value == null then []
+    else let attr = a.value; checkAttr = if c.success && c.value != null then c.value else attr; in
+      if builtins.hasAttr attr excludeSet || !(isIndep pkg) || !(isUpstream attr checkAttr pkg) then []
+      else [ {{ name = attr; value = {{ inherit attr checkAttr; }}; }} ]
+  ) rawCands);
+  additions = map (attr: {{ name = attr; value = {{ inherit attr; checkAttr = let p = policyMap.${{attr}} or {{}}; in if (p.checkAttr or null) != null then p.checkAttr else attr; }}; }}) includeList;
+  merged = builtins.listToAttrs (discovered ++ additions);
+  sorted = builtins.sort builtins.lessThan (builtins.attrNames merged);
+in map (attr:
+  let
+    item = merged.${{attr}};
+    up = policyMap.${{attr}} or {{}};
+    checkAttr = if (up.checkAttr or null) != null then up.checkAttr else item.checkAttr;
+    bRes = builtins.tryEval (getPath attr targetPkgs);
+    cRes = builtins.tryEval (getPath checkAttr targetPkgs);
+    drv = if cRes.success && cRes.value != null then safeDrv cRes.value else null;
+    evalOk = bRes.success && bRes.value != null && cRes.success && cRes.value != null && drv != null;
+    unfree = if evalOk then safeBool (bRes.value.meta.unfree or false) else false;
+    version = if evalOk then safeStr (bRes.value.version or "") else "";
+    allowLocalBuild = if (up.allowLocalBuild or null) != null then up.allowLocalBuild else (unfree || (checkAttr != attr));
+  in {{
+    inherit attr checkAttr allowLocalBuild evalOk version;
+    drvPath = if evalOk then drv else "";
+  }}
+) sorted"#,
+        include = include_nix.join(" "),
+        exclude = exclude_nix.join(" "),
+        policy = policy_entries.join(" "),
+        primary = nix_string(primary_input),
+    );
+
+    let val = eval_json(cwd, &installable, Some(&apply))?;
+    crate::config::parse_managed_packages(&val).map_err(|e| NixError {
+        kind: NixErrorKind::EvalOrBuildFailure,
+        command: format!("nix eval {} --apply <auto-discovery>", installable),
+        exit_code: Some(0),
+        stdout: val.to_compact_string(),
+        stderr: e.clone(),
+        summary: e,
+    })
+}
+
 /// Resolves an explicit package list directly against `<target>.pkgs` (for flakes that
 /// do not import a `programs.nfu` NixOS/Home Manager/Darwin module).
 pub fn resolve_explicit_packages(
