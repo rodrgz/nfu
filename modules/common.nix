@@ -4,7 +4,7 @@ nfuPackages:
   config,
   pkgs,
   ...
-}:
+}@args:
 let
   inherit (lib)
     mkEnableOption
@@ -13,6 +13,7 @@ let
     ;
   cfg = config.programs.nfu;
   discoveryLib = import ../lib/discovery.nix;
+  moduleInputs = args.inputs or { };
 
   packagePolicySubmodule = types.submodule {
     options = {
@@ -177,7 +178,7 @@ in
         target:
         let
           specialArgs = target._module.specialArgs or { };
-          flakeInputs = specialArgs.inputs or { };
+          flakeInputs = if moduleInputs != { } then moduleInputs else (specialArgs.inputs or { });
           primaryInput =
             if builtins.hasAttr cfg.inputs.primary flakeInputs then flakeInputs.${cfg.inputs.primary} else null;
         in

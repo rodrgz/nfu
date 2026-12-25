@@ -6,8 +6,10 @@ let
   # desktop/WM infrastructure, core shells, or coupled dev toolchains.
   defaultExclude = [
     # Wayland/X11 compositors, shells, bars, lockers, portals, desktop helpers
+    "adw-gtk3"
     "cage"
     "cliphist"
+    "ddcutil"
     "dms"
     "dragon-drop"
     "dunst"
@@ -18,6 +20,7 @@ let
     "libnotify"
     "lswt"
     "mako"
+    "mpvpaper"
     "niri"
     "pavucontrol"
     "pinentry-gnome3"
@@ -26,7 +29,10 @@ let
     "river"
     "river-classic"
     "rofi"
+    "rofi-rbw"
+    "shared-mime-info"
     "slurp"
+    "swappy"
     "sway"
     "sway-contrib"
     "swaybg"
@@ -39,36 +45,53 @@ let
     "wlr-randr"
     "wluma"
     "wofi"
+    "xdg-user-dirs"
     "xdg-utils"
+    "xwayland-satellite"
     "ydotool"
 
-    # Core shells, VCS, Nix tooling, secrets, terminals, multiplexers, containers
+    # System libraries, core shells, VCS, Nix tooling, secrets, terminals, containers
     "alacritty"
     "bash"
     "bashInteractive"
+    "deadnix"
     "dix"
     "distrobox"
     "docker"
+    "ffmpeg"
     "fish"
     "foot"
     "git"
+    "git-lfs"
     "gitFull"
+    "glib"
+    "glibc"
     "gnupg"
+    "imagemagick"
     "kitty"
     "libsecret"
+    "man"
+    "man-db"
+    "networkmanager"
     "nfu"
+    "nil"
     "nix"
+    "nix-index"
     "nix-output-monitor"
+    "nixfmt"
     "nushell"
     "openssh"
     "pass"
     "podman"
     "qemu"
     "rbw"
+    "starship"
+    "statix"
     "tailscale"
     "tmux"
     "wezterm"
     "zellij"
+    "zlib"
     "zsh"
 
     # Coupled dev toolchains and compilers
@@ -144,6 +167,8 @@ let
       len = builtins.stringLength str;
     in
     len >= pLen && builtins.substring 0 pLen str == prefix;
+
+  hasInfix = needle: haystack: builtins.length (builtins.split needle haystack) > 1;
 
   mkTagOverlay =
     _final: prev:
@@ -227,6 +252,30 @@ let
       res = builtins.tryEval (pkg.meta.position or "");
     in
     if res.success && builtins.isString res.value then res.value else "";
+
+  safeMainProgram =
+    pkg:
+    let
+      res = builtins.tryEval (pkg.meta.mainProgram or null);
+    in
+    if res.success && builtins.isString res.value then res.value else null;
+
+  safeOutputs =
+    pkg:
+    let
+      res = builtins.tryEval (pkg.outputs or [ ]);
+    in
+    if res.success && builtins.isList res.value then res.value else [ ];
+
+  isSystemLibrary =
+    pkg:
+    let
+      mainProgram = safeMainProgram pkg;
+      outputs = safeOutputs pkg;
+      pos = safePosition pkg;
+      hasDevOrStatic = builtins.elem "dev" outputs || builtins.elem "static" outputs;
+    in
+    (mainProgram == null && hasDevOrStatic) || hasInfix "/pkgs/development/libraries/" pos;
 
   collectFromHomeConfig =
     hmCfg:
@@ -439,7 +488,7 @@ let
               in
               if builtins.hasAttr attr excludeSet then
                 [ ]
-              else if isExcludedByPname pkg then
+              else if isExcludedByPname pkg || isSystemLibrary pkg then
                 [ ]
               else if !(isUpstreamPackage attr checkAttr pkg) then
                 [ ]
