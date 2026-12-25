@@ -39,7 +39,7 @@ pub enum NfuError {
     Interrupted,
 
     #[error("{0}")]
-    Cli(String),
+    Cli(#[from] clap::Error),
 
     #[error("{0}")]
     Engine(String),

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use clap::ValueEnum;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -112,25 +113,12 @@ impl Default for FallbackConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum PackageMode {
     #[default]
     Explicit,
     Auto,
-}
-
-impl PackageMode {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "explicit" => Ok(Self::Explicit),
-            "auto" => Ok(Self::Auto),
-            other => Err(NfuError::Config(format!(
-                "unsupported packages.mode '{}' (expected 'explicit' or 'auto')",
-                other
-            ))),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

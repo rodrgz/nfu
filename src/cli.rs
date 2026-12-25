@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 
 use crate::config::PackageMode;
@@ -7,30 +9,183 @@ use crate::engine::{
     self, InitOptions, InitReport, PlanOptions, RetryOptions, RollbackMode, RollbackOptions,
     RollbackReport, RunReport, StatusOptions, StatusReport, UpdateOptions,
 };
-use crate::error::{NfuError, Result};
+use crate::error::Result;
 use crate::gitops::{install_signal_handlers, RepoContext};
 use crate::lockfile::OverrideEntry;
 
-#[derive(Debug)]
-enum ParsedCommand {
-    Help,
-    Version,
-    Init { opts: InitOptions, json: bool },
-    Plan { opts: PlanOptions, json: bool },
-    Update { opts: UpdateOptions, json: bool },
-    Retry { opts: RetryOptions, json: bool },
-    Status { opts: StatusOptions, verbose: bool, json: bool },
-    Rollback { opts: RollbackOptions, json: bool },
+#[derive(Debug, Parser)]
+#[command(
+    name = "nfu",
+    version,
+    about = "Nix Flake Updater (transactional updates with cache checks & per-package fallbacks)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Scaffold nfu.toml and nfu.lock and print flake.nix integration snippet
+    Init {
+        /// Target name to initialize
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+        /// Package discovery mode
+        #[arg(long, value_enum)]
+        mode: Option<PackageMode>,
+        /// Validate current HEAD as initial baseline
+        #[arg(long)]
+        validate_baseline: bool,
+        /// Overwrite existing nfu.toml and nfu.lock
+        #[arg(long)]
+        force: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate candidate lock and package fallbacks in an isolated worktree (read-only)
+    Plan {
+        /// Target name from nfu.toml
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+        /// Limit update to specific flake input(s)
+        #[arg(long = "input", value_name = "NAME")]
+        inputs: Vec<String>,
+        /// Stream live build/check output and detailed logs
+        #[arg(short, long)]
+        verbose: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Transactionally update inputs, reevaluate all overrides, validate, and promote
+    Update {
+        /// Target name from nfu.toml
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+        /// Limit update to specific flake input(s)
+        #[arg(long = "input", value_name = "NAME")]
+        inputs: Vec<String>,
+        /// Update lockfiles in the working tree without committing or advancing validated ref
+        #[arg(long)]
+        no_commit: bool,
+        /// Stream live build/check output and detailed logs
+        #[arg(short, long)]
+        verbose: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and reevaluate the existing flake.lock without fetching new revisions
+    Retry {
+        /// Target name from nfu.toml
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+        /// Write lockfiles without committing or advancing validated ref
+        #[arg(long)]
+        no_commit: bool,
+        /// Stream live build/check output and detailed logs
+        #[arg(short, long)]
+        verbose: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Display active overrides, last validated build, and failure diagnostics
+    Status {
+        /// Target name from nfu.toml
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+        /// Show detailed override reasons
+        #[arg(short, long)]
+        verbose: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revert flake.lock + nfu.lock together, revert one input, or show validated recovery
+    Rollback {
+        #[command(flatten)]
+        mode: RollbackModeArgs,
+        /// Target name from nfu.toml
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+        /// Revert lockfiles in the working tree without creating a commit
+        #[arg(long)]
+        no_commit: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+#[group(required = false, multiple = false)]
+struct RollbackModeArgs {
+    /// Revert flake.lock and nfu.lock together
+    #[arg(long)]
+    all: bool,
+    /// Revert a single flake input (or 'all')
+    #[arg(long, value_name = "NAME")]
+    input: Option<String>,
+    /// Print safe recovery commands for the last validated commit
+    #[arg(long)]
+    to_validated: bool,
+}
+
+impl RollbackModeArgs {
+    fn into_mode(self) -> RollbackMode {
+        if self.to_validated {
+            RollbackMode::ToValidated
+        } else if let Some(inp) = self.input {
+            if inp == "all" {
+                RollbackMode::All
+            } else {
+                RollbackMode::Input(inp)
+            }
+        } else {
+            RollbackMode::All
+        }
+    }
 }
 
 pub fn run(args: &[String]) -> Result<String> {
     install_signal_handlers();
-    let cmd = parse_args(args)?;
-    match cmd {
-        ParsedCommand::Help => Ok(usage_text()),
-        ParsedCommand::Version => Ok(format!("nfu {}", env!("CARGO_PKG_VERSION"))),
-        ParsedCommand::Init { opts, json } => {
+
+    let argv = std::iter::once("nfu").chain(args.iter().map(String::as_str));
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(parsed) => parsed,
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            return Ok(err.render().to_string());
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let Some(command) = cli.command else {
+        return Ok(Cli::command().render_help().to_string());
+    };
+
+    match command {
+        Commands::Init {
+            target,
+            mode,
+            validate_baseline,
+            force,
+            json,
+        } => {
             let repo = RepoContext::discover()?;
+            let opts = InitOptions {
+                target,
+                mode,
+                validate_baseline,
+                force,
+            };
             let report = engine::run_init(&repo, &opts)?;
             if json {
                 to_pretty_json(&report)
@@ -38,8 +193,19 @@ pub fn run(args: &[String]) -> Result<String> {
                 Ok(format_init_human(&report))
             }
         }
-        ParsedCommand::Plan { opts, json } => {
+        Commands::Plan {
+            target,
+            inputs,
+            verbose,
+            json,
+        } => {
             let repo = RepoContext::discover()?;
+            let opts = PlanOptions {
+                target,
+                inputs,
+                verbose: verbose && !json,
+                quiet: json,
+            };
             let report = engine::run_plan(&repo, &opts)?;
             if json {
                 to_pretty_json(&report)
@@ -47,8 +213,21 @@ pub fn run(args: &[String]) -> Result<String> {
                 Ok(format_run_human(&report))
             }
         }
-        ParsedCommand::Update { opts, json } => {
+        Commands::Update {
+            target,
+            inputs,
+            no_commit,
+            verbose,
+            json,
+        } => {
             let repo = RepoContext::discover()?;
+            let opts = UpdateOptions {
+                target,
+                inputs,
+                no_commit,
+                verbose: verbose && !json,
+                quiet: json,
+            };
             let report = engine::run_update(&repo, &opts)?;
             if json {
                 to_pretty_json(&report)
@@ -56,8 +235,19 @@ pub fn run(args: &[String]) -> Result<String> {
                 Ok(format_run_human(&report))
             }
         }
-        ParsedCommand::Retry { opts, json } => {
+        Commands::Retry {
+            target,
+            no_commit,
+            verbose,
+            json,
+        } => {
             let repo = RepoContext::discover()?;
+            let opts = RetryOptions {
+                target,
+                no_commit,
+                verbose: verbose && !json,
+                quiet: json,
+            };
             let report = engine::run_retry(&repo, &opts)?;
             if json {
                 to_pretty_json(&report)
@@ -65,12 +255,13 @@ pub fn run(args: &[String]) -> Result<String> {
                 Ok(format_run_human(&report))
             }
         }
-        ParsedCommand::Status {
-            opts,
+        Commands::Status {
+            target,
             verbose,
             json,
         } => {
             let repo = RepoContext::discover()?;
+            let opts = StatusOptions { target };
             let report = engine::run_status(&repo, &opts)?;
             if json {
                 format_status_json(&report)
@@ -78,8 +269,18 @@ pub fn run(args: &[String]) -> Result<String> {
                 Ok(format_status_human(&report, verbose))
             }
         }
-        ParsedCommand::Rollback { opts, json } => {
+        Commands::Rollback {
+            mode,
+            target,
+            no_commit,
+            json,
+        } => {
             let repo = RepoContext::discover()?;
+            let opts = RollbackOptions {
+                mode: mode.into_mode(),
+                target,
+                no_commit,
+            };
             let report = engine::run_rollback(&repo, &opts)?;
             if json {
                 to_pretty_json(&report)
@@ -90,287 +291,32 @@ pub fn run(args: &[String]) -> Result<String> {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<ParsedCommand> {
-    if args.is_empty() {
-        return Ok(ParsedCommand::Help);
-    }
-    match args[0].as_str() {
-        "-h" | "--help" | "help" => Ok(ParsedCommand::Help),
-        "-V" | "--version" | "version" => Ok(ParsedCommand::Version),
-        "init" => parse_init(&args[1..]),
-        "plan" => parse_plan(&args[1..]),
-        "update" => parse_update(&args[1..]),
-        "retry" => parse_retry(&args[1..]),
-        "status" => parse_status(&args[1..]),
-        "rollback" => parse_rollback(&args[1..]),
-        other => Err(NfuError::Cli(format!(
-            "unknown command '{}' (expected: init, plan, update, retry, status, rollback; use --help)",
-            other
-        ))),
-    }
+fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
+    let mut out = serde_json::to_string_pretty(value)?;
+    out.push('\n');
+    Ok(out)
 }
 
-fn parse_init(args: &[String]) -> Result<ParsedCommand> {
-    let mut target = None;
-    let mut mode: Option<PackageMode> = None;
-    let mut validate_baseline = false;
-    let mut force = false;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(ParsedCommand::Help),
-            "--target" => {
-                i += 1;
-                target = Some(next_arg(args, i, "--target")?);
-            }
-            "--mode" => {
-                i += 1;
-                mode = Some(PackageMode::parse(&next_arg(args, i, "--mode")?)?);
-            }
-            "--validate-baseline" => validate_baseline = true,
-            "--force" => force = true,
-            "--json" => json = true,
-            other => return Err(NfuError::Cli(format!("unknown option for init: {}", other))),
-        }
-        i += 1;
-    }
-    Ok(ParsedCommand::Init {
-        opts: InitOptions {
-            target,
-            mode,
-            validate_baseline,
-            force,
-        },
-        json,
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusJson<'a> {
+    target: &'a str,
+    validated_commit: Option<&'a str>,
+    last_successful_build: Option<&'a str>,
+    overrides: &'a BTreeMap<String, OverrideEntry>,
+    active_count: usize,
+    last_failure_log: Option<&'a str>,
+}
+
+fn format_status_json(r: &StatusReport) -> Result<String> {
+    to_pretty_json(&StatusJson {
+        target: &r.target,
+        validated_commit: r.validated_commit.as_deref(),
+        last_successful_build: r.last_successful_build.as_deref(),
+        overrides: &r.active_overrides,
+        active_count: r.active_overrides.len(),
+        last_failure_log: r.last_failure_log.as_deref(),
     })
-}
-
-fn parse_plan(args: &[String]) -> Result<ParsedCommand> {
-    let mut target = None;
-    let mut inputs = Vec::new();
-    let mut verbose = false;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(ParsedCommand::Help),
-            "--target" => {
-                i += 1;
-                target = Some(next_arg(args, i, "--target")?);
-            }
-            "--input" => {
-                i += 1;
-                inputs.push(next_arg(args, i, "--input")?);
-            }
-            "-v" | "--verbose" => verbose = true,
-            "--json" => json = true,
-            other => return Err(NfuError::Cli(format!("unknown option for plan: {}", other))),
-        }
-        i += 1;
-    }
-    Ok(ParsedCommand::Plan {
-        opts: PlanOptions {
-            target,
-            inputs,
-            verbose: verbose && !json,
-            quiet: json,
-        },
-        json,
-    })
-}
-
-fn parse_update(args: &[String]) -> Result<ParsedCommand> {
-    let mut target = None;
-    let mut inputs = Vec::new();
-    let mut no_commit = false;
-    let mut verbose = false;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(ParsedCommand::Help),
-            "--target" => {
-                i += 1;
-                target = Some(next_arg(args, i, "--target")?);
-            }
-            "--input" => {
-                i += 1;
-                inputs.push(next_arg(args, i, "--input")?);
-            }
-            "--no-commit" => no_commit = true,
-            "-v" | "--verbose" => verbose = true,
-            "--json" => json = true,
-            other => return Err(NfuError::Cli(format!("unknown option for update: {}", other))),
-        }
-        i += 1;
-    }
-    Ok(ParsedCommand::Update {
-        opts: UpdateOptions {
-            target,
-            inputs,
-            no_commit,
-            verbose: verbose && !json,
-            quiet: json,
-        },
-        json,
-    })
-}
-
-fn parse_retry(args: &[String]) -> Result<ParsedCommand> {
-    let mut target = None;
-    let mut no_commit = false;
-    let mut verbose = false;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(ParsedCommand::Help),
-            "--target" => {
-                i += 1;
-                target = Some(next_arg(args, i, "--target")?);
-            }
-            "--no-commit" => no_commit = true,
-            "-v" | "--verbose" => verbose = true,
-            "--json" => json = true,
-            other => return Err(NfuError::Cli(format!("unknown option for retry: {}", other))),
-        }
-        i += 1;
-    }
-    Ok(ParsedCommand::Retry {
-        opts: RetryOptions {
-            target,
-            no_commit,
-            verbose: verbose && !json,
-            quiet: json,
-        },
-        json,
-    })
-}
-
-fn parse_status(args: &[String]) -> Result<ParsedCommand> {
-    let mut target = None;
-    let mut verbose = false;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(ParsedCommand::Help),
-            "--target" => {
-                i += 1;
-                target = Some(next_arg(args, i, "--target")?);
-            }
-            "-v" | "--verbose" => verbose = true,
-            "--json" => json = true,
-            other => return Err(NfuError::Cli(format!("unknown option for status: {}", other))),
-        }
-        i += 1;
-    }
-    Ok(ParsedCommand::Status {
-        opts: StatusOptions { target },
-        verbose,
-        json,
-    })
-}
-
-fn parse_rollback(args: &[String]) -> Result<ParsedCommand> {
-    let mut mode = RollbackMode::All;
-    let mut mode_explicit = false;
-    let mut target = None;
-    let mut no_commit = false;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(ParsedCommand::Help),
-            "--all" => {
-                if mode_explicit {
-                    return Err(NfuError::Cli(
-                        "choose only one rollback mode (--all, --input, or --to-validated)"
-                            .to_string(),
-                    ));
-                }
-                mode = RollbackMode::All;
-                mode_explicit = true;
-            }
-            "--input" => {
-                if mode_explicit {
-                    return Err(NfuError::Cli(
-                        "choose only one rollback mode (--all, --input, or --to-validated)"
-                            .to_string(),
-                    ));
-                }
-                i += 1;
-                let inp = next_arg(args, i, "--input")?;
-                mode = if inp == "all" {
-                    RollbackMode::All
-                } else {
-                    RollbackMode::Input(inp)
-                };
-                mode_explicit = true;
-            }
-            "--to-validated" => {
-                if mode_explicit {
-                    return Err(NfuError::Cli(
-                        "choose only one rollback mode (--all, --input, or --to-validated)"
-                            .to_string(),
-                    ));
-                }
-                mode = RollbackMode::ToValidated;
-                mode_explicit = true;
-            }
-            "--target" => {
-                i += 1;
-                target = Some(next_arg(args, i, "--target")?);
-            }
-            "--no-commit" => no_commit = true,
-            "--json" => json = true,
-            other => return Err(NfuError::Cli(format!("unknown option for rollback: {}", other))),
-        }
-        i += 1;
-    }
-    Ok(ParsedCommand::Rollback {
-        opts: RollbackOptions {
-            mode,
-            target,
-            no_commit,
-        },
-        json,
-    })
-}
-
-fn next_arg(args: &[String], idx: usize, flag: &str) -> Result<String> {
-    args.get(idx)
-        .filter(|s| !s.starts_with("--"))
-        .cloned()
-        .ok_or_else(|| NfuError::Cli(format!("{} requires a value", flag)))
-}
-
-fn usage_text() -> String {
-    r#"nfu - Nix Flake Updater (transactional updates with cache checks & per-package fallbacks)
-
-Usage:
-  nfu init [--target <name>] [--mode explicit|auto] [--validate-baseline] [--force] [--json]
-  nfu plan [--target <name>] [--input <name>...] [-v|--verbose] [--json]
-  nfu update [--target <name>] [--input <name>...] [--no-commit] [-v|--verbose] [--json]
-  nfu retry [--target <name>] [--no-commit] [-v|--verbose] [--json]
-  nfu status [--target <name>] [-v|--verbose] [--json]
-  nfu rollback [--all | --input <name> | --to-validated] [--target <name>] [--no-commit] [--json]
-
-Commands:
-  init       Scaffold nfu.toml and nfu.lock and print flake.nix integration snippet
-  plan       Evaluate candidate lock and package fallbacks in an isolated worktree (read-only)
-  update     Transactionally update inputs, reevaluate all overrides, validate, and promote
-  retry      Validate and reevaluate the existing flake.lock without fetching new revisions
-  status     Display active overrides, last validated build, and failure diagnostics
-  rollback   Revert flake.lock + nfu.lock together, revert one input, or show validated recovery
-
-Options:
-  -v, --verbose   Stream live build/check output and detailed logs
-  -h, --help      Show this help message
-  -V, --version   Show version
-"#
-    .to_string()
 }
 
 fn format_status_human(r: &StatusReport, verbose: bool) -> String {
@@ -393,7 +339,7 @@ fn format_status_human(r: &StatusReport, verbose: bool) -> String {
         let pkg_w = r
             .active_overrides
             .keys()
-            .map(|k| k.len())
+            .map(|k| k.chars().count())
             .max()
             .unwrap_or(7)
             .max(7)
@@ -401,16 +347,15 @@ fn format_status_human(r: &StatusReport, verbose: bool) -> String {
         let src_w = r
             .active_overrides
             .values()
-            .map(|v| v.source.short_label().len())
+            .map(|v| v.source.short_label().chars().count())
             .max()
             .unwrap_or(6)
             .max(6)
             + 4;
         out.push_str(&format!(
-            "{:<pkg_w$}{:<src_w$}{}\n",
+            "{:<pkg_w$}{:<src_w$}Reason\n",
             "Package",
             "Source",
-            "Reason",
             pkg_w = pkg_w,
             src_w = src_w
         ));
@@ -442,34 +387,6 @@ fn format_status_human(r: &StatusReport, verbose: bool) -> String {
         out.push_str(&format!("Last failure diagnostic: {}\n", log));
     }
     out
-}
-
-fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
-    let mut out = serde_json::to_string_pretty(value)?;
-    out.push('\n');
-    Ok(out)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StatusJson<'a> {
-    target: &'a str,
-    validated_commit: Option<&'a str>,
-    last_successful_build: Option<&'a str>,
-    overrides: &'a BTreeMap<String, OverrideEntry>,
-    active_count: usize,
-    last_failure_log: Option<&'a str>,
-}
-
-fn format_status_json(r: &StatusReport) -> Result<String> {
-    to_pretty_json(&StatusJson {
-        target: &r.target,
-        validated_commit: r.validated_commit.as_deref(),
-        last_successful_build: r.last_successful_build.as_deref(),
-        overrides: &r.active_overrides,
-        active_count: r.active_overrides.len(),
-        last_failure_log: r.last_failure_log.as_deref(),
-    })
 }
 
 fn format_run_human(r: &RunReport) -> String {
@@ -546,4 +463,32 @@ fn format_rollback_human(r: &RollbackReport) -> String {
         out.push_str(&format!("  {}\n", cmd));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clap_rejects_conflicting_rollback_modes() {
+        let res = Cli::try_parse_from(["nfu", "rollback", "--all", "--to-validated"]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn clap_parses_rollback_input_all_as_all_mode() {
+        let cli = Cli::try_parse_from(["nfu", "rollback", "--input", "all"]).unwrap();
+        match cli.command {
+            Some(Commands::Rollback { mode, .. }) => assert_eq!(mode.into_mode(), RollbackMode::All),
+            other => panic!("unexpected command: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn clap_help_and_version_render_cleanly() {
+        let ver = run(&["--version".to_string()]).unwrap();
+        assert!(ver.contains("nfu 0.1.0"));
+        let help = run(&["--help".to_string()]).unwrap();
+        assert!(help.contains("rollback"));
+    }
 }
