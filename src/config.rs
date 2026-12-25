@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use crate::error::{NfuError, Result};
 use crate::json::JsonValue;
 use crate::toml_lite::{self, TomlValue};
 
@@ -14,16 +15,16 @@ pub enum TargetType {
 }
 
 impl TargetType {
-    pub fn parse(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str) -> Result<Self> {
         match s {
             "nixos" => Ok(Self::Nixos),
             "darwin" => Ok(Self::Darwin),
             "home-manager" => Ok(Self::HomeManager),
             "flake-attr" => Ok(Self::FlakeAttr),
-            other => Err(format!(
+            other => Err(NfuError::Config(format!(
                 "unsupported target type '{}' (expected nixos, darwin, home-manager, or flake-attr)",
                 other
-            )),
+            ))),
         }
     }
 
@@ -60,12 +61,12 @@ impl TargetType {
         attr: &str,
         custom_pkgs_attr: Option<&str>,
         pkg_check_attr: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let root = self.pkgs_attr_root(attr, custom_pkgs_attr).ok_or_else(|| {
-            format!(
+            NfuError::Config(format!(
                 "target '{}' of type 'flake-attr' requires 'pkgs_attr' to probe packages",
                 attr
-            )
+            ))
         })?;
         Ok(format!("{}.{}", root, pkg_check_attr))
     }
@@ -129,14 +130,14 @@ pub enum PackageMode {
 }
 
 impl PackageMode {
-    pub fn parse(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str) -> Result<Self> {
         match s {
             "explicit" => Ok(Self::Explicit),
             "auto" => Ok(Self::Auto),
-            other => Err(format!(
+            other => Err(NfuError::Config(format!(
                 "unsupported packages.mode '{}' (expected 'explicit' or 'auto')",
                 other
-            )),
+            ))),
         }
     }
 }
@@ -208,23 +209,26 @@ pub struct ManagedPackage {
 }
 
 impl RepoConfig {
-    pub fn load_from_repo(repo_root: &Path) -> Result<Self, String> {
+    pub fn load_from_repo(repo_root: &Path) -> Result<Self> {
         let path = repo_root.join("nfu.toml");
         let raw = fs::read_to_string(&path).map_err(|e| {
-            format!(
+            NfuError::Config(format!(
                 "failed to read '{}': {} (run `nfu init` to initialize this repository)",
                 path.display(),
                 e
-            )
+            ))
         })?;
         Self::parse_toml(&raw)
     }
 
-    pub fn parse_toml(raw: &str) -> Result<Self, String> {
-        let root = toml_lite::parse(raw)?;
+    pub fn parse_toml(raw: &str) -> Result<Self> {
+        let root = toml_lite::parse(raw).map_err(NfuError::Config)?;
         let version = root.get("version").and_then(|v| v.as_i64()).unwrap_or(1);
         if version != 1 {
-            return Err(format!("nfu.toml: unsupported version {} (expected 1)", version));
+            return Err(NfuError::Config(format!(
+                "nfu.toml: unsupported version {} (expected 1)",
+                version
+            )));
         }
         let lock_file = root
             .get("lock_file")
@@ -286,7 +290,7 @@ impl RepoConfig {
             if let Some(pol_tbl) = tbl.get("policy").and_then(|v| v.as_table()) {
                 for (pkg, entry) in pol_tbl {
                     let pt = entry.as_table().ok_or_else(|| {
-                        format!("nfu.toml: packages.policy.{} must be a table", pkg)
+                        NfuError::Config(format!("nfu.toml: packages.policy.{} must be a table", pkg))
                     })?;
                     let allow_local_build = pt
                         .get("allow_local_build")
@@ -312,19 +316,19 @@ impl RepoConfig {
         let target_tbl = root
             .get("targets")
             .and_then(|v| v.as_table())
-            .ok_or_else(|| "nfu.toml: missing [targets.<name>] section".to_string())?;
+            .ok_or_else(|| NfuError::Config("nfu.toml: missing [targets.<name>] section".to_string()))?;
         for (name, val) in target_tbl {
             let t = val
                 .as_table()
-                .ok_or_else(|| format!("nfu.toml: targets.{} must be a table", name))?;
+                .ok_or_else(|| NfuError::Config(format!("nfu.toml: targets.{} must be a table", name)))?;
             let t_type = t
                 .get("type")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("nfu.toml: targets.{}.type is required", name))?;
+                .ok_or_else(|| NfuError::Config(format!("nfu.toml: targets.{}.type is required", name)))?;
             let attr = t
                 .get("attr")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("nfu.toml: targets.{}.attr is required", name))?
+                .ok_or_else(|| NfuError::Config(format!("nfu.toml: targets.{}.attr is required", name)))?
                 .to_string();
             let pkgs_attr = t
                 .get("pkgs_attr")
@@ -344,7 +348,9 @@ impl RepoConfig {
         }
 
         if targets.is_empty() {
-            return Err("nfu.toml: at least one target must be configured under [targets]".to_string());
+            return Err(NfuError::Config(
+                "nfu.toml: at least one target must be configured under [targets]".to_string(),
+            ));
         }
 
         Ok(Self {
@@ -358,25 +364,25 @@ impl RepoConfig {
         })
     }
 
-    pub fn select_target(&self, requested: Option<&str>) -> Result<&TargetConfig, String> {
+    pub fn select_target(&self, requested: Option<&str>) -> Result<&TargetConfig> {
         match requested {
             Some(name) => self.targets.get(name).ok_or_else(|| {
                 let avail: Vec<&str> = self.targets.keys().map(|s| s.as_str()).collect();
-                format!(
+                NfuError::Config(format!(
                     "unknown target '{}' (configured targets: {})",
                     name,
                     avail.join(", ")
-                )
+                ))
             }),
             None => {
                 if self.targets.len() == 1 {
                     Ok(self.targets.values().next().unwrap())
                 } else {
                     let avail: Vec<&str> = self.targets.keys().map(|s| s.as_str()).collect();
-                    Err(format!(
+                    Err(NfuError::Config(format!(
                         "multiple targets configured ({}); pass --target <name>",
                         avail.join(", ")
-                    ))
+                    )))
                 }
             }
         }
@@ -398,10 +404,10 @@ impl RepoConfig {
 }
 
 impl EffectivePolicy {
-    pub fn from_nix_spec(spec: &JsonValue, base: &RepoConfig) -> Result<Self, String> {
+    pub fn from_nix_spec(spec: &JsonValue, base: &RepoConfig) -> Result<Self> {
         let obj = spec
             .as_object()
-            .ok_or_else(|| "programs.nfu._internal.spec must be a JSON object".to_string())?;
+            .ok_or_else(|| NfuError::Config("programs.nfu._internal.spec must be a JSON object".to_string()))?;
         let build_command = match obj.get("buildCommand") {
             Some(v) if !matches!(v, JsonValue::Null) => parse_json_build_command(v)?,
             _ => base.build_command.clone(),
@@ -491,19 +497,19 @@ impl EffectivePolicy {
     }
 }
 
-pub fn parse_managed_packages(val: &JsonValue) -> Result<Vec<ManagedPackage>, String> {
+pub fn parse_managed_packages(val: &JsonValue) -> Result<Vec<ManagedPackage>> {
     let arr = val
         .as_array()
-        .ok_or_else(|| "discovered packages payload must be a JSON array".to_string())?;
+        .ok_or_else(|| NfuError::Config("discovered packages payload must be a JSON array".to_string()))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let obj = item
             .as_object()
-            .ok_or_else(|| "discovered package entry must be a JSON object".to_string())?;
+            .ok_or_else(|| NfuError::Config("discovered package entry must be a JSON object".to_string()))?;
         let attr = obj
             .get("attr")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "discovered package missing 'attr'".to_string())?
+            .ok_or_else(|| NfuError::Config("discovered package missing 'attr'".to_string()))?
             .to_string();
         let check_attr = obj
             .get("checkAttr")
@@ -537,12 +543,12 @@ pub fn parse_managed_packages(val: &JsonValue) -> Result<Vec<ManagedPackage>, St
     Ok(out)
 }
 
-fn toml_string_vec(arr: &[TomlValue], field: &str) -> Result<Vec<String>, String> {
+fn toml_string_vec(arr: &[TomlValue], field: &str) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(arr.len());
     for v in arr {
         let s = v
             .as_str()
-            .ok_or_else(|| format!("nfu.toml: {} elements must be strings", field))?;
+            .ok_or_else(|| NfuError::Config(format!("nfu.toml: {} elements must be strings", field)))?;
         out.push(s.to_string());
     }
     Ok(out)
@@ -558,7 +564,7 @@ fn expand_binary_shorthand(bin: &str) -> Vec<String> {
     ]
 }
 
-fn parse_toml_build_command(val: &TomlValue) -> Result<Option<Vec<String>>, String> {
+fn parse_toml_build_command(val: &TomlValue) -> Result<Option<Vec<String>>> {
     match val {
         TomlValue::String(s) => {
             if s.trim().is_empty() {
@@ -570,15 +576,19 @@ fn parse_toml_build_command(val: &TomlValue) -> Result<Option<Vec<String>>, Stri
         TomlValue::Array(arr) => {
             let argv = toml_string_vec(arr, "build_command")?;
             if argv.is_empty() || argv[0].trim().is_empty() {
-                return Err("nfu.toml: build_command array must contain a non-empty executable".to_string());
+                return Err(NfuError::Config(
+                    "nfu.toml: build_command array must contain a non-empty executable".to_string(),
+                ));
             }
             Ok(Some(argv))
         }
-        _ => Err("nfu.toml: build_command must be a string or an array of strings".to_string()),
+        _ => Err(NfuError::Config(
+            "nfu.toml: build_command must be a string or an array of strings".to_string(),
+        )),
     }
 }
 
-fn parse_json_build_command(val: &JsonValue) -> Result<Option<Vec<String>>, String> {
+fn parse_json_build_command(val: &JsonValue) -> Result<Option<Vec<String>>> {
     match val {
         JsonValue::String(s) => {
             if s.trim().is_empty() {
@@ -590,17 +600,21 @@ fn parse_json_build_command(val: &JsonValue) -> Result<Option<Vec<String>>, Stri
         JsonValue::Array(arr) => {
             let mut argv = Vec::with_capacity(arr.len());
             for item in arr {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| "programs.nfu.buildCommand elements must be strings".to_string())?;
+                let s = item.as_str().ok_or_else(|| {
+                    NfuError::Config("programs.nfu.buildCommand elements must be strings".to_string())
+                })?;
                 argv.push(s.to_string());
             }
             if argv.is_empty() || argv[0].trim().is_empty() {
-                return Err("programs.nfu.buildCommand list must contain a non-empty executable".to_string());
+                return Err(NfuError::Config(
+                    "programs.nfu.buildCommand list must contain a non-empty executable".to_string(),
+                ));
             }
             Ok(Some(argv))
         }
         JsonValue::Null => Ok(None),
-        _ => Err("programs.nfu.buildCommand must be a string, list of strings, or null".to_string()),
+        _ => Err(NfuError::Config(
+            "programs.nfu.buildCommand must be a string, list of strings, or null".to_string(),
+        )),
     }
 }

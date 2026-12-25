@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::error::{NfuError, Result};
 use crate::gitops::atomic_write_file;
 use crate::json::{self, JsonValue};
 use crate::lockfile::LockedSource;
@@ -68,10 +69,10 @@ impl ApprovedBuildRecord {
         JsonValue::Object(root)
     }
 
-    pub fn from_json(val: &JsonValue) -> Result<Self, String> {
+    pub fn from_json(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
-            .ok_or_else(|| "history record must be an object".to_string())?;
+            .ok_or_else(|| NfuError::History("history record must be an object".to_string()))?;
         let schema_version = obj
             .get("schemaVersion")
             .and_then(|v| v.as_i64())
@@ -84,12 +85,12 @@ impl ApprovedBuildRecord {
         let target = obj
             .get("target")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "history record missing 'target'".to_string())?
+            .ok_or_else(|| NfuError::History("history record missing 'target'".to_string()))?
             .to_string();
         let commit = obj
             .get("commit")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "history record missing 'commit'".to_string())?
+            .ok_or_else(|| NfuError::History("history record missing 'commit'".to_string()))?
             .to_string();
         let primary_input = obj
             .get("primaryInput")
@@ -98,7 +99,7 @@ impl ApprovedBuildRecord {
             .to_string();
         let locked_val = obj
             .get("primaryLocked")
-            .ok_or_else(|| "history record missing 'primaryLocked'".to_string())?;
+            .ok_or_else(|| NfuError::History("history record missing 'primaryLocked'".to_string()))?;
         let primary_locked = LockedSource::from_json(locked_val)?;
 
         let mut packages = BTreeMap::new();
@@ -174,39 +175,31 @@ impl HistoryStore {
         self.meta_dir.join("last-failure.log")
     }
 
-    pub fn ensure_dir(&self) -> Result<(), String> {
-        fs::create_dir_all(&self.meta_dir).map_err(|e| {
-            format!(
-                "failed to create metadata directory '{}': {}",
-                self.meta_dir.display(),
-                e
-            )
-        })
+    pub fn ensure_dir(&self) -> Result<()> {
+        fs::create_dir_all(&self.meta_dir)
+            .map_err(|e| NfuError::io("create metadata directory", &self.meta_dir, e))
     }
 
-    pub fn append(&self, record: &ApprovedBuildRecord) -> Result<(), String> {
+    pub fn append(&self, record: &ApprovedBuildRecord) -> Result<()> {
         self.ensure_dir()?;
         let path = self.history_path();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .map_err(|e| format!("failed to open '{}': {}", path.display(), e))?;
+            .map_err(|e| NfuError::io("open", &path, e))?;
         let line = record.to_json().to_compact_string();
-        writeln!(file, "{}", line)
-            .map_err(|e| format!("failed to write '{}': {}", path.display(), e))?;
-        file.sync_all()
-            .map_err(|e| format!("failed to fsync '{}': {}", path.display(), e))?;
+        writeln!(file, "{}", line).map_err(|e| NfuError::io("write", &path, e))?;
+        file.sync_all().map_err(|e| NfuError::io("fsync", &path, e))?;
         Ok(())
     }
 
-    pub fn load_all(&self) -> Result<Vec<ApprovedBuildRecord>, String> {
+    pub fn load_all(&self) -> Result<Vec<ApprovedBuildRecord>> {
         let path = self.history_path();
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+        let raw = fs::read_to_string(&path).map_err(|e| NfuError::io("read", &path, e))?;
         let mut records = Vec::new();
         for (idx, line) in raw.lines().enumerate() {
             let trimmed = line.trim();
@@ -214,12 +207,12 @@ impl HistoryStore {
                 continue;
             }
             let val = json::parse(trimmed).map_err(|e| {
-                format!(
+                NfuError::History(format!(
                     "corrupt JSONL in '{}' line {}: {}",
                     path.display(),
                     idx + 1,
                     e
-                )
+                ))
             })?;
             records.push(ApprovedBuildRecord::from_json(&val)?);
         }
@@ -233,7 +226,7 @@ impl HistoryStore {
         &self,
         target: &str,
         package: &str,
-    ) -> Result<Option<LastKnownGood>, String> {
+    ) -> Result<Option<LastKnownGood>> {
         let records = self.load_all()?;
         for rec in records.iter().rev() {
             if rec.target != target {
@@ -252,12 +245,12 @@ impl HistoryStore {
         Ok(None)
     }
 
-    pub fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>, String> {
+    pub fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>> {
         let records = self.load_all()?;
         Ok(records.into_iter().rev().find(|r| r.target == target))
     }
 
-    pub fn write_failure_log(&self, content: &str) -> Result<PathBuf, String> {
+    pub fn write_failure_log(&self, content: &str) -> Result<PathBuf> {
         self.ensure_dir()?;
         let path = self.failure_log_path();
         atomic_write_file(&path, content)?;

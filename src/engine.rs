@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::config::{
     EffectivePolicy, ManagedPackage, PackageMode, RepoConfig, TargetConfig, TargetType,
 };
+use crate::error::{NfuError, Result};
 use crate::gitops::{
     atomic_write_file, check_interrupted, BaseSnapshot, RepoContext, RunLock, WorktreeGuard,
 };
@@ -125,15 +126,33 @@ pub struct RollbackReport {
     pub recovery_commands: Vec<String>,
 }
 
-pub fn run_init(repo: &RepoContext, opts: &InitOptions) -> Result<InitReport, String> {
+struct ProgressReporter {
+    quiet: bool,
+}
+
+impl ProgressReporter {
+    fn new(quiet: bool, _verbose: bool) -> Self {
+        Self { quiet }
+    }
+
+    fn status(&self, msg: impl Into<String>) {
+        if !self.quiet {
+            eprintln!("[nfu] {}", msg.into());
+        }
+    }
+
+    fn clear(&self) {}
+}
+
+pub fn run_init(repo: &RepoContext, opts: &InitOptions) -> Result<InitReport> {
     let toml_path = repo.root.join("nfu.toml");
     let lock_path = repo.root.join("nfu.lock");
 
     if toml_path.exists() && !opts.force {
-        return Err(format!(
+        return Err(NfuError::Config(format!(
             "'{}' already exists (pass --force to overwrite)",
             toml_path.display()
-        ));
+        )));
     }
 
     // Detect primary/stable inputs from flake.lock if present.
@@ -171,10 +190,10 @@ pub fn run_init(repo: &RepoContext, opts: &InitOptions) -> Result<InitReport, St
     });
 
     if effective_mode == PackageMode::Auto && !detected_type.supports_module_discovery() {
-        return Err(
+        return Err(NfuError::Config(
             "--mode auto is only supported for nixos, darwin, and home-manager targets; use --mode explicit for flake-attr targets"
                 .to_string(),
-        );
+        ));
     }
 
     let stable_line = match &stable_input {
@@ -240,7 +259,7 @@ allow_last_known_good = true
         match res {
             Ok(()) => baseline_validated_sha = Some(head),
             Err(BaselineError::Network(msg)) | Err(BaselineError::Failed(msg)) => {
-                return Err(format!("baseline validation failed: {}", msg))
+                return Err(NfuError::Engine(format!("baseline validation failed: {}", msg)))
             }
         }
     }
@@ -332,7 +351,7 @@ fn format_attr(section: &str, key: &str) -> String {
     }
 }
 
-pub fn run_status(repo: &RepoContext, opts: &StatusOptions) -> Result<StatusReport, String> {
+pub fn run_status(repo: &RepoContext, opts: &StatusOptions) -> Result<StatusReport> {
     let config = RepoConfig::load_from_repo(&repo.root)?;
     let target = config.select_target(opts.target.as_deref())?;
     let lock_path = repo.root.join(&config.lock_file);
@@ -359,7 +378,7 @@ pub fn run_status(repo: &RepoContext, opts: &StatusOptions) -> Result<StatusRepo
     })
 }
 
-pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, String> {
+pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport> {
     let _run_lock = RunLock::acquire(&repo.git_common_dir)?;
     let config = RepoConfig::load_from_repo(&repo.root)?;
     let target = config.select_target(opts.target.as_deref())?;
@@ -377,11 +396,13 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
     let dirty_files = repo.dirty_tracked_files()?;
     wt.overlay_local_tracked_changes(repo, &dirty_files)?;
 
-    progress(opts.quiet, "Updating flake inputs in isolated worktree...");
+    let progress = ProgressReporter::new(opts.quiet, opts.verbose);
+    progress.status("Updating flake inputs in isolated worktree...");
     if opts.verbose {
         eprintln!("[nfu] worktree: {}", wt.path().display());
     }
     if let Err(e) = nixops::flake_update(wt.path(), &opts.inputs) {
+        progress.clear();
         return Err(record_failure(
             &history,
             "plan",
@@ -404,9 +425,13 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
         &base_head,
         true,
         opts.verbose,
-        opts.quiet,
+        &progress,
     )
-    .map_err(|diag| record_failure(&history, "plan", &target.name, &diag.headline, &diag.log))?;
+    .map_err(|diag| {
+        progress.clear();
+        record_failure(&history, "plan", &target.name, &diag.headline, &diag.log)
+    })?;
+    progress.clear();
 
     let transitions = diff_transitions(&old_overrides, &eval.selected_overrides);
     let flake_lock_changed =
@@ -439,7 +464,7 @@ pub fn run_plan(repo: &RepoContext, opts: &PlanOptions) -> Result<RunReport, Str
     })
 }
 
-pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport, String> {
+pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport> {
     let _run_lock = RunLock::acquire(&repo.git_common_dir)?;
     let config = RepoConfig::load_from_repo(&repo.root)?;
     let target = config.select_target(opts.target.as_deref())?;
@@ -448,20 +473,21 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
     ensure_flake_lock_present(repo)?;
     repo.ensure_index_clean()?;
     if repo.is_file_dirty("flake.lock")? {
-        return Err(
+        return Err(NfuError::Git(
             "flake.lock has uncommitted local modifications; run `nfu retry` to validate it instead"
                 .to_string(),
-        );
+        ));
     }
     if repo.is_file_dirty(&config.lock_file)? {
-        return Err(format!(
+        return Err(NfuError::Git(format!(
             "{} has uncommitted local modifications; commit, revert, or run `nfu retry`",
             config.lock_file
-        ));
+        )));
     }
 
     let snapshot = BaseSnapshot::capture(repo, &config.lock_file)?;
     let mut notes = Vec::new();
+    let progress = ProgressReporter::new(opts.quiet, opts.verbose);
 
     let dirty_other: Vec<String> = repo
         .dirty_tracked_files()?
@@ -478,13 +504,10 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
 
     // Step 1: On first run (no validated ref yet), confirm HEAD baseline with a build.
     if repo.get_validated_commit(&target.name).is_none() {
-        progress(
-            opts.quiet,
-            &format!(
-                "No validated baseline yet; confirming current HEAD ({})...",
-                short_sha(&snapshot.head_sha)
-            ),
-        );
+        progress.status(format!(
+            "No validated baseline yet; confirming current HEAD ({})...",
+            short_sha(&snapshot.head_sha)
+        ));
         match validate_commit_as_baseline(
             repo,
             &config,
@@ -501,6 +524,7 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
                 ));
             }
             Err(BaselineError::Network(diag)) => {
+                progress.clear();
                 return Err(record_failure(
                     &history,
                     "update-bootstrap",
@@ -528,8 +552,9 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
     if opts.verbose {
         eprintln!("[nfu] worktree: {}", wt.path().display());
     }
-    progress(opts.quiet, "Updating flake inputs in isolated worktree...");
+    progress.status("Updating flake inputs in isolated worktree...");
     if let Err(e) = nixops::flake_update(wt.path(), &opts.inputs) {
+        progress.clear();
         return Err(record_failure(
             &history,
             "update",
@@ -539,8 +564,9 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
         ));
     }
 
-    let cand_flake_lock_bytes = fs::read_to_string(wt.path().join("flake.lock"))
-        .map_err(|e| format!("failed to read candidate flake.lock: {}", e))?;
+    let cand_flake_path = wt.path().join("flake.lock");
+    let cand_flake_lock_bytes = fs::read_to_string(&cand_flake_path)
+        .map_err(|e| NfuError::io("read candidate flake.lock", &cand_flake_path, e))?;
     let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes)?;
     let input_diffs = compute_input_diffs(&old_flake_lock, &cand_flake_lock);
 
@@ -555,15 +581,15 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
         &snapshot.head_sha,
         false,
         opts.verbose,
-        opts.quiet,
+        &progress,
     )
-    .map_err(|diag| record_failure(&history, "update", &target.name, &diag.headline, &diag.log))?;
+    .map_err(|diag| {
+        progress.clear();
+        record_failure(&history, "update", &target.name, &diag.headline, &diag.log)
+    })?;
 
     // Step 4: Full validation (nix flake check + full target build with --no-link).
-    progress(
-        opts.quiet,
-        &format!("Running full validation for '{}'...", target.name),
-    );
+    progress.status(format!("Running full validation for '{}'...", target.name));
     run_full_validation(
         &wt,
         target,
@@ -571,6 +597,7 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
         opts.verbose,
     )
     .map_err(|e| {
+        progress.clear();
         record_failure(
             &history,
             "update",
@@ -579,6 +606,7 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
             &e.format_diagnostic(),
         )
     })?;
+    progress.clear();
 
     // Step 5: Verify base is intact (TOCTOU) and promote atomically.
     check_interrupted()?;
@@ -603,7 +631,7 @@ pub fn run_update(repo: &RepoContext, opts: &UpdateOptions) -> Result<RunReport,
     )
 }
 
-pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, String> {
+pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport> {
     let _run_lock = RunLock::acquire(&repo.git_common_dir)?;
     let config = RepoConfig::load_from_repo(&repo.root)?;
     let target = config.select_target(opts.target.as_deref())?;
@@ -631,8 +659,9 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
 
     let old_nfu_lock = NfuLock::load(&repo.root.join(&config.lock_file))?;
     let old_overrides = old_nfu_lock.effective_overrides(&target.name);
-    let cand_flake_lock_bytes = fs::read_to_string(repo.root.join("flake.lock"))
-        .map_err(|e| format!("failed to read flake.lock: {}", e))?;
+    let flake_lock_path = repo.root.join("flake.lock");
+    let cand_flake_lock_bytes = fs::read_to_string(&flake_lock_path)
+        .map_err(|e| NfuError::io("read flake.lock", &flake_lock_path, e))?;
     let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes)?;
 
     let head_flake_lock = repo
@@ -652,6 +681,7 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
     // Always ensure current flake.lock is copied even if untracked or unchanged.
     atomic_write_file(&wt.path().join("flake.lock"), &cand_flake_lock_bytes)?;
 
+    let progress = ProgressReporter::new(opts.quiet, opts.verbose);
     let eval_res = evaluate_candidate_in_worktree(
         &wt,
         repo,
@@ -662,15 +692,17 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
         &snapshot.head_sha,
         false,
         opts.verbose,
-        opts.quiet,
+        &progress,
     );
 
     let eval = match eval_res {
         Ok(ev) => ev,
         Err(diag) => {
+            progress.clear();
             drop(wt);
-            let mut msg = record_failure(&history, "retry", &target.name, &diag.headline, &diag.log);
-            if !diag.is_network && !diag.is_local_module {
+            let mut msg =
+                record_failure_msg(&history, "retry", &target.name, &diag.headline, &diag.log);
+            if diag.kind == EvalFailureKind::Other {
                 msg.push_str(&retry_recovery_guidance(
                     repo,
                     &config,
@@ -679,22 +711,20 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
                     opts.verbose,
                 ));
             }
-            return Err(msg);
+            return Err(NfuError::Engine(msg));
         }
     };
 
-    progress(
-        opts.quiet,
-        &format!("Running full validation for '{}'...", target.name),
-    );
+    progress.status(format!("Running full validation for '{}'...", target.name));
     if let Err(e) = run_full_validation(
         &wt,
         target,
         eval.policy.build_command.as_deref(),
         opts.verbose,
     ) {
+        progress.clear();
         drop(wt);
-        let mut msg = record_failure(
+        let mut msg = record_failure_msg(
             &history,
             "retry",
             &target.name,
@@ -710,8 +740,9 @@ pub fn run_retry(repo: &RepoContext, opts: &RetryOptions) -> Result<RunReport, S
                 opts.verbose,
             ));
         }
-        return Err(msg);
+        return Err(NfuError::Engine(msg));
     }
+    progress.clear();
 
     check_interrupted()?;
     snapshot.verify_intact(repo, &config.lock_file)?;
@@ -760,10 +791,9 @@ fn retry_recovery_guidance(
     // No validated ref exists yet: test prior commits in isolated worktrees before offering recovery.
     out.push_str("No validated commit ref recorded yet; testing prior commits for a verified recovery baseline...\n");
     let lock_dirty = repo.is_file_dirty("flake.lock").unwrap_or(false);
-    let candidates = match repo.recent_commits_with_distinct_lock(5) {
-        Ok(c) => c,
-        Err(_) => Vec::new(),
-    };
+    let candidates = repo
+        .recent_commits_with_distinct_lock(5)
+        .unwrap_or_default();
     let head_sha = repo.head_sha().ok();
 
     for sha in candidates {
@@ -790,18 +820,18 @@ fn retry_recovery_guidance(
     out
 }
 
-pub fn run_rollback(repo: &RepoContext, opts: &RollbackOptions) -> Result<RollbackReport, String> {
+pub fn run_rollback(repo: &RepoContext, opts: &RollbackOptions) -> Result<RollbackReport> {
     let _run_lock = RunLock::acquire(&repo.git_common_dir)?;
     let config = RepoConfig::load_from_repo(&repo.root)?;
     let target = config.select_target(opts.target.as_deref())?;
 
     if opts.mode == RollbackMode::ToValidated {
         let sha = repo.get_validated_commit(&target.name).ok_or_else(|| {
-            format!(
+            NfuError::Engine(format!(
                 "no validated commit recorded yet for target '{}' ({})",
                 target.name,
                 RepoContext::validated_ref_name(&target.name)
-            )
+            ))
         })?;
         let short = short_sha(&sha);
         let build_attr = target.target_type.build_installable(&target.attr);
@@ -830,15 +860,14 @@ pub fn run_rollback(repo: &RepoContext, opts: &RollbackOptions) -> Result<Rollba
     let (baseline_is_uncommitted, baseline_ref) = latest_update_baseline(repo, &config.lock_file)?;
     let baseline_flake_raw = repo
         .show_file_at(&baseline_ref, "flake.lock")?
-        .ok_or_else(|| format!("flake.lock not found at {}", baseline_ref))?;
+        .ok_or_else(|| NfuError::Lockfile(format!("flake.lock not found at {}", baseline_ref)))?;
     let baseline_nfu_raw = repo
         .show_file_at(&baseline_ref, &config.lock_file)?
         .unwrap_or_else(|| NfuLock::empty().to_pretty_string());
 
     let mut changed_paths: Vec<String> = Vec::new();
-    let commit_msg: String;
 
-    match &opts.mode {
+    let commit_msg = match &opts.mode {
         RollbackMode::All => {
             let cur_flake = fs::read_to_string(repo.root.join("flake.lock")).unwrap_or_default();
             if cur_flake != baseline_flake_raw {
@@ -851,7 +880,7 @@ pub fn run_rollback(repo: &RepoContext, opts: &RollbackOptions) -> Result<Rollba
                 atomic_write_file(&repo.root.join(&config.lock_file), &baseline_nfu_raw)?;
                 changed_paths.push(config.lock_file.clone());
             }
-            commit_msg = REVERT_ALL_COMMIT_MSG.to_string();
+            REVERT_ALL_COMMIT_MSG.to_string()
         }
         RollbackMode::Input(input_name) => {
             let cur_lock = FlakeLock::load(&repo.root.join("flake.lock"))?;
@@ -874,10 +903,10 @@ pub fn run_rollback(repo: &RepoContext, opts: &RollbackOptions) -> Result<Rollba
                     changed_paths.push(config.lock_file.clone());
                 }
             }
-            commit_msg = format!("revert(flake): restore {}", input_name);
+            format!("revert(flake): restore {}", input_name)
         }
         RollbackMode::ToValidated => unreachable!(),
-    }
+    };
 
     if changed_paths.is_empty() {
         return Ok(RollbackReport {
@@ -926,7 +955,7 @@ pub fn run_rollback(repo: &RepoContext, opts: &RollbackOptions) -> Result<Rollba
     })
 }
 
-fn latest_update_baseline(repo: &RepoContext, lock_file: &str) -> Result<(bool, String), String> {
+fn latest_update_baseline(repo: &RepoContext, lock_file: &str) -> Result<(bool, String)> {
     let flake_dirty = repo.is_file_dirty("flake.lock")?;
     let nfu_dirty = repo.is_file_dirty(lock_file)?;
     if flake_dirty || nfu_dirty {
@@ -935,10 +964,10 @@ fn latest_update_baseline(repo: &RepoContext, lock_file: &str) -> Result<(bool, 
 
     let subject = repo.commit_subject("HEAD")?;
     if subject != UPDATE_INPUTS_COMMIT_MSG && subject != UPDATE_OVERRIDES_COMMIT_MSG {
-        return Err(format!(
+        return Err(NfuError::Engine(format!(
             "no recent nfu update commit found to revert (HEAD subject: '{}')",
             subject
-        ));
+        )));
     }
 
     let changed = repo.commit_changed_files("HEAD")?;
@@ -947,15 +976,17 @@ fn latest_update_baseline(repo: &RepoContext, lock_file: &str) -> Result<(bool, 
             .iter()
             .all(|f| f == "flake.lock" || f == lock_file)
     {
-        return Err(format!(
+        return Err(NfuError::Engine(format!(
             "latest commit modified files outside flake.lock/{}: {}",
             lock_file,
             changed.join(", ")
-        ));
+        )));
     }
 
     if !repo.rev_exists("HEAD^") {
-        return Err("cannot find parent commit HEAD^ for rollback".to_string());
+        return Err(NfuError::Git(
+            "cannot find parent commit HEAD^ for rollback".to_string(),
+        ));
     }
     Ok((false, "HEAD^".to_string()))
 }
@@ -972,14 +1003,14 @@ fn validate_commit_as_baseline(
     history: &HistoryStore,
     commit_sha: &str,
     verbose: bool,
-) -> Result<(), BaselineError> {
+) -> std::result::Result<(), BaselineError> {
     let wt = repo
         .create_worktree(commit_sha)
-        .map_err(BaselineError::Failed)?;
+        .map_err(|e| BaselineError::Failed(e.to_string()))?;
     let flake_lock = FlakeLock::load(&wt.path().join("flake.lock"))
-        .map_err(BaselineError::Failed)?;
+        .map_err(|e| BaselineError::Failed(e.to_string()))?;
     let nfu_lock = NfuLock::load(&wt.path().join(&config.lock_file))
-        .map_err(BaselineError::Failed)?;
+        .map_err(|e| BaselineError::Failed(e.to_string()))?;
     let policy = resolve_effective_policy(&wt, config, target).map_err(|e| {
         if e.kind == NixErrorKind::NetworkInconclusive {
             BaselineError::Network(e.format_diagnostic())
@@ -998,11 +1029,11 @@ fn validate_commit_as_baseline(
     })?;
 
     repo.update_validated_ref(&target.name, commit_sha)
-        .map_err(BaselineError::Failed)?;
+        .map_err(|e| BaselineError::Failed(e.to_string()))?;
     let overrides = nfu_lock.effective_overrides(&target.name);
     let primary_locked = flake_lock
         .root_input_locked(&policy.inputs.primary)
-        .map_err(BaselineError::Failed)?;
+        .map_err(|e| BaselineError::Failed(e.to_string()))?;
     let record = build_history_record(
         &target.name,
         commit_sha,
@@ -1011,7 +1042,9 @@ fn validate_commit_as_baseline(
         &packages,
         &overrides,
     );
-    history.append(&record).map_err(BaselineError::Failed)?;
+    history
+        .append(&record)
+        .map_err(|e| BaselineError::Failed(e.to_string()))?;
     Ok(())
 }
 
@@ -1022,11 +1055,28 @@ struct CandidateEvalResult {
     planned_local_builds: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvalFailureKind {
+    Network,
+    LocalModule,
+    Other,
+}
+
 struct EvalDiag {
     headline: String,
     log: String,
-    is_network: bool,
-    is_local_module: bool,
+    kind: EvalFailureKind,
+}
+
+impl EvalDiag {
+    fn from_error(err: NfuError, kind: EvalFailureKind) -> Self {
+        let msg = err.to_string();
+        Self {
+            headline: msg.clone(),
+            log: msg,
+            kind,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1040,18 +1090,14 @@ fn evaluate_candidate_in_worktree(
     base_head: &str,
     dry_run_only: bool,
     verbose: bool,
-    quiet: bool,
-) -> Result<CandidateEvalResult, EvalDiag> {
+    progress: &ProgressReporter,
+) -> std::result::Result<CandidateEvalResult, EvalDiag> {
     // 1. Reset overrides for this target to empty in the worktree (zero-trust reevaluation).
     let wt_lock_path = wt.path().join(&config.lock_file);
     let mut wt_nfu_lock = NfuLock::load(&wt_lock_path).unwrap_or_else(|_| NfuLock::empty());
     wt_nfu_lock.set_overrides_for_target(&target.name, config.is_multi_target(), BTreeMap::new());
-    write_worktree_nfu_lock(wt, &config.lock_file, &wt_nfu_lock).map_err(|e| EvalDiag {
-        headline: e.clone(),
-        log: e,
-        is_network: false,
-        is_local_module: false,
-    })?;
+    write_worktree_nfu_lock(wt, &config.lock_file, &wt_nfu_lock)
+        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
 
     // 2. Pre-flight check to separate local module/syntax errors from single-package failures.
     if let Err(e) = nixops::preflight_target_eval(wt.path(), target) {
@@ -1063,8 +1109,11 @@ fn evaluate_candidate_in_worktree(
                 format!("local module or flake evaluation error: {}", e.summary)
             },
             log: e.format_diagnostic(),
-            is_network: is_net,
-            is_local_module: !is_net,
+            kind: if is_net {
+                EvalFailureKind::Network
+            } else {
+                EvalFailureKind::LocalModule
+            },
         });
     }
 
@@ -1076,23 +1125,25 @@ fn evaluate_candidate_in_worktree(
             format!("local module error reading programs.nfu policy: {}", e.summary)
         },
         log: e.format_diagnostic(),
-        is_network: e.kind == NixErrorKind::NetworkInconclusive,
-        is_local_module: e.kind != NixErrorKind::NetworkInconclusive,
+        kind: if e.kind == NixErrorKind::NetworkInconclusive {
+            EvalFailureKind::Network
+        } else {
+            EvalFailureKind::LocalModule
+        },
     })?;
 
     // 4. Discover managed packages (with baseline fallback if a newly broken package broke discovery).
-    progress(
-        quiet,
-        &format!("Discovering managed packages for '{}'...", target.name),
-    );
+    progress.status(format!(
+        "Discovering managed packages for '{}'...",
+        target.name
+    ));
     let packages = match discover_packages(wt, target, &policy) {
         Ok(pkgs) => pkgs,
         Err(e) if e.kind == NixErrorKind::NetworkInconclusive => {
             return Err(EvalDiag {
                 headline: format!("network error during package discovery: {}", e.summary),
                 log: e.format_diagnostic(),
-                is_network: true,
-                is_local_module: false,
+                kind: EvalFailureKind::Network,
             });
         }
         Err(cand_err) => {
@@ -1108,8 +1159,7 @@ fn evaluate_candidate_in_worktree(
                             cand_err.summary
                         ),
                         log: cand_err.format_diagnostic(),
-                        is_network: false,
-                        is_local_module: true,
+                        kind: EvalFailureKind::LocalModule,
                     });
                 }
             }
@@ -1128,25 +1178,17 @@ fn evaluate_candidate_in_worktree(
     let candidate_primary_rev = candidate_flake_lock.root_input_rev(&policy.inputs.primary);
 
     // 5. Single batched dry-run for all evaluable packages on the primary channel.
-    progress(
-        quiet,
-        &format!(
-            "Querying binary cache for {} managed package(s)...",
-            packages.len()
-        ),
-    );
+    progress.status(format!(
+        "Querying binary cache for {} managed package(s)...",
+        packages.len()
+    ));
     let mut batch_installables = Vec::new();
     for pkg in &packages {
         if pkg.eval_ok {
             let inst = target
                 .target_type
                 .pkg_installable(&target.attr, target.pkgs_attr.as_deref(), &pkg.check_attr)
-                .map_err(|e| EvalDiag {
-                    headline: e.clone(),
-                    log: e,
-                    is_network: false,
-                    is_local_module: true,
-                })?;
+                .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
             batch_installables.push(inst);
         }
     }
@@ -1159,8 +1201,11 @@ fn evaluate_candidate_in_worktree(
                 format!("dry-run failed on primary channel: {}", e.summary)
             },
             log: e.format_diagnostic(),
-            is_network: e.kind == NixErrorKind::NetworkInconclusive,
-            is_local_module: false,
+            kind: if e.kind == NixErrorKind::NetworkInconclusive {
+                EvalFailureKind::Network
+            } else {
+                EvalFailureKind::Other
+            },
         }
     })?;
 
@@ -1185,22 +1230,12 @@ fn evaluate_candidate_in_worktree(
     let mut planned_local_builds: Vec<String> = Vec::new();
 
     for pkg in &packages {
-        check_interrupted().map_err(|e| EvalDiag {
-            headline: e.clone(),
-            log: e,
-            is_network: false,
-            is_local_module: false,
-        })?;
+        check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
 
         let inst = target
             .target_type
             .pkg_installable(&target.attr, target.pkgs_attr.as_deref(), &pkg.check_attr)
-            .map_err(|e| EvalDiag {
-                headline: e.clone(),
-                log: e,
-                is_network: false,
-                is_local_module: true,
-            })?;
+            .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
 
         let primary_needs_probe = !pkg.eval_ok
             || force_individual_probe
@@ -1253,10 +1288,7 @@ fn evaluate_candidate_in_worktree(
                 detail,
                 log,
             } => {
-                progress(
-                    quiet,
-                    &format!("Probing fallback for '{}' ({})...", pkg.attr, detail),
-                );
+                progress.status(format!("Probing fallback for '{}' ({})...", pkg.attr, detail));
                 (reason, detail, log)
             }
         };
@@ -1313,12 +1345,7 @@ fn evaluate_candidate_in_worktree(
         if policy.fallback.allow_last_known_good {
             let lkg = history
                 .last_working_primary(&target.name, &pkg.attr)
-                .map_err(|e| EvalDiag {
-                    headline: e.clone(),
-                    log: e,
-                    is_network: false,
-                    is_local_module: false,
-                })?;
+                .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
 
             if let Some(lkg_rec) = lkg {
                 let combined_detail = match &stable_detail_opt {
@@ -1373,8 +1400,7 @@ fn evaluate_candidate_in_worktree(
                                 detail
                             ),
                             log: failure_log,
-                            is_network: false,
-                            is_local_module: false,
+                            kind: EvalFailureKind::Other,
                         });
                     }
                 }
@@ -1390,8 +1416,7 @@ fn evaluate_candidate_in_worktree(
                 pkg.attr, primary_detail, stable_note
             ),
             log: failure_log,
-            is_network: false,
-            is_local_module: false,
+            kind: EvalFailureKind::Other,
         });
     }
 
@@ -1401,12 +1426,8 @@ fn evaluate_candidate_in_worktree(
         config.is_multi_target(),
         selected_overrides.clone(),
     );
-    write_worktree_nfu_lock(wt, &config.lock_file, &wt_nfu_lock).map_err(|e| EvalDiag {
-        headline: e.clone(),
-        log: e,
-        is_network: false,
-        is_local_module: false,
-    })?;
+    write_worktree_nfu_lock(wt, &config.lock_file, &wt_nfu_lock)
+        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
 
     Ok(CandidateEvalResult {
         policy,
@@ -1434,7 +1455,7 @@ fn probe_package_candidate(
     source_label: &str,
     dry_run_only: bool,
     verbose: bool,
-) -> Result<ProbeOutcome, EvalDiag> {
+) -> std::result::Result<ProbeOutcome, EvalDiag> {
     let dry_res = nixops::dry_run_installables(wt_path, &[installable.to_string()]);
     let plan = match dry_res {
         Ok(p) => p,
@@ -1445,8 +1466,7 @@ fn probe_package_candidate(
                     pkg.attr, source_label, e.summary
                 ),
                 log: e.format_diagnostic(),
-                is_network: true,
-                is_local_module: false,
+                kind: EvalFailureKind::Network,
             });
         }
         Err(e) => {
@@ -1492,8 +1512,7 @@ fn probe_package_candidate(
                             pkg.attr, e.summary
                         ),
                         log: e.format_diagnostic(),
-                        is_network: true,
-                        is_local_module: false,
+                        kind: EvalFailureKind::Network,
                     });
                 }
                 Err(e) => {
@@ -1547,20 +1566,13 @@ fn probe_package_candidate(
                 pkg.attr, source_label, e.summary
             ),
             log: e.format_diagnostic(),
-            is_network: true,
-            is_local_module: false,
+            kind: EvalFailureKind::Network,
         }),
         Err(e) => Ok(ProbeOutcome::Failed {
             reason: OverrideReason::BuildFailure,
             detail: format!("{} local build failed ({})", source_label, e.summary),
             log: e.format_diagnostic(),
         }),
-    }
-}
-
-fn progress(quiet: bool, msg: &str) {
-    if !quiet {
-        eprintln!("[nfu] {}", msg);
     }
 }
 
@@ -1571,26 +1583,22 @@ fn set_single_probe_override(
     target_name: &str,
     multi_target: bool,
     single: Option<(String, OverrideEntry)>,
-) -> Result<(), EvalDiag> {
+) -> std::result::Result<(), EvalDiag> {
     let mut temp_lock = base_lock.clone();
     let mut map = BTreeMap::new();
     if let Some((k, v)) = single {
         map.insert(k, v);
     }
     temp_lock.set_overrides_for_target(target_name, multi_target, map);
-    write_worktree_nfu_lock(wt, lock_file, &temp_lock).map_err(|e| EvalDiag {
-        headline: e.clone(),
-        log: e,
-        is_network: false,
-        is_local_module: false,
-    })
+    write_worktree_nfu_lock(wt, lock_file, &temp_lock)
+        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))
 }
 
 fn write_worktree_nfu_lock(
     wt: &WorktreeGuard,
     lock_file: &str,
     lock: &NfuLock,
-) -> Result<(), String> {
+) -> Result<()> {
     atomic_write_file(&wt.path().join(lock_file), &lock.to_pretty_string())?;
     wt.ensure_tracked_in_worktree(lock_file)?;
     Ok(())
@@ -1600,15 +1608,18 @@ fn resolve_effective_policy(
     wt: &WorktreeGuard,
     config: &RepoConfig,
     target: &TargetConfig,
-) -> Result<EffectivePolicy, NixError> {
+) -> std::result::Result<EffectivePolicy, NixError> {
     if let Some(spec_json) = nixops::try_eval_module_spec(wt.path(), target)? {
-        EffectivePolicy::from_nix_spec(&spec_json, config).map_err(|e| NixError {
-            kind: NixErrorKind::EvalOrBuildFailure,
-            command: "parse programs.nfu._internal.spec".to_string(),
-            exit_code: Some(0),
-            stdout: spec_json.to_compact_string(),
-            stderr: e.clone(),
-            summary: e,
+        EffectivePolicy::from_nix_spec(&spec_json, config).map_err(|e| {
+            let msg = e.to_string();
+            NixError {
+                kind: NixErrorKind::EvalOrBuildFailure,
+                command: "parse programs.nfu._internal.spec".to_string(),
+                exit_code: Some(0),
+                stdout: spec_json.to_compact_string(),
+                stderr: msg.clone(),
+                summary: msg,
+            }
         })
     } else {
         Ok(config.fallback_policy())
@@ -1619,7 +1630,7 @@ fn discover_packages(
     wt: &WorktreeGuard,
     target: &TargetConfig,
     policy: &EffectivePolicy,
-) -> Result<Vec<ManagedPackage>, NixError> {
+) -> std::result::Result<Vec<ManagedPackage>, NixError> {
     if policy.from_nix_module && target.target_type.supports_module_discovery() {
         nixops::discover_packages_via_module(wt.path(), target)
     } else if policy.packages.mode == PackageMode::Auto {
@@ -1666,11 +1677,11 @@ fn discover_from_baseline_commit(
     target: &TargetConfig,
     policy: &EffectivePolicy,
     base_head: &str,
-) -> Result<Vec<ManagedPackage>, String> {
+) -> Result<Vec<ManagedPackage>> {
     let base_wt = repo.create_worktree(base_head)?;
     let base_policy = resolve_effective_policy(&base_wt, config, target)
         .unwrap_or_else(|_| policy.clone());
-    discover_packages(&base_wt, target, &base_policy).map_err(|e| e.summary)
+    Ok(discover_packages(&base_wt, target, &base_policy)?)
 }
 
 fn probe_baseline_packages_in_candidate(
@@ -1708,7 +1719,7 @@ fn run_full_validation(
     target: &TargetConfig,
     build_command: Option<&[String]>,
     verbose: bool,
-) -> Result<(), NixError> {
+) -> std::result::Result<(), NixError> {
     if target.checks {
         nixops::flake_check(wt.path(), verbose)?;
     }
@@ -1734,7 +1745,7 @@ fn promote_validated_result(
     has_unrelated_dirty: bool,
     action: &str,
     notes: Vec<String>,
-) -> Result<RunReport, String> {
+) -> Result<RunReport> {
     let mut notes = notes;
     append_empty_packages_warning(eval, &mut notes);
 
@@ -1930,17 +1941,17 @@ fn compute_input_diffs(old: &FlakeLock, new: &FlakeLock) -> Vec<InputDiff> {
     diffs
 }
 
-fn ensure_flake_lock_present(repo: &RepoContext) -> Result<(), String> {
+fn ensure_flake_lock_present(repo: &RepoContext) -> Result<()> {
     if !repo.root.join("flake.lock").exists() {
-        return Err(format!(
+        return Err(NfuError::Lockfile(format!(
             "flake.lock not found in '{}'",
             repo.root.display()
-        ));
+        )));
     }
     Ok(())
 }
 
-fn record_failure(
+fn record_failure_msg(
     history: &HistoryStore,
     action: &str,
     target: &str,
@@ -1963,6 +1974,16 @@ fn record_failure(
         ),
         Err(_) => headline.to_string(),
     }
+}
+
+fn record_failure(
+    history: &HistoryStore,
+    action: &str,
+    target: &str,
+    headline: &str,
+    details: &str,
+) -> NfuError {
+    NfuError::Engine(record_failure_msg(history, action, target, headline, details))
 }
 
 fn short_sha(sha: &str) -> &str {

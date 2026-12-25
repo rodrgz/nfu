@@ -13,7 +13,8 @@ pub enum NixErrorKind {
     EvalOrBuildFailure,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{summary}")]
 pub struct NixError {
     pub kind: NixErrorKind,
     pub command: String,
@@ -123,13 +124,16 @@ pub fn parse_dry_run_output(stderr: &str) -> DryRunPlan {
 }
 
 pub fn run_nix(cwd: &Path, args: &[&str]) -> Result<Output, NixError> {
-    check_interrupted().map_err(|msg| NixError {
-        kind: NixErrorKind::EvalOrBuildFailure,
-        command: format!("nix {}", args.join(" ")),
-        exit_code: None,
-        stdout: String::new(),
-        stderr: msg.clone(),
-        summary: msg,
+    check_interrupted().map_err(|err| {
+        let msg = err.to_string();
+        NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix {}", args.join(" ")),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: msg.clone(),
+            summary: msg,
+        }
     })?;
     Command::new("nix")
         .current_dir(cwd)
@@ -312,13 +316,16 @@ pub fn discover_packages_via_module(
     let installable = format!(".#{}", target.attr);
     let apply = "cfg: cfg.config.programs.nfu._internal.discover cfg";
     let val = eval_json(cwd, &installable, Some(apply))?;
-    crate::config::parse_managed_packages(&val).map_err(|e| NixError {
-        kind: NixErrorKind::EvalOrBuildFailure,
-        command: format!("nix eval {} --apply '{}'", installable, apply),
-        exit_code: Some(0),
-        stdout: val.to_compact_string(),
-        stderr: e.clone(),
-        summary: e,
+    crate::config::parse_managed_packages(&val).map_err(|e| {
+        let msg = e.to_string();
+        NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix eval {} --apply '{}'", installable, apply),
+            exit_code: Some(0),
+            stdout: val.to_compact_string(),
+            stderr: msg.clone(),
+            summary: msg,
+        }
     })
 }
 
@@ -450,13 +457,16 @@ in map (attr:
     );
 
     let val = eval_json(cwd, &installable, Some(&apply))?;
-    crate::config::parse_managed_packages(&val).map_err(|e| NixError {
-        kind: NixErrorKind::EvalOrBuildFailure,
-        command: format!("nix eval {} --apply <auto-discovery>", installable),
-        exit_code: Some(0),
-        stdout: val.to_compact_string(),
-        stderr: e.clone(),
-        summary: e,
+    crate::config::parse_managed_packages(&val).map_err(|e| {
+        let msg = e.to_string();
+        NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix eval {} --apply <auto-discovery>", installable),
+            exit_code: Some(0),
+            stdout: val.to_compact_string(),
+            stderr: msg.clone(),
+            summary: msg,
+        }
     })
 }
 
@@ -530,13 +540,16 @@ in map (sp:
     );
 
     let val = eval_json(cwd, &pkgs_root, Some(&apply))?;
-    crate::config::parse_managed_packages(&val).map_err(|e| NixError {
-        kind: NixErrorKind::EvalOrBuildFailure,
-        command: format!("nix eval {} --apply <explicit>", pkgs_root),
-        exit_code: Some(0),
-        stdout: val.to_compact_string(),
-        stderr: e.clone(),
-        summary: e,
+    crate::config::parse_managed_packages(&val).map_err(|e| {
+        let msg = e.to_string();
+        NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix eval {} --apply <explicit>", pkgs_root),
+            exit_code: Some(0),
+            stdout: val.to_compact_string(),
+            stderr: msg.clone(),
+            summary: msg,
+        }
     })
 }
 
@@ -781,13 +794,16 @@ pub fn build_no_link(
     build_command: Option<&[String]>,
     stream_output: bool,
 ) -> Result<(), NixError> {
-    check_interrupted().map_err(|msg| NixError {
-        kind: NixErrorKind::EvalOrBuildFailure,
-        command: format!("nix build --no-link --no-update-lock-file {}", installable),
-        exit_code: None,
-        stdout: String::new(),
-        stderr: msg.clone(),
-        summary: msg,
+    check_interrupted().map_err(|err| {
+        let msg = err.to_string();
+        NixError {
+            kind: NixErrorKind::EvalOrBuildFailure,
+            command: format!("nix build --no-link --no-update-lock-file {}", installable),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: msg.clone(),
+            summary: msg,
+        }
     })?;
 
     let (bin, args) = resolve_build_invocation(build_command, installable, stream_output);

@@ -11,6 +11,8 @@ use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use signal_hook::flag;
 use tempfile::TempDir;
 
+use crate::error::{NfuError, Result};
+
 static INTERRUPTED: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| Arc::new(AtomicBool::new(false)));
 static SIGNAL_HANDLERS_INSTALLED: Once = Once::new();
 
@@ -29,9 +31,9 @@ pub fn is_interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
-pub fn check_interrupted() -> Result<(), String> {
+pub fn check_interrupted() -> Result<()> {
     if is_interrupted() {
-        Err("operation interrupted by signal; temporary state cleaned up".to_string())
+        Err(NfuError::Interrupted)
     } else {
         Ok(())
     }
@@ -43,10 +45,9 @@ pub struct RunLock {
 }
 
 impl RunLock {
-    pub fn acquire(git_common_dir: &Path) -> Result<Self, String> {
+    pub fn acquire(git_common_dir: &Path) -> Result<Self> {
         let dir = git_common_dir.join("nfu");
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed to create '{}': {}", dir.display(), e))?;
+        fs::create_dir_all(&dir).map_err(|e| NfuError::io("create", &dir, e))?;
         let path = dir.join("run.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -54,16 +55,14 @@ impl RunLock {
             .write(true)
             .truncate(false)
             .open(&path)
-            .map_err(|e| format!("failed to open lock '{}': {}", path.display(), e))?;
+            .map_err(|e| NfuError::io("open lock", &path, e))?;
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file, path }),
-            Err(TryLockError::WouldBlock) => Err(format!(
+            Err(TryLockError::WouldBlock) => Err(NfuError::Git(format!(
                 "another nfu instance is already running (lock held on '{}')",
                 path.display()
-            )),
-            Err(TryLockError::Error(e)) => {
-                Err(format!("failed to acquire lock '{}': {}", path.display(), e))
-            }
+            ))),
+            Err(TryLockError::Error(e)) => Err(NfuError::io("acquire lock", &path, e)),
         }
     }
 
@@ -79,7 +78,7 @@ pub struct RepoContext {
 }
 
 impl RepoContext {
-    pub fn discover() -> Result<Self, String> {
+    pub fn discover() -> Result<Self> {
         if let Ok(cwd) = env::current_dir() {
             if let Ok(ctx) = Self::from_dir(&cwd) {
                 return Ok(ctx);
@@ -91,14 +90,19 @@ impl RepoContext {
                 return Ok(ctx);
             }
         }
-        Err("execute nfu inside a Git flake repository (or set FLAKE to its path)".to_string())
+        Err(NfuError::Git(
+            "execute nfu inside a Git flake repository (or set FLAKE to its path)".to_string(),
+        ))
     }
 
-    pub fn from_dir(dir: &Path) -> Result<Self, String> {
+    pub fn from_dir(dir: &Path) -> Result<Self> {
         let top = run_git_checked(dir, &["rev-parse", "--show-toplevel"])?;
         let root = PathBuf::from(top.trim());
         if !root.join("flake.nix").exists() {
-            return Err(format!("flake.nix not found in '{}'", root.display()));
+            return Err(NfuError::Git(format!(
+                "flake.nix not found in '{}'",
+                root.display()
+            )));
         }
         let common_raw = run_git_checked(&root, &["rev-parse", "--git-common-dir"])?;
         let common_path = PathBuf::from(common_raw.trim());
@@ -113,7 +117,7 @@ impl RepoContext {
         })
     }
 
-    pub fn head_sha(&self) -> Result<String, String> {
+    pub fn head_sha(&self) -> Result<String> {
         Ok(run_git_checked(&self.root, &["rev-parse", "HEAD"])?
             .trim()
             .to_string())
@@ -125,13 +129,13 @@ impl RepoContext {
             .unwrap_or(false)
     }
 
-    pub fn ensure_index_clean(&self) -> Result<(), String> {
+    pub fn ensure_index_clean(&self) -> Result<()> {
         let out = run_git(&self.root, &["diff", "--cached", "--quiet", "--"])?;
         if !out.status.success() {
-            return Err(
+            return Err(NfuError::Git(
                 "there are staged changes in Git; commit or unstage them before running nfu"
                     .to_string(),
-            );
+            ));
         }
         Ok(())
     }
@@ -142,7 +146,7 @@ impl RepoContext {
             .unwrap_or(false)
     }
 
-    pub fn is_file_dirty(&self, rel_path: &str) -> Result<bool, String> {
+    pub fn is_file_dirty(&self, rel_path: &str) -> Result<bool> {
         if !self.is_tracked(rel_path) {
             return Ok(false);
         }
@@ -150,7 +154,7 @@ impl RepoContext {
         Ok(!out.status.success())
     }
 
-    pub fn dirty_tracked_files(&self) -> Result<Vec<String>, String> {
+    pub fn dirty_tracked_files(&self) -> Result<Vec<String>> {
         let out = run_git_checked(&self.root, &["diff", "--name-only"])?;
         Ok(out
             .lines()
@@ -182,13 +186,13 @@ impl RepoContext {
             .filter(|s| !s.is_empty())
     }
 
-    pub fn update_validated_ref(&self, target: &str, commit_sha: &str) -> Result<(), String> {
+    pub fn update_validated_ref(&self, target: &str, commit_sha: &str) -> Result<()> {
         let ref_name = Self::validated_ref_name(target);
         run_git_checked(&self.root, &["update-ref", &ref_name, commit_sha])?;
         Ok(())
     }
 
-    pub fn show_file_at(&self, rev: &str, rel_path: &str) -> Result<Option<String>, String> {
+    pub fn show_file_at(&self, rev: &str, rel_path: &str) -> Result<Option<String>> {
         let spec = format!("{}:{}", rev, rel_path);
         let out = run_git(&self.root, &["show", &spec])?;
         if out.status.success() {
@@ -198,13 +202,13 @@ impl RepoContext {
         }
     }
 
-    pub fn commit_subject(&self, rev: &str) -> Result<String, String> {
+    pub fn commit_subject(&self, rev: &str) -> Result<String> {
         Ok(run_git_checked(&self.root, &["log", "-1", "--format=%s", rev])?
             .trim()
             .to_string())
     }
 
-    pub fn commit_changed_files(&self, rev: &str) -> Result<Vec<String>, String> {
+    pub fn commit_changed_files(&self, rev: &str) -> Result<Vec<String>> {
         let out = run_git_checked(
             &self.root,
             &["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", rev],
@@ -222,7 +226,7 @@ impl RepoContext {
             .unwrap_or(false)
     }
 
-    pub fn recent_commits_with_distinct_lock(&self, limit: usize) -> Result<Vec<String>, String> {
+    pub fn recent_commits_with_distinct_lock(&self, limit: usize) -> Result<Vec<String>> {
         let out = run_git_checked(&self.root, &["rev-list", "--max-count=30", "HEAD"])?;
         let mut results = Vec::new();
         let mut last_hash: Option<blake3::Hash> = None;
@@ -245,7 +249,7 @@ impl RepoContext {
         Ok(results)
     }
 
-    pub fn stage_and_commit(&self, paths: &[&str], message: &str) -> Result<String, String> {
+    pub fn stage_and_commit(&self, paths: &[&str], message: &str) -> Result<String> {
         let mut add_args = vec!["add", "--"];
         add_args.extend_from_slice(paths);
         run_git_checked(&self.root, &add_args)?;
@@ -254,19 +258,19 @@ impl RepoContext {
         diff_args.extend_from_slice(paths);
         let diff_out = run_git(&self.root, &diff_args)?;
         if diff_out.status.success() {
-            return Err("no staged changes to commit".to_string());
+            return Err(NfuError::Git("no staged changes to commit".to_string()));
         }
 
         run_git_checked(&self.root, &["commit", "-m", message])?;
         self.head_sha()
     }
 
-    pub fn create_worktree(&self, commit_ref: &str) -> Result<WorktreeGuard, String> {
+    pub fn create_worktree(&self, commit_ref: &str) -> Result<WorktreeGuard> {
         check_interrupted()?;
         let temp_dir = tempfile::Builder::new()
             .prefix("nfu-worktree-")
             .tempdir()
-            .map_err(|e| format!("failed to create temporary worktree dir: {}", e))?;
+            .map_err(|e| NfuError::Git(format!("failed to create temporary worktree dir: {}", e)))?;
         let wt_path = temp_dir.path().join("wt");
         let path_str = wt_path.to_string_lossy().to_string();
         run_git_checked(
@@ -289,7 +293,7 @@ pub struct BaseSnapshot {
 }
 
 impl BaseSnapshot {
-    pub fn capture(repo: &RepoContext, lock_file: &str) -> Result<Self, String> {
+    pub fn capture(repo: &RepoContext, lock_file: &str) -> Result<Self> {
         Ok(Self {
             head_sha: repo.head_sha()?,
             flake_lock_hash: file_hash(&repo.root.join("flake.lock"))?,
@@ -297,26 +301,26 @@ impl BaseSnapshot {
         })
     }
 
-    pub fn verify_intact(&self, repo: &RepoContext, lock_file: &str) -> Result<(), String> {
+    pub fn verify_intact(&self, repo: &RepoContext, lock_file: &str) -> Result<()> {
         repo.ensure_index_clean()?;
         let current = Self::capture(repo, lock_file)?;
         if current.head_sha != self.head_sha {
-            return Err(format!(
+            return Err(NfuError::Git(format!(
                 "base repository HEAD changed concurrently ({} -> {}); aborting promotion to avoid overwriting changes",
                 &self.head_sha[..self.head_sha.len().min(8)],
                 &current.head_sha[..current.head_sha.len().min(8)]
-            ));
+            )));
         }
         if current.flake_lock_hash != self.flake_lock_hash {
-            return Err(
+            return Err(NfuError::Git(
                 "flake.lock changed concurrently while validating; aborting promotion".to_string(),
-            );
+            ));
         }
         if current.nfu_lock_hash != self.nfu_lock_hash {
-            return Err(format!(
+            return Err(NfuError::Git(format!(
                 "{} changed concurrently while validating; aborting promotion",
                 lock_file
-            ));
+            )));
         }
         Ok(())
     }
@@ -334,7 +338,7 @@ impl WorktreeGuard {
     }
 
     /// Ensures a file written inside the isolated worktree is visible to Git flake evaluation.
-    pub fn ensure_tracked_in_worktree(&self, rel_path: &str) -> Result<(), String> {
+    pub fn ensure_tracked_in_worktree(&self, rel_path: &str) -> Result<()> {
         let out = run_git(&self.path, &["ls-files", "--error-unmatch", "--", rel_path])?;
         if !out.status.success() {
             run_git_checked(&self.path, &["add", "--", rel_path])?;
@@ -348,30 +352,18 @@ impl WorktreeGuard {
         &self,
         repo: &RepoContext,
         dirty_files: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         for rel in dirty_files {
             let src = repo.root.join(rel);
             let dst = self.path.join(rel);
             if src.exists() {
                 if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        format!("failed to create dir '{}': {}", parent.display(), e)
-                    })?;
+                    fs::create_dir_all(parent).map_err(|e| NfuError::io("create dir", parent, e))?;
                 }
-                fs::copy(&src, &dst).map_err(|e| {
-                    format!(
-                        "failed to copy '{}' into worktree: {}",
-                        src.display(),
-                        e
-                    )
-                })?;
+                fs::copy(&src, &dst).map_err(|e| NfuError::io("copy into worktree", &src, e))?;
             } else if dst.exists() {
-                fs::remove_file(&dst).map_err(|e| {
-                    format!(
-                        "failed to mirror deletion of '{}' in worktree: {}",
-                        rel, e
-                    )
-                })?;
+                fs::remove_file(&dst)
+                    .map_err(|e| NfuError::io("mirror deletion in worktree", &dst, e))?;
             }
         }
         Ok(())
@@ -386,13 +378,12 @@ impl Drop for WorktreeGuard {
     }
 }
 
-pub fn atomic_write_file(dest: &Path, content: &str) -> Result<(), String> {
+pub fn atomic_write_file(dest: &Path, content: &str) -> Result<()> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create directory '{}': {}", parent.display(), e))?;
+    fs::create_dir_all(parent).map_err(|e| NfuError::io("create directory", parent, e))?;
 
     let target_perms = fs::metadata(dest)
         .ok()
@@ -402,46 +393,40 @@ pub fn atomic_write_file(dest: &Path, content: &str) -> Result<(), String> {
     let mut tmp = tempfile::Builder::new()
         .prefix(".nfu.tmp.")
         .tempfile_in(parent)
-        .map_err(|e| format!("failed to create temp file in '{}': {}", parent.display(), e))?;
+        .map_err(|e| NfuError::io("create temp file in", parent, e))?;
     tmp.write_all(content.as_bytes())
-        .map_err(|e| format!("failed to write temp file '{}': {}", tmp.path().display(), e))?;
+        .map_err(|e| NfuError::io("write temp file", tmp.path(), e))?;
     tmp.as_file()
         .sync_all()
-        .map_err(|e| format!("failed to sync temp file '{}': {}", tmp.path().display(), e))?;
+        .map_err(|e| NfuError::io("sync temp file", tmp.path(), e))?;
     let _ = tmp.as_file().set_permissions(target_perms);
-    tmp.persist(dest).map_err(|e| {
-        format!(
-            "failed to atomically replace '{}': {}",
-            dest.display(),
-            e.error
-        )
-    })?;
+    tmp.persist(dest)
+        .map_err(|e| NfuError::io("atomically replace", dest, e.error))?;
     Ok(())
 }
 
-pub fn file_hash(path: &Path) -> Result<Option<blake3::Hash>, String> {
+pub fn file_hash(path: &Path) -> Result<Option<blake3::Hash>> {
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = fs::read(path)
-        .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    let bytes = fs::read(path).map_err(|e| NfuError::io("read", path, e))?;
     Ok(Some(blake3::hash(&bytes)))
 }
 
-pub fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
+pub fn run_git(cwd: &Path, args: &[&str]) -> Result<Output> {
     Command::new("git")
         .current_dir(cwd)
         .args(args)
         .output()
-        .map_err(|e| format!("failed to execute git {:?}: {}", args, e))
+        .map_err(|e| NfuError::Git(format!("failed to execute git {:?}: {}", args, e)))
 }
 
-pub fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String, String> {
+pub fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String> {
     let out = run_git(cwd, args)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        return Err(format!(
+        return Err(NfuError::Git(format!(
             "git {} failed (exit {:?}): {}{}",
             args.join(" "),
             out.status.code(),
@@ -451,7 +436,7 @@ pub fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String, String> {
             } else {
                 format!("\n{}", stdout.trim())
             }
-        ));
+        )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -466,7 +451,7 @@ mod tests {
         let _first = RunLock::acquire(tmp.path()).expect("first lock succeeds");
         let second = RunLock::acquire(tmp.path());
         assert!(second.is_err());
-        assert!(second.err().unwrap().contains("already running"));
+        assert!(second.err().unwrap().to_string().contains("already running"));
     }
 
     #[test]

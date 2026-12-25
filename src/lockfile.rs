@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
+use crate::error::{NfuError, Result};
 use crate::json::{self, JsonValue};
 
 const ALLOWED_LOCKED_FIELDS: &[&str] = &[
@@ -14,10 +15,10 @@ pub struct LockedSource {
 }
 
 impl LockedSource {
-    pub fn from_json(val: &JsonValue) -> Result<Self, String> {
+    pub fn from_json(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
-            .ok_or_else(|| "locked source must be a JSON object".to_string())?;
+            .ok_or_else(|| NfuError::Lockfile("locked source must be a JSON object".to_string()))?;
         let mut fields = BTreeMap::new();
         for &key in ALLOWED_LOCKED_FIELDS {
             if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
@@ -27,7 +28,9 @@ impl LockedSource {
             }
         }
         if !fields.contains_key("type") || !fields.contains_key("narHash") {
-            return Err("locked source must contain non-empty 'type' and 'narHash'".to_string());
+            return Err(NfuError::Lockfile(
+                "locked source must contain non-empty 'type' and 'narHash'".to_string(),
+            ));
         }
         Ok(Self { fields })
     }
@@ -63,17 +66,18 @@ pub struct FlakeLock {
 }
 
 impl FlakeLock {
-    pub fn from_str(content: &str) -> Result<Self, String> {
-        let raw = json::parse(content)?;
+    pub fn from_str(content: &str) -> Result<Self> {
+        let raw = json::parse(content).map_err(NfuError::Lockfile)?;
         if raw.get("nodes").and_then(|v| v.as_object()).is_none() {
-            return Err("flake.lock: missing 'nodes' object".to_string());
+            return Err(NfuError::Lockfile(
+                "flake.lock: missing 'nodes' object".to_string(),
+            ));
         }
         Ok(Self { raw })
     }
 
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    pub fn load(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path).map_err(|e| NfuError::io("read", path, e))?;
         Self::from_str(&content)
     }
 
@@ -96,24 +100,26 @@ impl FlakeLock {
 
     /// Resolves the actual node name for a root input (handling aliased node names
     /// like `nixpkgs` -> `nixpkgs_3` and follows paths).
-    pub fn resolve_root_input_node(&self, input_name: &str) -> Result<String, String> {
+    pub fn resolve_root_input_node(&self, input_name: &str) -> Result<String> {
         let nodes = self
             .raw
             .get("nodes")
             .and_then(|v| v.as_object())
-            .ok_or_else(|| "flake.lock: missing 'nodes'".to_string())?;
+            .ok_or_else(|| NfuError::Lockfile("flake.lock: missing 'nodes'".to_string()))?;
         let root_inputs = nodes
             .get("root")
             .and_then(|v| v.get("inputs"))
             .and_then(|v| v.as_object())
-            .ok_or_else(|| "flake.lock: missing 'nodes.root.inputs'".to_string())?;
-        let ref_val = root_inputs
-            .get(input_name)
-            .ok_or_else(|| format!("input '{}' not found in flake.lock", input_name))?;
+            .ok_or_else(|| {
+                NfuError::Lockfile("flake.lock: missing 'nodes.root.inputs'".to_string())
+            })?;
+        let ref_val = root_inputs.get(input_name).ok_or_else(|| {
+            NfuError::Lockfile(format!("input '{}' not found in flake.lock", input_name))
+        })?;
         resolve_input_ref(nodes, ref_val)
     }
 
-    pub fn root_input_locked(&self, input_name: &str) -> Result<LockedSource, String> {
+    pub fn root_input_locked(&self, input_name: &str) -> Result<LockedSource> {
         let node_name = self.resolve_root_input_node(input_name)?;
         let locked = self
             .raw
@@ -121,10 +127,10 @@ impl FlakeLock {
             .and_then(|v| v.get(&node_name))
             .and_then(|v| v.get("locked"))
             .ok_or_else(|| {
-                format!(
+                NfuError::Lockfile(format!(
                     "flake.lock: node '{}' for input '{}' has no 'locked' section",
                     node_name, input_name
-                )
+                ))
             })?;
         LockedSource::from_json(locked)
     }
@@ -140,20 +146,27 @@ impl FlakeLock {
         &self,
         baseline: &FlakeLock,
         input_name: &str,
-    ) -> Result<FlakeLock, String> {
+    ) -> Result<FlakeLock> {
         let base_nodes = baseline
             .raw
             .get("nodes")
             .and_then(|v| v.as_object())
-            .ok_or_else(|| "baseline flake.lock missing 'nodes'".to_string())?;
+            .ok_or_else(|| NfuError::Lockfile("baseline flake.lock missing 'nodes'".to_string()))?;
         let base_root_inputs = base_nodes
             .get("root")
             .and_then(|v| v.get("inputs"))
             .and_then(|v| v.as_object())
-            .ok_or_else(|| "baseline flake.lock missing 'nodes.root.inputs'".to_string())?;
+            .ok_or_else(|| {
+                NfuError::Lockfile("baseline flake.lock missing 'nodes.root.inputs'".to_string())
+            })?;
         let base_ref = base_root_inputs
             .get(input_name)
-            .ok_or_else(|| format!("input '{}' not found in baseline flake.lock", input_name))?
+            .ok_or_else(|| {
+                NfuError::Lockfile(format!(
+                    "input '{}' not found in baseline flake.lock",
+                    input_name
+                ))
+            })?
             .clone();
         let start_node = resolve_input_ref(base_nodes, &base_ref)?;
 
@@ -166,9 +179,9 @@ impl FlakeLock {
             if !seen.insert(node_name.clone()) {
                 continue;
             }
-            let node = base_nodes
-                .get(&node_name)
-                .ok_or_else(|| format!("missing node '{}' in baseline flake.lock", node_name))?;
+            let node = base_nodes.get(&node_name).ok_or_else(|| {
+                NfuError::Lockfile(format!("missing node '{}' in baseline flake.lock", node_name))
+            })?;
             if let Some(child_inputs) = node.get("inputs").and_then(|v| v.as_object()) {
                 for child_ref in child_inputs.values() {
                     if let Some(child_name) = child_ref.as_str() {
@@ -185,7 +198,7 @@ impl FlakeLock {
             .as_object_mut()
             .and_then(|o| o.get_mut("nodes"))
             .and_then(|v| v.as_object_mut())
-            .ok_or_else(|| "flake.lock missing 'nodes'".to_string())?;
+            .ok_or_else(|| NfuError::Lockfile("flake.lock missing 'nodes'".to_string()))?;
 
         for node_name in &seen {
             if let Some(base_node) = base_nodes.get(node_name) {
@@ -198,7 +211,9 @@ impl FlakeLock {
             .and_then(|v| v.as_object_mut())
             .and_then(|o| o.get_mut("inputs"))
             .and_then(|v| v.as_object_mut())
-            .ok_or_else(|| "flake.lock missing 'nodes.root.inputs'".to_string())?;
+            .ok_or_else(|| {
+                NfuError::Lockfile("flake.lock missing 'nodes.root.inputs'".to_string())
+            })?;
         cur_root_inputs.insert(input_name.to_string(), base_ref);
 
         Ok(FlakeLock { raw: updated })
@@ -208,31 +223,33 @@ impl FlakeLock {
 fn resolve_input_ref(
     nodes: &BTreeMap<String, JsonValue>,
     ref_val: &JsonValue,
-) -> Result<String, String> {
+) -> Result<String> {
     if let Some(s) = ref_val.as_str() {
         return Ok(s.to_string());
     }
     if let Some(path) = ref_val.as_array() {
         let mut cur_node = "root".to_string();
         for step in path {
-            let key = step
-                .as_str()
-                .ok_or_else(|| "flake.lock: non-string follows path step".to_string())?;
+            let key = step.as_str().ok_or_else(|| {
+                NfuError::Lockfile("flake.lock: non-string follows path step".to_string())
+            })?;
             let next_ref = nodes
                 .get(&cur_node)
                 .and_then(|n| n.get("inputs"))
                 .and_then(|i| i.get(key))
                 .ok_or_else(|| {
-                    format!(
+                    NfuError::Lockfile(format!(
                         "flake.lock: broken follows reference '{}' from node '{}'",
                         key, cur_node
-                    )
+                    ))
                 })?;
             cur_node = resolve_input_ref(nodes, next_ref)?;
         }
         return Ok(cur_node);
     }
-    Err("flake.lock: invalid input reference type".to_string())
+    Err(NfuError::Lockfile(
+        "flake.lock: invalid input reference type".to_string(),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,12 +276,15 @@ impl OverrideReason {
         }
     }
 
-    pub fn parse(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str) -> Result<Self> {
         match s {
             "cache-miss" => Ok(Self::CacheMiss),
             "build-failure" => Ok(Self::BuildFailure),
             "eval-failure" => Ok(Self::EvalFailure),
-            other => Err(format!("unknown override reason '{}'", other)),
+            other => Err(NfuError::Lockfile(format!(
+                "unknown override reason '{}'",
+                other
+            ))),
         }
     }
 }
@@ -313,27 +333,31 @@ pub struct OverrideEntry {
 }
 
 impl OverrideEntry {
-    pub fn from_json(val: &JsonValue) -> Result<Self, String> {
+    pub fn from_json(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
-            .ok_or_else(|| "nfu.lock override entry must be an object".to_string())?;
+            .ok_or_else(|| NfuError::Lockfile("nfu.lock override entry must be an object".to_string()))?;
         let source_kind = obj
             .get("source")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "nfu.lock override missing 'source'".to_string())?;
+            .ok_or_else(|| NfuError::Lockfile("nfu.lock override missing 'source'".to_string()))?;
         let source = match source_kind {
             "input" => {
                 let input = obj
                     .get("input")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| "nfu.lock input override missing 'input'".to_string())?
+                    .ok_or_else(|| {
+                        NfuError::Lockfile("nfu.lock input override missing 'input'".to_string())
+                    })?
                     .to_string();
                 OverrideSource::Input { input }
             }
             "last-known-good" => {
-                let locked_val = obj
-                    .get("locked")
-                    .ok_or_else(|| "nfu.lock last-known-good override missing 'locked'".to_string())?;
+                let locked_val = obj.get("locked").ok_or_else(|| {
+                    NfuError::Lockfile(
+                        "nfu.lock last-known-good override missing 'locked'".to_string(),
+                    )
+                })?;
                 let locked = LockedSource::from_json(locked_val)?;
                 let approved_commit = obj
                     .get("approvedCommit")
@@ -344,7 +368,12 @@ impl OverrideEntry {
                     approved_commit,
                 }
             }
-            other => return Err(format!("nfu.lock unsupported source '{}'", other)),
+            other => {
+                return Err(NfuError::Lockfile(format!(
+                    "nfu.lock unsupported source '{}'",
+                    other
+                )))
+            }
         };
 
         let reason = obj
@@ -432,14 +461,17 @@ impl NfuLock {
         }
     }
 
-    pub fn from_str(raw: &str) -> Result<Self, String> {
-        let val = json::parse(raw)?;
+    pub fn from_str(raw: &str) -> Result<Self> {
+        let val = json::parse(raw).map_err(NfuError::Lockfile)?;
         let obj = val
             .as_object()
-            .ok_or_else(|| "nfu.lock must be a JSON object".to_string())?;
+            .ok_or_else(|| NfuError::Lockfile("nfu.lock must be a JSON object".to_string()))?;
         let version = obj.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
         if version != 1 {
-            return Err(format!("nfu.lock: unsupported version {} (expected 1)", version));
+            return Err(NfuError::Lockfile(format!(
+                "nfu.lock: unsupported version {} (expected 1)",
+                version
+            )));
         }
 
         let mut overrides = BTreeMap::new();
@@ -469,12 +501,11 @@ impl NfuLock {
         })
     }
 
-    pub fn load(path: &Path) -> Result<Self, String> {
+    pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::empty());
         }
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+        let content = fs::read_to_string(path).map_err(|e| NfuError::io("read", path, e))?;
         Self::from_str(&content)
     }
 

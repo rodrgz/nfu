@@ -5,6 +5,7 @@ use crate::engine::{
     self, InitOptions, InitReport, PlanOptions, RetryOptions, RollbackMode, RollbackOptions,
     RollbackReport, RunReport, StatusOptions, StatusReport, UpdateOptions,
 };
+use crate::error::{NfuError, Result};
 use crate::gitops::{install_signal_handlers, RepoContext};
 use crate::json::JsonValue;
 
@@ -20,7 +21,7 @@ enum ParsedCommand {
     Rollback { opts: RollbackOptions, json: bool },
 }
 
-pub fn run(args: &[String]) -> Result<String, String> {
+pub fn run(args: &[String]) -> Result<String> {
     install_signal_handlers();
     let cmd = parse_args(args)?;
     match cmd {
@@ -87,7 +88,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<ParsedCommand, String> {
+fn parse_args(args: &[String]) -> Result<ParsedCommand> {
     if args.is_empty() {
         return Ok(ParsedCommand::Help);
     }
@@ -100,14 +101,14 @@ fn parse_args(args: &[String]) -> Result<ParsedCommand, String> {
         "retry" => parse_retry(&args[1..]),
         "status" => parse_status(&args[1..]),
         "rollback" => parse_rollback(&args[1..]),
-        other => Err(format!(
+        other => Err(NfuError::Cli(format!(
             "unknown command '{}' (expected: init, plan, update, retry, status, rollback; use --help)",
             other
-        )),
+        ))),
     }
 }
 
-fn parse_init(args: &[String]) -> Result<ParsedCommand, String> {
+fn parse_init(args: &[String]) -> Result<ParsedCommand> {
     let mut target = None;
     let mut mode: Option<PackageMode> = None;
     let mut validate_baseline = false;
@@ -128,7 +129,7 @@ fn parse_init(args: &[String]) -> Result<ParsedCommand, String> {
             "--validate-baseline" => validate_baseline = true,
             "--force" => force = true,
             "--json" => json = true,
-            other => return Err(format!("unknown option for init: {}", other)),
+            other => return Err(NfuError::Cli(format!("unknown option for init: {}", other))),
         }
         i += 1;
     }
@@ -143,7 +144,7 @@ fn parse_init(args: &[String]) -> Result<ParsedCommand, String> {
     })
 }
 
-fn parse_plan(args: &[String]) -> Result<ParsedCommand, String> {
+fn parse_plan(args: &[String]) -> Result<ParsedCommand> {
     let mut target = None;
     let mut inputs = Vec::new();
     let mut verbose = false;
@@ -162,7 +163,7 @@ fn parse_plan(args: &[String]) -> Result<ParsedCommand, String> {
             }
             "-v" | "--verbose" => verbose = true,
             "--json" => json = true,
-            other => return Err(format!("unknown option for plan: {}", other)),
+            other => return Err(NfuError::Cli(format!("unknown option for plan: {}", other))),
         }
         i += 1;
     }
@@ -177,7 +178,7 @@ fn parse_plan(args: &[String]) -> Result<ParsedCommand, String> {
     })
 }
 
-fn parse_update(args: &[String]) -> Result<ParsedCommand, String> {
+fn parse_update(args: &[String]) -> Result<ParsedCommand> {
     let mut target = None;
     let mut inputs = Vec::new();
     let mut no_commit = false;
@@ -198,7 +199,7 @@ fn parse_update(args: &[String]) -> Result<ParsedCommand, String> {
             "--no-commit" => no_commit = true,
             "-v" | "--verbose" => verbose = true,
             "--json" => json = true,
-            other => return Err(format!("unknown option for update: {}", other)),
+            other => return Err(NfuError::Cli(format!("unknown option for update: {}", other))),
         }
         i += 1;
     }
@@ -214,7 +215,7 @@ fn parse_update(args: &[String]) -> Result<ParsedCommand, String> {
     })
 }
 
-fn parse_retry(args: &[String]) -> Result<ParsedCommand, String> {
+fn parse_retry(args: &[String]) -> Result<ParsedCommand> {
     let mut target = None;
     let mut no_commit = false;
     let mut verbose = false;
@@ -230,7 +231,7 @@ fn parse_retry(args: &[String]) -> Result<ParsedCommand, String> {
             "--no-commit" => no_commit = true,
             "-v" | "--verbose" => verbose = true,
             "--json" => json = true,
-            other => return Err(format!("unknown option for retry: {}", other)),
+            other => return Err(NfuError::Cli(format!("unknown option for retry: {}", other))),
         }
         i += 1;
     }
@@ -245,7 +246,7 @@ fn parse_retry(args: &[String]) -> Result<ParsedCommand, String> {
     })
 }
 
-fn parse_status(args: &[String]) -> Result<ParsedCommand, String> {
+fn parse_status(args: &[String]) -> Result<ParsedCommand> {
     let mut target = None;
     let mut verbose = false;
     let mut json = false;
@@ -259,7 +260,7 @@ fn parse_status(args: &[String]) -> Result<ParsedCommand, String> {
             }
             "-v" | "--verbose" => verbose = true,
             "--json" => json = true,
-            other => return Err(format!("unknown option for status: {}", other)),
+            other => return Err(NfuError::Cli(format!("unknown option for status: {}", other))),
         }
         i += 1;
     }
@@ -270,7 +271,7 @@ fn parse_status(args: &[String]) -> Result<ParsedCommand, String> {
     })
 }
 
-fn parse_rollback(args: &[String]) -> Result<ParsedCommand, String> {
+fn parse_rollback(args: &[String]) -> Result<ParsedCommand> {
     let mut mode = RollbackMode::All;
     let mut mode_explicit = false;
     let mut target = None;
@@ -282,14 +283,20 @@ fn parse_rollback(args: &[String]) -> Result<ParsedCommand, String> {
             "-h" | "--help" => return Ok(ParsedCommand::Help),
             "--all" => {
                 if mode_explicit {
-                    return Err("choose only one rollback mode (--all, --input, or --to-validated)".to_string());
+                    return Err(NfuError::Cli(
+                        "choose only one rollback mode (--all, --input, or --to-validated)"
+                            .to_string(),
+                    ));
                 }
                 mode = RollbackMode::All;
                 mode_explicit = true;
             }
             "--input" => {
                 if mode_explicit {
-                    return Err("choose only one rollback mode (--all, --input, or --to-validated)".to_string());
+                    return Err(NfuError::Cli(
+                        "choose only one rollback mode (--all, --input, or --to-validated)"
+                            .to_string(),
+                    ));
                 }
                 i += 1;
                 let inp = next_arg(args, i, "--input")?;
@@ -302,7 +309,10 @@ fn parse_rollback(args: &[String]) -> Result<ParsedCommand, String> {
             }
             "--to-validated" => {
                 if mode_explicit {
-                    return Err("choose only one rollback mode (--all, --input, or --to-validated)".to_string());
+                    return Err(NfuError::Cli(
+                        "choose only one rollback mode (--all, --input, or --to-validated)"
+                            .to_string(),
+                    ));
                 }
                 mode = RollbackMode::ToValidated;
                 mode_explicit = true;
@@ -313,7 +323,7 @@ fn parse_rollback(args: &[String]) -> Result<ParsedCommand, String> {
             }
             "--no-commit" => no_commit = true,
             "--json" => json = true,
-            other => return Err(format!("unknown option for rollback: {}", other)),
+            other => return Err(NfuError::Cli(format!("unknown option for rollback: {}", other))),
         }
         i += 1;
     }
@@ -327,11 +337,11 @@ fn parse_rollback(args: &[String]) -> Result<ParsedCommand, String> {
     })
 }
 
-fn next_arg(args: &[String], idx: usize, flag: &str) -> Result<String, String> {
+fn next_arg(args: &[String], idx: usize, flag: &str) -> Result<String> {
     args.get(idx)
         .filter(|s| !s.starts_with("--"))
         .cloned()
-        .ok_or_else(|| format!("{} requires a value", flag))
+        .ok_or_else(|| NfuError::Cli(format!("{} requires a value", flag)))
 }
 
 fn usage_text() -> String {
