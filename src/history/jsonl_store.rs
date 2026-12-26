@@ -1,7 +1,8 @@
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use crate::shared::fs_atomic::FsError;
@@ -11,35 +12,35 @@ use super::{
     PackageSource, Result,
 };
 
+type InputCountsByPackage = HashMap<String, BTreeMap<String, usize>>;
+type PrimaryByInputPackage = HashMap<String, HashMap<String, LastKnownGood>>;
+
 #[derive(Default)]
 struct HistoryIndex {
     latest_by_target: HashMap<String, ApprovedBuildRecord>,
-    inputs_by_target_package: HashMap<(String, String), BTreeMap<String, usize>>,
-    primary_by_target_input_package: HashMap<(String, String), HashMap<String, LastKnownGood>>,
+    inputs_by_target: HashMap<String, InputCountsByPackage>,
+    primary_by_target: HashMap<String, PrimaryByInputPackage>,
 }
 
 impl HistoryIndex {
-    fn from_records(records: Vec<ApprovedBuildRecord>) -> Self {
-        let mut index = Self::default();
-        for record in records {
-            index.insert(record);
-        }
-        index
-    }
-
     fn insert(&mut self, record: ApprovedBuildRecord) {
+        let target_inputs = self
+            .inputs_by_target
+            .entry(record.target.clone())
+            .or_default();
         for (package, entry) in &record.packages {
             let input = entry.input.as_deref().unwrap_or(&record.primary_input);
-            *self
-                .inputs_by_target_package
-                .entry((record.target.clone(), package.clone()))
+            *target_inputs
+                .entry(package.clone())
                 .or_default()
                 .entry(input.to_owned())
                 .or_default() += 1;
             if let Some(approved) = record.approved_primary(entry) {
                 let packages = self
-                    .primary_by_target_input_package
-                    .entry((record.target.clone(), record.primary_input.clone()))
+                    .primary_by_target
+                    .entry(record.target.clone())
+                    .or_default()
+                    .entry(record.primary_input.clone())
                     .or_default();
                 // Keep approvedCommit stable when an unchanged override is validated
                 // again. Otherwise every retry would rewrite the lock and commit it.
@@ -58,58 +59,74 @@ impl HistoryIndex {
 }
 
 /// JSONL-backed history with a single per-run index load.
-pub struct JsonlHistoryStore {
+pub(crate) struct JsonlHistoryStore {
     meta_dir: PathBuf,
     index: RefCell<Option<HistoryIndex>>,
 }
 
 impl JsonlHistoryStore {
-    pub fn new(git_common_dir: &Path) -> Self {
+    pub(crate) fn new(git_common_dir: &Path) -> Self {
         Self {
             meta_dir: git_common_dir.join("nfu"),
             index: RefCell::new(None),
         }
     }
 
-    pub fn history_path(&self) -> PathBuf {
+    pub(crate) fn history_path(&self) -> PathBuf {
         self.meta_dir.join("history.jsonl")
     }
 
-    pub fn ensure_dir(&self) -> Result<()> {
+    pub(crate) fn ensure_dir(&self) -> Result<()> {
         fs::create_dir_all(&self.meta_dir)
             .map_err(|source| FsError::new("create metadata directory", &self.meta_dir, source))?;
         Ok(())
     }
 
-    fn ensure_loaded(&self) -> Result<()> {
-        if self.index.borrow().is_some() {
-            return Ok(());
-        }
+    fn read_index(&self) -> Result<HistoryIndex> {
         let path = self.history_path();
-        if !path.exists() {
-            *self.index.borrow_mut() = Some(HistoryIndex::default());
-            return Ok(());
-        }
-        let raw =
-            fs::read_to_string(&path).map_err(|source| FsError::new("read", &path, source))?;
-        let mut records = Vec::new();
-        for (index, line) in raw.lines().enumerate() {
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(HistoryIndex::default());
+            }
+            Err(source) => return Err(FsError::new("open", &path, source).into()),
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut line_no = 0usize;
+        let mut index = HistoryIndex::default();
+        loop {
+            line.clear();
+            let bytes = reader
+                .read_line(&mut line)
+                .map_err(|source| FsError::new("read", &path, source))?;
+            if bytes == 0 {
+                break;
+            }
+            line_no += 1;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let record: ApprovedBuildRecord = serde_json::from_str(trimmed).map_err(|source| {
                 HistoryError::Invalid(format!(
-                    "corrupt JSONL in '{}' line {}: {}",
-                    path.display(),
-                    index + 1,
-                    source
+                    "corrupt JSONL in '{}' line {line_no}: {source}",
+                    path.display()
                 ))
             })?;
-            records.push(record);
+            index.insert(record);
         }
-        *self.index.borrow_mut() = Some(HistoryIndex::from_records(records));
-        Ok(())
+        Ok(index)
+    }
+
+    fn load_index(&self) -> Result<Ref<'_, HistoryIndex>> {
+        if let Ok(index) = Ref::filter_map(self.index.borrow(), Option::as_ref) {
+            return Ok(index);
+        }
+        let loaded = self.read_index()?;
+        *self.index.borrow_mut() = Some(loaded);
+        Ref::filter_map(self.index.borrow(), Option::as_ref)
+            .map_err(|_| HistoryError::Invalid("history index unavailable".to_owned()))
     }
 }
 
@@ -120,14 +137,11 @@ impl HistoryReadPort for JsonlHistoryStore {
         primary: &str,
         package: &str,
     ) -> Result<Option<LastKnownGood>> {
-        self.ensure_loaded()?;
-        Ok(self
-            .index
-            .borrow()
-            .as_ref()
-            .expect("history index loaded")
-            .primary_by_target_input_package
-            .get(&(target.to_owned(), primary.to_owned()))
+        let index = self.load_index()?;
+        Ok(index
+            .primary_by_target
+            .get(target)
+            .and_then(|by_input| by_input.get(primary))
             .and_then(|packages| packages.get(package))
             .cloned())
     }
@@ -135,32 +149,27 @@ impl HistoryReadPort for JsonlHistoryStore {
     fn primary_history_diagnostic(&self, target: &str, primary: &str, package: &str) -> String {
         // Called after last_working_primary has loaded the index.
         let index = self.index.borrow();
-        let counts = index.as_ref().and_then(|idx| {
-            idx.inputs_by_target_package
-                .get(&(target.to_owned(), package.to_owned()))
-        });
-        let mut total = 0;
-        let mut sources = Vec::new();
+        let counts = index
+            .as_ref()
+            .and_then(|idx| idx.inputs_by_target.get(target))
+            .and_then(|by_pkg| by_pkg.get(package));
+        let mut total = 0usize;
+        let mut sources = String::new();
         for (input, count) in counts.into_iter().flatten() {
             total += count;
-            sources.push(format!("{input}: {count}"));
+            if !sources.is_empty() {
+                sources.push_str(", ");
+            }
+            let _ = write!(sources, "{input}: {count}");
         }
         format!(
-            "[{target}/{package}] {total} history record(s) [{}], no validated revision for primary '{primary}'",
-            sources.join(", ")
+            "[{target}/{package}] {total} history record(s) [{sources}], no validated revision for primary '{primary}'"
         )
     }
 
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>> {
-        self.ensure_loaded()?;
-        Ok(self
-            .index
-            .borrow()
-            .as_ref()
-            .expect("history index loaded")
-            .latest_by_target
-            .get(target)
-            .cloned())
+        let index = self.load_index()?;
+        Ok(index.latest_by_target.get(target).cloned())
     }
 }
 
@@ -175,7 +184,7 @@ impl HistoryLedgerPort for JsonlHistoryStore {
             .open(&path)
             .map_err(|source| FsError::new("open", &path, source))?;
         let line = serde_json::to_string(record)?;
-        writeln!(file, "{}", line).map_err(|source| FsError::new("write", &path, source))?;
+        writeln!(file, "{line}").map_err(|source| FsError::new("write", &path, source))?;
         file.sync_all()
             .map_err(|source| FsError::new("fsync", &path, source))?;
 

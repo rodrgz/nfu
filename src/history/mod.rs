@@ -3,22 +3,22 @@
 use crate::lockfile::LockedSource;
 
 #[derive(Debug, thiserror::Error)]
-pub enum HistoryError {
+pub(crate) enum HistoryError {
     #[error(transparent)]
     Fs(#[from] crate::shared::fs_atomic::FsError),
 
-    #[error("JSON parse/serialize error: {0}")]
+    #[error("failed to parse or serialize JSON: {0}")]
     Json(#[from] serde_json::Error),
 
     #[error("{0}")]
     Invalid(String),
 }
 
-pub type Result<T> = std::result::Result<T, HistoryError>;
+pub(crate) type Result<T> = std::result::Result<T, HistoryError>;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum PackageSource {
+pub(crate) enum PackageSource {
     Primary,
     Release,
     Input,
@@ -27,41 +27,41 @@ pub enum PackageSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PackageHistoryEntry {
-    pub source: PackageSource,
+pub(crate) struct PackageHistoryEntry {
+    pub(crate) source: PackageSource,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub version: String,
+    pub(crate) version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<String>,
+    pub(crate) input: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rev: Option<String>,
+    pub(crate) rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub locked: Option<LockedSource>,
+    pub(crate) locked: Option<LockedSource>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ApprovedBuildRecord {
-    pub schema_version: i64,
-    pub validated_at: String,
-    pub target: String,
+pub(crate) struct ApprovedBuildRecord {
+    pub(crate) schema_version: u32,
+    pub(crate) validated_at: String,
+    pub(crate) target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit: Option<String>,
-    pub primary_input: String,
-    pub primary_locked: LockedSource,
-    pub packages: std::collections::BTreeMap<String, PackageHistoryEntry>,
+    pub(crate) commit: Option<String>,
+    pub(crate) primary_input: String,
+    pub(crate) primary_locked: LockedSource,
+    pub(crate) packages: std::collections::BTreeMap<String, PackageHistoryEntry>,
 }
 
 #[derive(Debug, Clone)]
-pub struct LastKnownGood {
-    pub locked: LockedSource,
-    pub approved_commit: Option<String>,
+pub(crate) struct LastKnownGood {
+    pub(crate) locked: LockedSource,
+    pub(crate) approved_commit: Option<String>,
 }
 
 impl ApprovedBuildRecord {
     /// Older last-known-good records lack a full pin. Never substitute
     /// the global candidate revision for a missing package pin.
-    pub fn approved_primary(&self, entry: &PackageHistoryEntry) -> Option<LastKnownGood> {
+    pub(crate) fn approved_primary(&self, entry: &PackageHistoryEntry) -> Option<LastKnownGood> {
         let locked = match entry.source {
             PackageSource::Primary => &self.primary_locked,
             PackageSource::Release | PackageSource::LastKnownGood => entry.locked.as_ref()?,
@@ -79,7 +79,7 @@ impl ApprovedBuildRecord {
 }
 
 /// Read-only port used by resolution and baseline overlays to inspect approved builds.
-pub trait HistoryReadPort {
+pub(crate) trait HistoryReadPort {
     fn last_working_primary(
         &self,
         target: &str,
@@ -93,10 +93,10 @@ pub trait HistoryReadPort {
 }
 
 /// Port used by the transaction core to read and append approved builds.
-pub trait HistoryLedgerPort: HistoryReadPort {
+pub(crate) trait HistoryLedgerPort: HistoryReadPort {
     fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()>;
 }
 
 mod jsonl_store;
 
-pub use jsonl_store::JsonlHistoryStore;
+pub(crate) use jsonl_store::JsonlHistoryStore;
