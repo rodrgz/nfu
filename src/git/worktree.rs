@@ -26,29 +26,53 @@ impl WorktreeGuard {
     pub(crate) fn overlay_local_tracked_changes(
         &self,
         repository_root: &Path,
-        dirty_files: &[String],
+        dirty_files: &[PathBuf],
     ) -> Result<(), GitError> {
         for relative in dirty_files {
             let source = repository_root.join(relative);
             let destination = self.path.join(relative);
-            if source.exists() {
-                if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent).map_err(|error| {
-                        GitError::Filesystem(FsError::new("create directory", parent, error))
-                    })?;
+            let parent = relative
+                .parent()
+                .ok_or_else(|| GitError::Message("expected a relative tracked path".into()))?;
+            crate::shared::fs_atomic::check_path(repository_root, parent)?;
+            crate::shared::fs_atomic::check_path(&self.path, parent)?;
+            let metadata = match fs::symlink_metadata(&source) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match fs::remove_file(&destination) {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(e) => {
+                            return Err(FsError::new("mirror deletion", destination, e).into());
+                        }
+                    }
+                    continue;
                 }
-                fs::copy(&source, &destination).map_err(|error| {
-                    GitError::Filesystem(FsError::new("copy into worktree", &source, error))
-                })?;
-            } else if destination.exists() {
-                fs::remove_file(&destination).map_err(|error| {
-                    GitError::Filesystem(FsError::new(
-                        "mirror deletion in worktree",
-                        &destination,
-                        error,
-                    ))
-                })?;
+                Err(e) => return Err(FsError::new("inspect tracked file", source, e).into()),
+            };
+            if !metadata.is_file() && !metadata.is_symlink() {
+                return Err(GitError::Message(format!(
+                    "unsupported tracked entry: {}",
+                    relative.display()
+                )));
             }
+            // Rename over the entry itself, even when HEAD recorded a symlink.
+            let directory = self.path.join(parent);
+            fs::create_dir_all(&directory)
+                .map_err(|e| FsError::new("create directory", &directory, e))?;
+            let staging = tempfile::tempdir_in(&directory)
+                .map_err(|e| FsError::new("stage tracked change", &directory, e))?;
+            let staged = staging.path().join("entry");
+            if metadata.is_symlink() {
+                fs::read_link(&source)
+                    .and_then(|link| std::os::unix::fs::symlink(link, &staged))
+                    .map_err(|e| FsError::new("copy symbolic link", &source, e))?;
+            } else {
+                fs::copy(&source, &staged)
+                    .map_err(|e| FsError::new("copy into worktree", &source, e))?;
+            }
+            fs::rename(&staged, &destination)
+                .map_err(|e| FsError::new("replace worktree entry", &destination, e))?;
         }
         Ok(())
     }

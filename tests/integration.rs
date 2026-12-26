@@ -136,6 +136,13 @@ case "$sub" in
         exit 0
         ;;
       update)
+        if [ -f "$STATE_DIR/inspect-overlay" ]; then
+          name=' configuração
+.nix '
+          [ ! -L "$name" ] && [ "$(cat "$name")" = after ] || exit 41
+          [ ! -e deleted ] && [ ! -L deleted ] || exit 42
+          [ -L changed ] && [ "$(readlink changed)" = missing ] || exit 43
+        fi
         if [ "$(read_flag block-update)" = "1" ]; then
           printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
           exec sleep 60
@@ -1222,4 +1229,91 @@ fn plan_isolates_single_broken_package_during_batched_dry_run() {
     assert_eq!(overrides["qutebrowser"]["input"], "nixpkgs-stable");
     assert_eq!(overrides["qutebrowser"]["reason"], "eval-failure");
     assert!(!overrides.contains_key("hello"));
+}
+
+#[test]
+fn plan_replaces_tracked_links_without_touching_their_referents() {
+    let h = TestHarness::new("link-overlay");
+    let external = h.root.join("sample");
+    fs::write(&external, "before").unwrap();
+    let link = h.repo_dir.join(" configuração\n.nix ");
+    std::os::unix::fs::symlink(&external, &link).unwrap();
+    let removed = h.repo_dir.join("deleted");
+    let changed = h.repo_dir.join("changed");
+    fs::write(&changed, "file").unwrap();
+    std::os::unix::fs::symlink("dangling", &removed).unwrap();
+    h.git(&["add", "."]);
+    h.git(&["commit", "-m", "test: track a symlink"]);
+    fs::remove_file(&removed).unwrap();
+    fs::remove_file(&changed).unwrap();
+    std::os::unix::fs::symlink("missing", &changed).unwrap();
+    h.set_state("inspect-overlay", "1");
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, "after").unwrap();
+    h.set_next_flake_lock("rev-P", "sha256-hash-P=", "other-P");
+    let out = h.run_nfu(&["plan", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&external).unwrap(), "before");
+    assert_eq!(fs::read_to_string(&link).unwrap(), "after");
+}
+
+#[test]
+fn lock_paths_must_stay_inside_the_checkout() {
+    let h = TestHarness::new("lock-path");
+    let external = h.root.join("outside.lock");
+    let original = h.read_nfu_lock();
+    fs::write(&external, &original).unwrap();
+    let toml = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&toml).unwrap();
+    std::os::unix::fs::symlink(&h.root, h.repo_dir.join("outside")).unwrap();
+    for path in [
+        external.to_str().unwrap(),
+        "../outside.lock",
+        "./flake.lock",
+        ".git/config",
+        "outside/outside.lock",
+    ] {
+        fs::write(&toml, config.replace("nfu.lock", path)).unwrap();
+        let out = h.run_nfu(&["retry", "--no-commit", "--json"]);
+        assert_eq!(out.status.code(), Some(1), "{path}");
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("lock_file") || error.contains("symbolic link"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&external).unwrap(), original);
+    }
+    fs::write(&toml, config.replace("nfu.lock", "./locks/nfu.lock")).unwrap();
+    let out = h.run_nfu(&["status", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report.is_object());
+}
+
+#[test]
+fn lock_symlink_in_head_is_rejected_even_with_a_regular_local_lock() {
+    let h = TestHarness::new("head-lock-link");
+    let lock = h.repo_dir.join("nfu.lock");
+    let external = h.root.join("external");
+    let contents = h.read_nfu_lock();
+    fs::write(&external, &contents).unwrap();
+    fs::remove_file(&lock).unwrap();
+    std::os::unix::fs::symlink(&external, &lock).unwrap();
+    h.git(&["commit", "-am", "test: track link as lock"]);
+    let out = h.run_nfu(&["init", "--force"]);
+    assert_eq!(out.status.code(), Some(1));
+    fs::remove_file(&lock).unwrap();
+    fs::write(&lock, &contents).unwrap();
+    h.set_next_flake_lock("rev-P", "sha256-hash-P=", "other-P");
+    let out = h.run_nfu(&["plan", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(external).unwrap(), contents);
 }

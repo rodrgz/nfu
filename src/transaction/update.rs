@@ -34,7 +34,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let dirty_other: Vec<String> = repo
             .dirty_tracked_files()?
             .into_iter()
-            .filter(|f| f != "flake.lock" && f != &config.lock_file)
+            .filter(|f| {
+                f.as_path() != Path::new("flake.lock")
+                    && f.as_path() != Path::new(&config.lock_file)
+            })
+            .map(|f| f.display().to_string())
             .collect();
         if !dirty_other.is_empty() {
             notes.push(format!(
@@ -99,6 +103,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let old_overrides = old_nfu_lock.effective_overrides(&target.name);
 
         let wt = repo.create_worktree(base_head)?;
+        workspace::check_lock_paths(wt.path(), &config.lock_file)?;
         if opts.verbose {
             self.verbose(format!("worktree: {}", wt.path().display()));
         }

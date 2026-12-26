@@ -20,6 +20,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         // so users can preview `nfu plan` even before committing flake/config edits.
         let dirty_files = repo.dirty_tracked_files()?;
         repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
+        workspace::check_lock_paths(wt.path(), &config.lock_file)?;
 
         self.report_progress("Updating flake inputs in isolated worktree...");
         if opts.verbose {

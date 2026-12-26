@@ -289,6 +289,44 @@ struct RawRepoConfig {
     targets: Option<BTreeMap<String, RawTomlTarget>>,
 }
 
+fn validate_lock_file(raw: &str) -> Result<String> {
+    use std::path::{Component, Path, PathBuf};
+
+    let path = Path::new(raw);
+    let mut normalized = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => continue,
+            Component::Normal(name) if !name.eq_ignore_ascii_case(".git") => normalized.push(name),
+            _ => {
+                return Err(PolicyError::Invalid(format!(
+                    "lock_file must stay inside the repository: {raw:?}"
+                )));
+            }
+        }
+    }
+    let name = normalized.to_string_lossy();
+    if name.is_empty()
+        || raw.ends_with('/')
+        || raw.ends_with("/.")
+        || name.starts_with(':')
+        || name.contains(['\0', '*', '?', '['])
+    {
+        return Err(PolicyError::Invalid(
+            "lock_file must name a file without Git pathspecs".into(),
+        ));
+    }
+    if ["flake.lock", "flake.nix", "nfu.toml"]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    {
+        return Err(PolicyError::Invalid(format!(
+            "lock_file cannot overwrite {name}"
+        )));
+    }
+    Ok(name.into_owned())
+}
+
 impl RepoConfig {
     pub fn parse_toml(raw: &str) -> Result<Self> {
         let parsed: RawRepoConfig = toml::from_str(raw)?;
@@ -300,7 +338,7 @@ impl RepoConfig {
             )));
         }
 
-        let lock_file = parsed.lock_file.unwrap_or_else(|| "nfu.lock".to_string());
+        let lock_file = validate_lock_file(parsed.lock_file.as_deref().unwrap_or("nfu.lock"))?;
         let build_command = match parsed.build_command {
             None => None,
             Some(command) => command.into_argv("nfu.toml: build_command")?,

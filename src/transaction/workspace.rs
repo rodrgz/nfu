@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -32,6 +32,13 @@ impl GitError {
 
 type Result<T> = std::result::Result<T, GitError>;
 
+pub(super) fn check_lock_paths(root: &Path, lock_file: &str) -> Result<()> {
+    for file in ["flake.lock", lock_file] {
+        crate::shared::fs_atomic::check_path(root, Path::new(file))?;
+    }
+    Ok(())
+}
+
 pub(crate) trait WorktreeHandle {
     fn path(&self) -> &Path;
     fn ensure_tracked_in_worktree(&self, path: &str) -> Result<()>;
@@ -52,7 +59,7 @@ pub(crate) trait GitWorkspacePort {
     fn ensure_index_clean(&self) -> Result<()>;
     fn is_tracked(&self, path: &str) -> bool;
     fn is_file_dirty(&self, path: &str) -> Result<bool>;
-    fn dirty_tracked_files(&self) -> Result<Vec<String>>;
+    fn dirty_tracked_files(&self) -> Result<Vec<PathBuf>>;
     fn capture_snapshot(&self, lock_file: &str) -> Result<Self::Snapshot>;
     fn snapshot_head<'a>(&self, snapshot: &'a Self::Snapshot) -> &'a str;
     fn verify_snapshot(&self, snapshot: &Self::Snapshot, lock_file: &str) -> Result<()>;
@@ -63,7 +70,7 @@ pub(crate) trait GitWorkspacePort {
     fn overlay_local_tracked_changes(
         &self,
         worktree: &Self::Worktree,
-        paths: &[String],
+        paths: &[PathBuf],
     ) -> Result<()>;
     fn show_file_at(&self, commit: &str, path: &str) -> Result<Option<String>>;
     fn commit_subject(&self, commit: &str) -> Result<String>;

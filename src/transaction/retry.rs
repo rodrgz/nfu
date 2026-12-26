@@ -20,8 +20,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let dirty_files = repo.dirty_tracked_files()?;
         let unrelated_dirty: Vec<String> = dirty_files
             .iter()
-            .filter(|f| f.as_str() != "flake.lock" && f.as_str() != config.lock_file.as_str())
-            .cloned()
+            .filter(|f| {
+                f.as_path() != Path::new("flake.lock")
+                    && f.as_path() != Path::new(&config.lock_file)
+            })
+            .map(|f| f.display().to_string())
             .collect();
         let has_unrelated_dirty = !unrelated_dirty.is_empty();
         let mut notes = Vec::new();
@@ -53,6 +56,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             self.verbose(format!("worktree: {}", wt.path().display()));
         }
         repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
+        workspace::check_lock_paths(wt.path(), &config.lock_file)?;
         // Always ensure current flake.lock is copied even if untracked or unchanged.
         repo.write_file(&wt.path().join("flake.lock"), &cand_flake_lock_bytes)?;
 

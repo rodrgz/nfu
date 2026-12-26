@@ -218,7 +218,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 "{e} (run `nfu init` to initialize this repository)"
             ))
         })?;
-        Ok(RepoConfig::parse_toml(&raw)?)
+        let config = RepoConfig::parse_toml(&raw)
+            .map_err(|e| TransactionError::Failure(format!("{}: {e}", path.display())))?;
+        workspace::check_lock_paths(self.repo.root(), &config.lock_file)?;
+        Ok(config)
     }
 
     fn read_required(&self, path: &Path) -> Result<String> {
@@ -257,13 +260,18 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         worktree: &G::Worktree,
         candidate: Candidate<'_>,
     ) -> std::result::Result<CandidateEvalResult, EvalDiag> {
+        workspace::check_lock_paths(worktree.path(), &candidate.config.lock_file)
+            .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
         let worktree_lock_path = worktree.path().join(&candidate.config.lock_file);
         let worktree_lock = self
             .load_nfu_lock(&worktree_lock_path)
-            .unwrap_or_else(|_| NfuLock::empty());
+            .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
         let write_lock = |lock: &NfuLock| {
-            self.repo
-                .write_file(&worktree_lock_path, &lock.to_pretty_string())
+            workspace::check_lock_paths(worktree.path(), &candidate.config.lock_file)
+                .and_then(|()| {
+                    self.repo
+                        .write_file(&worktree_lock_path, &lock.to_pretty_string())
+                })
                 .and_then(|()| worktree.ensure_tracked_in_worktree(&candidate.config.lock_file))
                 .map_err(|err| {
                     let kind = if err.is_interrupted() {
@@ -275,14 +283,19 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 })
         };
         let discover_baseline = |policy: &crate::policy::EffectivePolicy| {
-            let baseline = self.repo.create_worktree(candidate.base_head).map_err(|err| {
-                let kind = if err.is_interrupted() {
-                    EvalFailureKind::Interrupted
-                } else {
-                    EvalFailureKind::Other
-                };
-                EvalDiag::from_error(err, kind)
-            })?;
+            let baseline = self
+                .repo
+                .create_worktree(candidate.base_head)
+                .map_err(|err| {
+                    let kind = if err.is_interrupted() {
+                        EvalFailureKind::Interrupted
+                    } else {
+                        EvalFailureKind::Other
+                    };
+                    EvalDiag::from_error(err, kind)
+                })?;
+            workspace::check_lock_paths(baseline.path(), &candidate.config.lock_file)
+                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
             let base_policy = match resolve_effective_policy(
                 self.nix,
                 baseline.path(),

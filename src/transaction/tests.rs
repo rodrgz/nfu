@@ -50,7 +50,7 @@ struct MemoryWorkspace {
     commits: Cell<usize>,
     validated: Cell<bool>,
     head: String,
-    dirty_files: Vec<String>,
+    dirty_files: Vec<PathBuf>,
     commit_subject: String,
     commit_changed: Vec<String>,
     has_parent: bool,
@@ -136,7 +136,7 @@ impl GitWorkspacePort for MemoryWorkspace {
         Ok(())
     }
 
-    fn dirty_tracked_files(&self) -> GitResult<Vec<String>> {
+    fn dirty_tracked_files(&self) -> GitResult<Vec<PathBuf>> {
         Ok(self.dirty_files.clone())
     }
 
@@ -145,7 +145,10 @@ impl GitWorkspacePort for MemoryWorkspace {
     }
 
     fn is_file_dirty(&self, path: &str) -> GitResult<bool> {
-        Ok(self.dirty_files.iter().any(|dirty| dirty == path))
+        Ok(self
+            .dirty_files
+            .iter()
+            .any(|dirty| dirty == std::path::Path::new(path)))
     }
 
     fn is_tracked(&self, _: &str) -> bool {
@@ -197,11 +200,11 @@ impl GitWorkspacePort for MemoryWorkspace {
     fn overlay_local_tracked_changes(
         &self,
         worktree: &Self::Worktree,
-        paths: &[String],
+        paths: &[PathBuf],
     ) -> GitResult<()> {
         let mut files = self.files.borrow_mut();
         for rel in paths {
-            if let Some(content) = files.get(&format!("/base/{rel}")).cloned() {
+            if let Some(content) = files.get(&format!("/base/{}", rel.display())).cloned() {
                 let dst = worktree.path().join(rel).to_str().unwrap().to_string();
                 files.insert(dst, content);
             }

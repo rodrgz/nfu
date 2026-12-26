@@ -174,13 +174,18 @@ impl GitWorkspacePort for GitCliAdapter {
         Ok(!output.status.success())
     }
 
-    fn dirty_tracked_files(&self) -> Result<Vec<String>, GitError> {
-        let output = self.run_git_checked(&["diff", "--name-only"])?;
+    fn dirty_tracked_files(&self) -> Result<Vec<PathBuf>, GitError> {
+        use std::os::unix::ffi::OsStrExt;
+        let args = ["diff", "HEAD", "--no-renames", "--name-only", "-z", "--"];
+        let output = self.run_git(&args)?;
+        if !output.status.success() {
+            return Err(command_failed(&args, &output));
+        }
         Ok(output
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| PathBuf::from(std::ffi::OsStr::from_bytes(name)))
             .collect())
     }
 
@@ -226,15 +231,11 @@ impl GitWorkspacePort for GitCliAdapter {
             "--root",
             "--no-commit-id",
             "--name-only",
+            "-z",
             "-r",
             revision,
         ])?;
-        Ok(output
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect())
+        Ok(output.split_terminator('\0').map(str::to_owned).collect())
     }
 
     fn rev_exists(&self, revision: &str) -> bool {
@@ -342,7 +343,7 @@ impl GitWorkspacePort for GitCliAdapter {
     fn overlay_local_tracked_changes(
         &self,
         worktree: &WorktreeGuard,
-        dirty_files: &[String],
+        dirty_files: &[PathBuf],
     ) -> Result<(), GitError> {
         worktree.overlay_local_tracked_changes(&self.root, dirty_files)
     }

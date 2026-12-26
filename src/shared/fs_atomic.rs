@@ -15,13 +15,45 @@ pub(crate) struct FsError {
 }
 
 impl FsError {
-    pub(crate) fn new(action: &'static str, path: impl AsRef<Path>, source: std::io::Error) -> Self {
+    pub(crate) fn new(
+        action: &'static str,
+        path: impl AsRef<Path>,
+        source: std::io::Error,
+    ) -> Self {
         Self {
             action,
             path: path.as_ref().to_path_buf(),
             source,
         }
     }
+}
+
+/// Reject links, including dangling ones, before accessing a lock or mirroring a path.
+pub(crate) fn check_path(root: &Path, relative: &Path) -> Result<(), FsError> {
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(FsError::new(
+                "resolve repository path",
+                relative,
+                std::io::Error::other("expected a relative path without '..'"),
+            ));
+        };
+        path.push(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(FsError::new(
+                    "resolve repository path",
+                    &path,
+                    std::io::Error::other("symbolic links are not allowed"),
+                ));
+            }
+            Ok(_) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(FsError::new("inspect repository path", path, err)),
+        }
+    }
+    Ok(())
 }
 
 /// Atomically replaces the destination with a temporary file in the same directory.
