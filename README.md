@@ -32,7 +32,7 @@ You can also pass flags if you have multiple hosts or prefer an explicit package
 nix run github:rodrgz/nfu -- init --target myhost --mode explicit
 ```
 
-`init` looks for `nixosConfigurations`, `darwinConfigurations` and `homeConfigurations` in that order. Without `--target` it takes the first name from the first populated section. With `--target` it searches all three sections and lists available names on a miss. When discovery succeeds, an unknown `--target` stops initialization before either file is written. If discovery fails, check the assumed `nixosConfigurations.<name>` in `nfu.toml`. The fallback name is `default`. JSON output reports the assumption in `discoveryWarning`.
+`init` looks for `nixosConfigurations`, `darwinConfigurations` and `homeConfigurations` in that order, expanding opaque sections reported by `nix flake show --json` via `nix eval --apply builtins.attrNames`. Without `--target` it takes the first name from the first populated section. With `--target` it searches all three sections and lists available names on a miss. When discovery succeeds, an unknown `--target` stops initialization before either file is written. If discovery fails, check the assumed `nixosConfigurations.<name>` in `nfu.toml`. The fallback name is `default`. JSON output reports the assumption in `discoveryWarning`.
 
 For `--mode explicit`, fill `packages.include` before planning. For a custom build output, set `type = "flake-attr"` and `attr` manually. Set `pkgs_attr` to the package set used for probes, and select explicit mode.
 
@@ -82,7 +82,7 @@ For a shared flake, create an overlay for each host with its own `target`. The o
 
 For example, a manual overlay for `lambda` in `overlays/default.nix` uses `lockFile = ../nfu.lock;` and `target = "lambda";`. When moving to multiple targets, run `nfu retry --target NAME` for each host. The first multi-target write clears the old global overrides.
 
-Use dotted paths such as `foo.bar` for nested packages. An override replaces that leaf and preserves its siblings. Choose either a parent or its children in a given target. The overlay rejects overlapping paths such as `foo` and `foo.bar`.
+Use dotted paths such as `foo.bar` for nested packages. An override replaces that leaf inside an attribute-set parent and preserves its siblings. Choose either a parent or its children in a given target. The overlay rejects overlapping paths such as `foo` and `foo.bar`, and excludes nested children when a parent path is listed in `exclude`.
 
 ### 3. (Optional) Declare policy with the NixOS, Home Manager, or nix-darwin module
 
@@ -171,7 +171,8 @@ mode = "auto"
 exclude = []
 ```
 
-- `lock_file` defaults to `nfu.lock`. Use a repository-relative file path such as `locks/nfu.lock`. Set the overlay's `lockFile` to the same file. Absolute paths, parent traversal, symlinks, Git pathspecs, `.git` and reserved files (`flake.nix`, `flake.lock`, `nfu.toml`) are rejected.
+- `lock_file` defaults to `nfu.lock`. Use a repository-relative file path such as `locks/nfu.lock`. Set the overlay's `lockFile` to the same file. Absolute paths, parent traversal, symlinks (including a symlinked `nfu.toml`), Git pathspecs, `.git` and reserved files (`flake.nix`, `flake.lock`, `nfu.toml`) are rejected. Newly created files honor the process `umask`.
+- `inputs.primary` must be non-empty and present in `flake.lock`. It is validated before package discovery and builds.
 - `build_command` accepts an executable shorthand or an argument list. `{target}` expands to the build installable. It applies to streamed builds with `-v`. `--json` disables streaming and uses the standard build command.
 - `checks` defaults to `true`. Set it to `false` under a target to skip `nix flake check` for that target. The final build still runs.
 - `packages.include` adds package names. `packages.exclude` filters auto discovery. A `[packages.policy."foo.bar"]` table can set `allow_local_build` and `check_attr`. Unknown keys fail parsing. Check the reported table and key when upgrading.
@@ -258,12 +259,12 @@ Anyone cloning `nix-config` can run a standard `nix build` or `nixos-rebuild` di
 - Use `--target NAME` to select a host. Supply a target when more than one is configured.
 - All six commands support `--json`. Successful commands write JSON to stdout. Errors go to stderr. Exit codes are `0` for success, `1` for execution errors and `2` for usage errors.
 - Use `-h` or `--help` on any command and `-V` or `--version` at the top level. `plan`, `update`, `retry` and `status` support `-v` or `--verbose`.
-- `init --validate-baseline` builds the initial baseline if HEAD and `flake.lock` exist. `init --force` overwrites both generated files.
-- `plan` and `update` accept repeated `--input NAME` flags. Omit them to update all inputs. For example, `nfu plan --input nixpkgs --input nixpkgs-stable` previews two inputs. `plan` mirrors tracked edits. A failure can write `.git/nfu/last-failure.log`.
+- `init` acquires `.git/nfu/run.lock` to prevent concurrent writes. `init --validate-baseline` builds the initial baseline if HEAD and `flake.lock` exist; if baseline validation fails, the generated `nfu.toml` and `nfu.lock` remain on disk. `init --force` overwrites both generated files.
+- `plan` and `update` accept repeated `--input NAME` flags. Omit them to update all inputs. Empty, flag-like (`-...`) or unmatched input names fail before promotion. For example, `nfu plan --input nixpkgs --input nixpkgs-stable` previews two inputs. `plan` mirrors tracked edits. A failure can write `.git/nfu/last-failure.log`; a subsequent successful `update` or `retry` clears it.
 - `update` and `retry` require a clean index. `update` also requires clean locks and validates committed sources. `retry` includes local tracked edits. Edits outside the two locks suppress automatic commits and validated ref updates.
 - `update --no-commit`, `retry --no-commit` and `rollback --no-commit` can write both locks. They skip the commit and validated ref update.
-- `status --json` returns `lockPresent: false` when the configured lock is missing. A valid empty lock has `lockPresent: true` and `activeCount: 0`. Use `plan` to evaluate the flake and its inputs.
-- **`rollback` defaults to `--all`.** With unstaged lock edits it restores both locks from HEAD and stops. Review `git diff` before running it. Otherwise it requires an eligible update commit at HEAD and can create a revert commit. Repeating the command can therefore select a different baseline. `--input all` is an alias for `--all`. `--to-validated` prints recovery commands and leaves the working tree untouched.
+- `status --json` returns `lockPresent: false` when the configured lock is missing. A valid empty lock has `lockPresent: true` and `activeCount: 0`. Entries with `source = "input"` must specify a non-empty `input`. Use `plan` to evaluate the flake and its inputs.
+- **`rollback` defaults to `--all`.** With unstaged lock edits (including a deleted tracked `flake.lock` or `nfu.lock`) it restores both locks from HEAD and stops. Review `git diff` before running it. Otherwise it requires an eligible update commit at HEAD and can create a revert commit. Repeating the command can therefore select a different baseline. `--input all` is an alias for `--all`; `--input NAME` also restores `nfu.lock` when reverting the primary/secondary input or any input referenced by overrides. `--to-validated` prints shell-quoted recovery commands, leaves the working tree untouched, and cannot be combined with `--no-commit`.
 
 ### Validated refs after upgrading
 
