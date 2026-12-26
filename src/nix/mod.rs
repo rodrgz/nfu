@@ -10,10 +10,11 @@ use crate::shared::process::{CommandOutput, ProcessError, run_command};
 
 mod discovery;
 mod dry_run;
-pub(crate) mod releases;
+mod releases;
 mod remote_cache;
 
 use dry_run::{is_trivial_local_drv, parse_dry_run_output};
+pub use releases::S3ReleaseArchiveAdapter;
 use remote_cache::RemoteCacheMemo;
 
 #[derive(Debug)]

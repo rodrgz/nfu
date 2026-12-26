@@ -7,7 +7,7 @@ use clap::{CommandFactory, Parser};
 
 use crate::git::GitCliAdapter;
 use crate::history::JsonlHistoryStore;
-use crate::nix::NixCliAdapter;
+use crate::nix::{NixCliAdapter, S3ReleaseArchiveAdapter};
 use crate::resolution::RunObserverPort;
 use crate::shared::diagnostics::DiagnosticLog;
 use crate::shared::signal::install_signal_handlers;
@@ -69,6 +69,7 @@ pub fn run(args: &[String]) -> Result<String> {
 
     let repo = GitCliAdapter::discover().map_err(CliError::execution)?;
     let nix = NixCliAdapter::new();
+    let releases = S3ReleaseArchiveAdapter::new();
     let mut history = JsonlHistoryStore::new(repo.git_common_dir());
     let diagnostics = DiagnosticLog::new(repo.git_common_dir());
     let quiet = QuietObserver;
@@ -97,6 +98,7 @@ pub fn run(args: &[String]) -> Result<String> {
     let mut deps = TransactionDeps {
         repo: &repo,
         nix: &nix,
+        releases: &releases,
         history: &mut history,
         observer,
         diagnostics: &diagnostics,

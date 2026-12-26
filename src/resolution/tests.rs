@@ -18,6 +18,8 @@ pub(crate) struct TestNix {
     packages: Option<Vec<ManagedPackage>>,
     discovery_failure: Option<NixFailureKind>,
     raw_failure: Option<NixFailureKind>,
+    revisions: RefCell<VecDeque<String>>,
+    eval_rev_calls: Cell<usize>,
     allow_local_build: bool,
     remote: RefCell<VecDeque<bool>>,
 }
@@ -86,7 +88,12 @@ impl NixToolchainPort for TestNix {
 
     fn eval_raw(&self, _: &Path, attr: &str) -> Result<String, NixFailure> {
         if attr.ends_with(".passthru.nfuRevision") {
-            return Ok("known-good".into());
+            self.eval_rev_calls.set(self.eval_rev_calls.get() + 1);
+            return Ok(self
+                .revisions
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| "known-good".into()));
         }
         match self.raw_failure {
             Some(kind) => Err(failure(kind)),
@@ -223,6 +230,46 @@ impl HistoryLedgerPort for TestHistory {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TestReleaseArchive {
+    limit: Option<usize>,
+    entries: Vec<Result<LockedSource, EvalDiag>>,
+    calls: Cell<usize>,
+}
+
+impl ReleaseArchivePort for TestReleaseArchive {
+    fn limit(&self) -> usize {
+        self.limit.unwrap_or(10)
+    }
+
+    fn describe(&self, _: &FlakeLock, input: &str) -> String {
+        format!("test-channel ({input})")
+    }
+
+    fn source(
+        &self,
+        _: &FlakeLock,
+        _: &str,
+        index: usize,
+        _: &Path,
+    ) -> Result<Option<LockedSource>, EvalDiag> {
+        self.calls.set(self.calls.get() + 1);
+        match self.entries.get(index) {
+            Some(Ok(locked)) => Ok(Some(locked.clone())),
+            Some(Err(err)) => Err(EvalDiag {
+                headline: err.headline.clone(),
+                log: err.log.clone(),
+                kind: err.kind,
+            }),
+            None => Ok(None),
+        }
+    }
+
+    fn metrics(&self) -> String {
+        format!("{} lookup(s)", self.calls.get())
+    }
+}
+
 pub(crate) struct TestObserver;
 
 impl RunObserverPort for TestObserver {
@@ -286,10 +333,21 @@ fn evaluate_with_config(
     config: RepoConfig,
     writes: &mut Vec<NfuLock>,
 ) -> Result<CandidateEvalResult, EvalDiag> {
+    evaluate_with_releases(nix, &TestReleaseArchive::default(), history, config, writes)
+}
+
+fn evaluate_with_releases(
+    nix: &TestNix,
+    releases: &TestReleaseArchive,
+    history: &TestHistory,
+    config: RepoConfig,
+    writes: &mut Vec<NfuLock>,
+) -> Result<CandidateEvalResult, EvalDiag> {
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let writes = RefCell::new(writes);
     evaluate_candidate_in_worktree(EvaluationContext {
         nix,
+        releases,
         history,
         observer: &TestObserver,
         worktree: Path::new("/worktree"),
@@ -677,4 +735,164 @@ fn disabled_resolution_goes_directly_to_system_validation() {
     let eval = evaluate_with_config(&nix, &TestHistory::default(), cfg, &mut Vec::new()).unwrap();
     assert!(eval.selected_overrides.is_empty());
     assert_eq!(nix.dry_run_calls.get(), 0);
+}
+
+fn locked_rev(rev: &str) -> LockedSource {
+    LockedSource::from_json(&serde_json::json!({
+        "type": "github",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": rev,
+        "narHash": format!("sha256-{rev}=")
+    }))
+    .unwrap()
+}
+
+#[test]
+fn cache_step_resolves_from_earlier_release_and_records_release_override() {
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    let mut cfg = config(false);
+    cfg.fallback.order = Some(vec![
+        Primary,
+        Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
+        LastKnownGood,
+    ]);
+    let releases = TestReleaseArchive {
+        entries: vec![Ok(locked_rev("release-1")), Ok(locked_rev("release-2"))],
+        ..Default::default()
+    };
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from([
+            "release-1".into(),
+            "release-2".into(),
+            "release-2".into(),
+        ])),
+        remote: RefCell::new(VecDeque::from([false, true])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let result =
+        evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new()).unwrap();
+    assert!(matches!(
+        &result.selected_overrides["firefox"].source,
+        OverrideSource::Release { locked } if locked.rev() == Some("release-2")
+    ));
+    assert_eq!(releases.calls.get(), 2);
+    assert_eq!(history.lookups.get(), 0);
+    assert!(nix.remote.borrow().is_empty());
+}
+
+#[test]
+fn cache_step_exhaustion_falls_through_to_last_known_good() {
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    let mut cfg = config(false);
+    cfg.fallback.order = Some(vec![
+        Primary,
+        Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
+        LastKnownGood,
+    ]);
+    let releases = TestReleaseArchive {
+        entries: vec![Ok(locked_rev("release-1"))],
+        ..Default::default()
+    };
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from([
+            "release-1".into(),
+            "known-good".into(),
+            "known-good".into(),
+        ])),
+        remote: RefCell::new(VecDeque::from([false])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let result =
+        evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new()).unwrap();
+    assert!(matches!(
+        &result.selected_overrides["firefox"].source,
+        OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
+    ));
+    assert_eq!(releases.calls.get(), 2);
+    assert_eq!(history.lookups.get(), 1);
+}
+
+#[test]
+fn cache_step_inconclusive_network_error_aborts_without_fallback() {
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    let mut cfg = config(false);
+    cfg.fallback.order = Some(vec![
+        Primary,
+        Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
+        LastKnownGood,
+    ]);
+    let releases = TestReleaseArchive {
+        entries: vec![Err(EvalDiag::from_error(
+            "inconclusive archive query",
+            EvalFailureKind::Network,
+        ))],
+        ..Default::default()
+    };
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let err = evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new())
+        .err()
+        .expect("network failure must abort resolution");
+    assert_eq!(err.kind, EvalFailureKind::Network);
+    assert_eq!(history.lookups.get(), 0);
+}
+
+#[test]
+fn cache_step_reuses_evaluated_pin_across_distinct_cache_steps() {
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    let mut cfg = config(false);
+    cfg.fallback.order = Some(vec![
+        Primary,
+        Cache(CacheUrl::parse("https://cache-a.example").unwrap()),
+        Cache(CacheUrl::parse("https://cache-b.example").unwrap()),
+    ]);
+    let releases = TestReleaseArchive {
+        limit: Some(1),
+        entries: vec![Ok(locked_rev("release-1"))],
+        ..Default::default()
+    };
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from(["release-1".into(), "release-1".into()])),
+        remote: RefCell::new(VecDeque::from([false, true])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let result =
+        evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new()).unwrap();
+    assert!(matches!(
+        &result.selected_overrides["firefox"].source,
+        OverrideSource::Release { locked } if locked.rev() == Some("release-1")
+    ));
+    // First cache step evaluated passthru.nfuRevision once; second cache step
+    // reused the cached eval + dry-run plan and only verified once more after
+    // writing the combined lock.
+    assert_eq!(nix.eval_rev_calls.get(), 2);
+    assert_eq!(nix.dry_run_calls.get(), 3);
 }

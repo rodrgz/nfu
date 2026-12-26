@@ -3,9 +3,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use crate::history::{HistoryReadPort, LastKnownGood};
-use crate::lockfile::OverrideSource;
+use crate::lockfile::{LockedSource, OverrideSource};
 use crate::policy::{ManagedPackage, PackagesConfig};
-use crate::resolution::DryRunPlan;
+use crate::resolution::{DryRunPlan, ReleaseArchivePort};
 use crate::resolution::tests::{FLAKE_LOCK, TestHistory, TestNix, TestObserver, config};
 
 use super::promote::Promotion;
@@ -407,6 +407,32 @@ fn base_flake() -> String {
     FLAKE_LOCK.replace("candidate", "base")
 }
 
+struct NoopReleaseArchive;
+
+impl ReleaseArchivePort for NoopReleaseArchive {
+    fn limit(&self) -> usize {
+        10
+    }
+
+    fn describe(&self, _: &FlakeLock, input: &str) -> String {
+        input.to_owned()
+    }
+
+    fn source(
+        &self,
+        _: &FlakeLock,
+        _: &str,
+        _: usize,
+        _: &Path,
+    ) -> std::result::Result<Option<LockedSource>, EvalDiag> {
+        Ok(None)
+    }
+
+    fn metrics(&self) -> String {
+        String::new()
+    }
+}
+
 fn deps<'a>(
     repo: &'a MemoryWorkspace,
     nix: &'a dyn NixToolchainPort,
@@ -416,6 +442,7 @@ fn deps<'a>(
     TransactionDeps {
         repo,
         nix,
+        releases: &NoopReleaseArchive,
         history,
         observer: &TestObserver,
         diagnostics,

@@ -7,6 +7,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::lockfile::{FlakeLock, LockedSource};
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
 
 pub(crate) use probe::{discover_packages, resolve_effective_policy, run_full_validation};
@@ -115,6 +116,19 @@ impl NixFailure {
     pub(crate) fn aborts_resolution(&self) -> bool {
         self.kind != NixFailureKind::EvalOrBuildFailure
     }
+}
+
+pub(crate) trait ReleaseArchivePort {
+    fn limit(&self) -> usize;
+    fn describe(&self, lock: &FlakeLock, input: &str) -> String;
+    fn source(
+        &self,
+        lock: &FlakeLock,
+        input: &str,
+        index: usize,
+        worktree: &Path,
+    ) -> Result<Option<LockedSource>, EvalDiag>;
+    fn metrics(&self) -> String;
 }
 
 pub enum RunEvent<'a> {

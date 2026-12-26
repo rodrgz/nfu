@@ -3,7 +3,6 @@ use std::path::Path;
 
 use crate::history::HistoryReadPort;
 use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry, OverrideReason, OverrideSource};
-use crate::nix::releases::{LIMIT, Releases};
 use crate::policy::{EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig};
 use crate::shared::signal::check_interrupted;
 
@@ -11,7 +10,10 @@ use super::probe::{
     ProbeContext, ProbeOutcome, discover_packages, probe_baseline_packages_in_candidate,
     resolve_effective_policy,
 };
-use super::{DryRunPlan, EvalDiag, EvalFailureKind, NixToolchainPort, RunEvent, RunObserverPort};
+use super::{
+    DryRunPlan, EvalDiag, EvalFailureKind, NixToolchainPort, ReleaseArchivePort, RunEvent,
+    RunObserverPort,
+};
 
 pub(crate) struct CandidateEvalResult {
     pub policy: EffectivePolicy,
@@ -22,6 +24,7 @@ pub(crate) struct CandidateEvalResult {
 
 pub(crate) struct EvaluationContext<'a> {
     pub nix: &'a dyn NixToolchainPort,
+    pub releases: &'a dyn ReleaseArchivePort,
     pub history: &'a dyn HistoryReadPort,
     pub observer: &'a dyn RunObserverPort,
     pub worktree: &'a Path,
@@ -260,7 +263,6 @@ pub(crate) fn evaluate_candidate_in_worktree(
         (context.write_lock)(&lock)
     };
 
-    let mut releases = Releases::default();
     'packages: for pkg in &mut packages {
         check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Interrupted))?;
 
@@ -344,7 +346,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         let mut plans = BTreeMap::new();
         for step in steps.iter().skip(1) {
             let attempts = if matches!(step, FallbackStep::Cache(_)) {
-                LIMIT
+                context.releases.limit()
             } else {
                 1
             };
@@ -356,7 +358,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
                     break;
                 }
                 let (source, label) =
-                    match candidate_for_step(&context, &policy, pkg, step, index, &mut releases)? {
+                    match candidate_for_step(&context, &policy, pkg, step, index)? {
                         Candidate::Skip(message) => {
                             if context.verbose {
                                 context.observer.emit(RunEvent::Verbose(&message));
@@ -498,7 +500,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
     if context.verbose && steps.iter().any(|s| matches!(s, FallbackStep::Cache(_))) {
         context
             .observer
-            .emit(RunEvent::Verbose(&releases.metrics()));
+            .emit(RunEvent::Verbose(&context.releases.metrics()));
     }
     Ok(CandidateEvalResult {
         policy,
@@ -569,8 +571,8 @@ fn candidate_for_step(
     pkg: &ManagedPackage,
     step: &FallbackStep,
     index: usize,
-    releases: &mut Releases,
 ) -> Result<Candidate, EvalDiag> {
+    let limit = context.releases.limit();
     let (source, label) = match step {
         FallbackStep::Primary => unreachable!("primary is always first"),
         FallbackStep::Build => (None, format!("build {}", policy.inputs.primary)),
@@ -608,29 +610,31 @@ fn candidate_for_step(
             )
         }
         FallbackStep::Cache(_) => {
-            let channel =
-                releases.description(context.candidate_flake_lock, &policy.inputs.primary);
+            let channel = context
+                .releases
+                .describe(context.candidate_flake_lock, &policy.inputs.primary);
             if context.verbose && index == 0 {
                 context.observer.emit(RunEvent::Verbose(&format!(
-                    "[{}] {channel} {} {step}, limit {LIMIT}",
+                    "[{}] {channel} {} {step}, limit {limit}",
                     pkg.attr, policy.inputs.primary
                 )));
             }
-            let Some(locked) = releases.source(
+            let Some(locked) = context.releases.source(
                 context.candidate_flake_lock,
                 &policy.inputs.primary,
                 index,
                 context.worktree,
             )?
             else {
-                let description =
-                    releases.description(context.candidate_flake_lock, &policy.inputs.primary);
+                let description = context
+                    .releases
+                    .describe(context.candidate_flake_lock, &policy.inputs.primary);
                 return Ok(Candidate::Skip(format!(
                     "{description}: exhausted {index} earlier releases"
                 )));
             };
             let label = format!(
-                "{channel} {}/{LIMIT} ({}) {step}",
+                "{channel} {}/{limit} ({}) {step}",
                 index + 1,
                 locked.short_rev()
             );

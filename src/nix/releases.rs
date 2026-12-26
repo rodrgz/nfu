@@ -1,17 +1,18 @@
 //! Bounded lookup of published revisions. S3 lists lexicographically, whereas
 //! publication numbers are numeric and can span several development series.
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::lockfile::{FlakeLock, LockedSource};
-use crate::resolution::{EvalDiag, EvalFailureKind};
+use crate::resolution::{EvalDiag, EvalFailureKind, ReleaseArchivePort};
 
 use super::{check_command_output, format_command, run_process};
 
 const BUCKET: &str = "https://nix-releases.s3.eu-west-1.amazonaws.com";
 const MAX_PAGES: usize = 16;
-pub(crate) const LIMIT: usize = 10;
+const LIMIT: usize = 10;
 
 fn inconclusive(reason: impl std::fmt::Display) -> EvalDiag {
     EvalDiag::from_error(
@@ -299,7 +300,7 @@ fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSourc
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Releases {
+struct Releases {
     channels: BTreeMap<String, Index>,
     pinned: BTreeMap<String, LockedSource>,
     pages: usize,
@@ -307,7 +308,7 @@ pub(crate) struct Releases {
 }
 
 impl Releases {
-    pub(crate) fn description(&self, lock: &FlakeLock, input: &str) -> String {
+    fn description(&self, lock: &FlakeLock, input: &str) -> String {
         let channel = match Channel::resolve(lock, input) {
             Ok(channel) => channel,
             Err(reason) => return reason.to_string(),
@@ -321,7 +322,7 @@ impl Releases {
         text
     }
 
-    pub(crate) fn metrics(&self) -> String {
+    fn metrics(&self) -> String {
         let revisions: usize = self
             .channels
             .values()
@@ -335,7 +336,7 @@ impl Releases {
         )
     }
 
-    pub(crate) fn source(
+    fn source(
         &mut self,
         lock: &FlakeLock,
         input: &str,
@@ -376,6 +377,44 @@ impl Releases {
         let source = pin(worktree, &primary, &sha)?;
         self.pinned.insert(sha, source.clone());
         Ok(Some(source))
+    }
+}
+
+/// Anti-Corruption Layer adapter for the public `nix-releases` S3 archive.
+#[derive(Debug, Default)]
+pub struct S3ReleaseArchiveAdapter {
+    inner: RefCell<Releases>,
+}
+
+impl S3ReleaseArchiveAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl ReleaseArchivePort for S3ReleaseArchiveAdapter {
+    fn limit(&self) -> usize {
+        LIMIT
+    }
+
+    fn describe(&self, lock: &FlakeLock, input: &str) -> String {
+        self.inner.borrow().description(lock, input)
+    }
+
+    fn source(
+        &self,
+        lock: &FlakeLock,
+        input: &str,
+        index: usize,
+        worktree: &Path,
+    ) -> Result<Option<LockedSource>, EvalDiag> {
+        self.inner
+            .borrow_mut()
+            .source(lock, input, index, worktree)
+    }
+
+    fn metrics(&self) -> String {
+        self.inner.borrow().metrics()
     }
 }
 

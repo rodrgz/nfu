@@ -18,8 +18,8 @@ use crate::lockfile::{FlakeLock, LockfileError, NfuLock, OverrideEntry, Override
 use crate::policy::{PackageMode, PolicyError, RepoConfig, TargetConfig, TargetType};
 use crate::resolution::{
     CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, NixFailure, NixFailureKind,
-    NixToolchainPort, RunEvent, RunObserverPort, discover_packages, evaluate_candidate_in_worktree,
-    resolve_effective_policy,
+    NixToolchainPort, ReleaseArchivePort, RunEvent, RunObserverPort, discover_packages,
+    evaluate_candidate_in_worktree, resolve_effective_policy,
 };
 use crate::shared::diagnostics::DiagnosticLog;
 use crate::shared::signal::check_interrupted;
@@ -54,6 +54,7 @@ pub(crate) enum TransactionError {
 pub(crate) struct TransactionDeps<'a, G> {
     pub repo: &'a G,
     pub nix: &'a dyn NixToolchainPort,
+    pub releases: &'a dyn ReleaseArchivePort,
     pub history: &'a mut dyn HistoryLedgerPort,
     pub observer: &'a dyn RunObserverPort,
     pub diagnostics: &'a DiagnosticLog,
@@ -369,6 +370,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         };
         evaluate_candidate_in_worktree(EvaluationContext {
             nix: self.nix,
+            releases: self.releases,
             history: &history,
             observer: self.observer,
             worktree: worktree.path(),
