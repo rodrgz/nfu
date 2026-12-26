@@ -5,13 +5,14 @@ use super::repo_config::{
     FallbackConfig, InputsConfig, PackagesConfig, RawBuildCommand, RawFallback, RawPackages,
     RepoConfig,
 };
-use super::{PolicyError, Result};
+use super::{PolicyError, Result, redacted_cache};
 
-/// Effective policy for one target, sourced either from Nix
-/// `programs.nfu._internal.spec` or from `nfu.toml`.
+/// Merged policy for a single target.
 #[derive(Debug, Clone)]
 pub struct EffectivePolicy {
     pub from_nix_module: bool,
+    pub merged_discovery: bool,
+    pub diagnostics: Vec<String>,
     pub build_command: Option<Vec<String>>,
     pub inputs: InputsConfig,
     pub fallback: FallbackConfig,
@@ -39,7 +40,8 @@ struct RawNixInputs {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawNixSpec {
-    build_command: Option<RawBuildCommand>,
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    build_command: Option<Option<RawBuildCommand>>,
     #[serde(default)]
     inputs: RawNixInputs,
     #[serde(default)]
@@ -55,12 +57,22 @@ impl EffectivePolicy {
                 "programs.nfu._internal.spec must be a JSON object".to_string(),
             ));
         }
-        let parsed: RawNixSpec = serde_json::from_value(spec.clone()).map_err(|err| {
+        let mut spec = spec.clone();
+        let legacy_module = spec["version"] == 1;
+        if legacy_module {
+            strip_v1_defaults(&mut spec);
+        }
+        let parsed: RawNixSpec = serde_json::from_value(spec).map_err(|err| {
             PolicyError::Invalid(format!("invalid programs.nfu._internal.spec: {}", err))
         })?;
 
+        let mut explicit = Vec::new();
+        if parsed.build_command.is_some() {
+            explicit.push("build_command");
+        }
         let build_command = match parsed.build_command {
-            Some(command) => command.into_argv("programs.nfu.buildCommand")?,
+            Some(Some(command)) => command.into_argv("programs.nfu.buildCommand")?,
+            Some(None) => None,
             None => base.build_command.clone(),
         };
 
@@ -71,28 +83,167 @@ impl EffectivePolicy {
                     "programs.nfu.inputs.primary cannot be empty".to_string(),
                 ));
             }
+            explicit.push("inputs.primary");
             inputs.primary = primary;
         }
         if let Some(secondary) = parsed.inputs.secondary {
+            explicit.push("inputs.secondary");
             inputs.secondary = secondary.filter(|value| !value.is_empty());
         }
 
         let mut fallback = base.fallback.clone();
-        parsed.fallback.apply_to(&mut fallback);
-        // Module defaults must respect these opt-outs in nfu.toml.
+        parsed
+            .fallback
+            .apply_to(&mut fallback, "programs.nfu.fallback", &mut explicit)?;
         fallback.enable &= base.fallback.enable;
         fallback.allow_secondary &= base.fallback.allow_secondary;
+        fallback.allow_last_known_good &= base.fallback.allow_last_known_good;
 
-        let mut packages = PackagesConfig::default();
-        parsed.packages.apply_to(&mut packages);
+        let mut packages = base.packages.clone();
+        parsed.packages.apply_to(&mut packages, &mut explicit);
+        let mut diagnostics = base.diagnostics(&explicit, &inputs, &fallback);
+        if explicit.contains(&"order")
+            && base.fallback.order.is_some()
+            && base.fallback.order != fallback.order
+        {
+            diagnostics.push(
+                "conflicting fallback.order lists; applying the complete programs.nfu list".into(),
+            );
+        }
 
         Ok(Self {
             from_nix_module: true,
+            merged_discovery: !legacy_module,
+            diagnostics,
             build_command,
             inputs,
             fallback,
             packages,
         })
+    }
+}
+
+// Version 1 exported every option including defaults. Only non-default values
+// can be distinguished from defaults in those older module exports.
+fn strip_v1_defaults(spec: &mut Value) {
+    let defaults = serde_json::json!({
+        "inputs": {"primary": "nixpkgs", "secondary": null},
+        "fallback": {
+            "enable": true, "preferBinaryCache": true,
+            "preferSecondaryOverLastKnownGood": false, "allowSecondary": true,
+            "allowLastKnownGood": true, "remoteCacheCheck": false, "remoteCaches": []
+        },
+        "packages": {"mode": "explicit", "include": [], "exclude": [], "policy": {}}
+    });
+    let Some(fields) = spec.as_object_mut() else {
+        return;
+    };
+    if fields.get("buildCommand").is_some_and(Value::is_null) {
+        fields.remove("buildCommand");
+    }
+    for (group, options) in fields {
+        if let Some(options) = options.as_object_mut() {
+            options.retain(|name, value| value != &defaults[group][name]);
+        }
+    }
+}
+
+impl RepoConfig {
+    pub(super) fn diagnostics(
+        &self,
+        module: &[&str],
+        inputs: &InputsConfig,
+        fallback: &FallbackConfig,
+    ) -> Vec<String> {
+        let origin = |name: &str| {
+            if module.contains(&name) {
+                "programs.nfu"
+            } else if self.explicit.contains(&name) {
+                "nfu.toml"
+            } else {
+                "default"
+            }
+        };
+        let mut messages = vec![format!(
+            "inputs.primary={} ({}), inputs.secondary={} ({})",
+            inputs.primary,
+            origin("inputs.primary"),
+            inputs.secondary.as_deref().unwrap_or("none"),
+            origin("inputs.secondary")
+        )];
+        for key in [
+            "build_command",
+            "packages.mode",
+            "packages.include",
+            "packages.exclude",
+            "packages.policy",
+        ] {
+            messages.push(format!("{key} from {}", origin(key)));
+        }
+        let mut flag = |name: &str, value: bool, base: bool, veto: bool| {
+            let source = if veto && !base && self.explicit.contains(&name) {
+                "nfu.toml"
+            } else {
+                origin(name)
+            };
+            messages.push(format!("fallback.{name}={value} ({source})"));
+            if base != value && module.contains(&name) && self.explicit.contains(&name) {
+                messages.push(format!("conflicting fallback.{name}; applying {source}"));
+            }
+        };
+        flag("enable", fallback.enable, self.fallback.enable, true);
+        flag(
+            "allow_secondary",
+            fallback.allow_secondary,
+            self.fallback.allow_secondary,
+            true,
+        );
+        flag(
+            "allow_last_known_good",
+            fallback.allow_last_known_good,
+            self.fallback.allow_last_known_good,
+            true,
+        );
+        if fallback.order.is_some() {
+            messages.push(format!("fallback.order from {}", origin("order")));
+        } else {
+            flag(
+                "prefer_binary_cache",
+                fallback.prefer_binary_cache,
+                self.fallback.prefer_binary_cache,
+                false,
+            );
+            flag(
+                "prefer_secondary_over_last_known_good",
+                fallback.prefer_secondary_over_last_known_good,
+                self.fallback.prefer_secondary_over_last_known_good,
+                false,
+            );
+            flag(
+                "remote_cache_check",
+                fallback.remote_cache_check,
+                self.fallback.remote_cache_check,
+                false,
+            );
+            let caches = fallback
+                .remote_caches
+                .iter()
+                .map(|url| redacted_cache(url))
+                .collect::<Vec<_>>();
+            messages.push(format!(
+                "fallback.remote_caches={caches:?} ({})",
+                origin("remote_caches")
+            ));
+            if self.explicit.contains(&"remote_caches")
+                && module.contains(&"remote_caches")
+                && self.fallback.remote_caches != fallback.remote_caches
+            {
+                messages.push(
+                    "conflicting remote_caches; applying programs.nfu.fallback.remoteCaches".into(),
+                );
+            }
+        }
+        messages
     }
 }
 
@@ -144,7 +295,150 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{PackageMode, TargetType};
+    use crate::policy::{FallbackStep::*, PackageMode, TargetType};
+
+    fn config(fallback: &str) -> Result<RepoConfig> {
+        RepoConfig::parse_toml(&format!(
+            r#"
+build_command = "nom"
+[inputs]
+primary = "rolling"
+secondary = "stable"
+[packages]
+include = ["qutebrowser"]
+[packages.policy.qutebrowser]
+allow_local_build = true
+[fallback]
+{fallback}
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+"#
+        ))
+    }
+
+    #[test]
+    fn rejects_invalid_order_and_migration_conflicts() {
+        for invalid in [
+            "[]",
+            r#"["secondary"]"#,
+            r#"["primary","primary"]"#,
+            r#"["primary", "binary_cache"]"#,
+            r#"["primary", "build", "build"]"#,
+            r#"["primary","cache:https://x","cache:https://x"]"#,
+            r#"["primary","cache:foo"]"#,
+            r#"["primary","cache:https:///missing"]"#,
+            r#"["primary","cache:http://example.org:99999"]"#,
+            r#"["primary","cache:https://bad host"]"#,
+            r#"["primary","cache:file:///var/cache"]"#,
+        ] {
+            assert!(config(&format!("order = {invalid}")).is_err(), "{invalid}");
+        }
+        let err = config("order = ['primary']\nallow_secondary = false\nremote_caches = []")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("allow_secondary")
+                && err.contains("remote_caches")
+                && err.contains("migrate")
+        );
+        let spec = serde_json::json!({"fallback":{"order":["primary"],"remoteCacheCheck":false}});
+        let err = EffectivePolicy::from_nix_spec(&spec, &config("").unwrap()).unwrap_err();
+        assert!(err.to_string().contains("remote_cache_check"));
+    }
+
+    #[test]
+    fn ordered_policy_preserves_distinct_urls_and_redacts_secrets() {
+        let url = "https://user:password@example.org:1234/cache?token=secret";
+        let cfg = config(&format!(
+            "order = ['primary','cache:{url}','build','cache:http://[::1]:8000','last_known_good']"
+        ))
+        .unwrap();
+        let steps = cfg.fallback.steps();
+        assert_eq!(
+            steps,
+            vec![
+                Primary,
+                Cache(url.into()),
+                Build,
+                Cache("http://[::1]:8000".into()),
+                LastKnownGood
+            ]
+        );
+        assert_eq!(steps[1].to_string(), "cache:https://example.org:1234");
+        let spec = serde_json::json!({"fallback":{"order":["primary"]}});
+        let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
+        assert_eq!(policy.fallback.steps(), [Primary]);
+        assert!(
+            policy
+                .diagnostics
+                .iter()
+                .any(|msg| msg.contains("conflict") && msg.contains("programs.nfu"))
+        );
+        assert!(!policy.diagnostics.join(" ").contains("secret"));
+    }
+
+    #[test]
+    fn order_does_not_inherit_legacy_permissions_or_checks() {
+        let cfg = config(
+            "prefer_binary_cache = false\nallow_secondary = false\nremote_cache_check = true",
+        )
+        .unwrap();
+        let spec =
+            serde_json::json!({"fallback":{"order":["primary","secondary","last_known_good"]}});
+        let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
+        assert_eq!(policy.fallback.steps(), [Primary, LastKnownGood]);
+        assert!(policy.fallback.prefer_binary_cache);
+        assert!(!policy.fallback.remote_cache_check);
+
+        let cfg = config("order = ['primary','build','last_known_good']").unwrap();
+        let spec = serde_json::json!({"fallback":{"allowLastKnownGood":false,"allowSecondary":true,"remoteCacheCheck":true}});
+        let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
+        assert_eq!(policy.fallback.steps(), [Primary, Build]);
+        assert!(!policy.fallback.remote_cache_check);
+    }
+
+    #[test]
+    fn omitted_and_explicit_module_fields_preserve_their_meaning() {
+        let cfg = config("prefer_binary_cache = false\nremote_cache_check = true\nremote_caches = ['https://cache.example.org']").unwrap();
+        for spec in [
+            serde_json::json!({"version":2}),
+            serde_json::json!({"version":1, "inputs":{"primary":"nixpkgs","secondary":null},"buildCommand":null,"fallback":{"preferBinaryCache":true,"remoteCacheCheck":false,"remoteCaches":[]}}),
+        ] {
+            let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
+            assert_eq!(policy.inputs.primary, "rolling");
+            assert_eq!(policy.inputs.secondary.as_deref(), Some("stable"));
+            assert_eq!(policy.build_command, cfg.build_command);
+            assert!(!policy.fallback.prefer_binary_cache);
+            assert!(policy.fallback.remote_cache_check);
+            assert_eq!(policy.fallback.remote_caches, ["https://cache.example.org"]);
+            assert_eq!(policy.packages.include, ["qutebrowser"]);
+        }
+
+        let spec = serde_json::json!({
+            "version":2, "inputs":{"primary":"nixpkgs","secondary":null}, "buildCommand":null,
+            "fallback":{"preferBinaryCache":true,"remoteCacheCheck":false,"remoteCaches":[]},
+            "packages":{"include":[]}
+        });
+        let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
+        assert_eq!(policy.inputs.primary, "nixpkgs");
+        assert_eq!(policy.inputs.secondary, None);
+        assert_eq!(policy.build_command, None);
+        assert!(policy.fallback.prefer_binary_cache);
+        assert!(!policy.fallback.remote_cache_check);
+        assert!(policy.fallback.remote_caches.is_empty());
+        assert!(policy.packages.include.is_empty());
+        assert_eq!(
+            policy.packages.policy["qutebrowser"].allow_local_build,
+            Some(true)
+        );
+        assert!(
+            policy
+                .diagnostics
+                .iter()
+                .any(|m| m.contains("conflicting remote_caches"))
+        );
+    }
 
     #[test]
     fn module_defaults_respect_toml_fallback_opt_outs() {

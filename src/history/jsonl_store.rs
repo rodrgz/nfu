@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use super::{
 #[derive(Default)]
 struct HistoryIndex {
     latest_by_target: HashMap<String, ApprovedBuildRecord>,
+    inputs_by_target_package: HashMap<(String, String), BTreeMap<String, usize>>,
     primary_by_target_input_package: HashMap<(String, String), HashMap<String, LastKnownGood>>,
 }
 
@@ -26,22 +27,32 @@ impl HistoryIndex {
     }
 
     fn insert(&mut self, record: ApprovedBuildRecord) {
-        self.latest_by_target
-            .insert(record.target.clone(), record.clone());
         for (package, entry) in &record.packages {
-            if entry.source == PackageSource::Primary {
-                self.primary_by_target_input_package
+            let input = entry.input.as_deref().unwrap_or(&record.primary_input);
+            *self
+                .inputs_by_target_package
+                .entry((record.target.clone(), package.clone()))
+                .or_default()
+                .entry(input.to_owned())
+                .or_default() += 1;
+            if let Some(approved) = record.approved_primary(entry) {
+                let packages = self
+                    .primary_by_target_input_package
                     .entry((record.target.clone(), record.primary_input.clone()))
-                    .or_default()
-                    .insert(
-                        package.clone(),
-                        LastKnownGood {
-                            locked: record.primary_locked.clone(),
-                            approved_commit: record.commit.clone(),
-                        },
-                    );
+                    .or_default();
+                // Keep approvedCommit stable when an unchanged override is validated
+                // again. Otherwise every retry would rewrite the lock and commit it.
+                if entry.source == PackageSource::LastKnownGood
+                    && packages
+                        .get(package)
+                        .is_some_and(|previous| previous.locked == approved.locked)
+                {
+                    continue;
+                }
+                packages.insert(package.clone(), approved);
             }
         }
+        self.latest_by_target.insert(record.target.clone(), record);
     }
 }
 
@@ -140,6 +151,25 @@ impl HistoryLedgerPort for JsonlHistoryStore {
             .cloned())
     }
 
+    fn primary_history_diagnostic(&self, target: &str, primary: &str, package: &str) -> String {
+        // Called after last_working_primary has loaded the index.
+        let index = self.index.borrow();
+        let counts = index.as_ref().and_then(|idx| {
+            idx.inputs_by_target_package
+                .get(&(target.to_owned(), package.to_owned()))
+        });
+        let mut total = 0;
+        let mut sources = Vec::new();
+        for (input, count) in counts.into_iter().flatten() {
+            total += count;
+            sources.push(format!("{input}: {count}"));
+        }
+        format!(
+            "[{target}/{package}] {total} history record(s) [{}], no validated revision for primary '{primary}'",
+            sources.join(", ")
+        )
+    }
+
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>> {
         self.ensure_loaded()?;
         Ok(self
@@ -155,8 +185,6 @@ impl HistoryLedgerPort for JsonlHistoryStore {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::lockfile::LockedSource;
 
@@ -180,6 +208,7 @@ mod tests {
                 version: "1".to_string(),
                 input: None,
                 rev: None,
+                locked: None,
             },
         );
         ApprovedBuildRecord {
@@ -191,6 +220,75 @@ mod tests {
             primary_locked: locked(),
             packages,
         }
+    }
+
+    #[test]
+    fn release_is_approved_independently_of_global_revision_and_secondary() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = JsonlHistoryStore::new(temp.path());
+        let mut release = record(PackageSource::Release, "qutebrowser");
+        release
+            .primary_locked
+            .fields
+            .insert("rev".into(), "failed".into());
+        release.packages.get_mut("qutebrowser").unwrap().locked = Some(locked());
+        store.append(&release).unwrap();
+        let mut reused = release.clone();
+        reused.commit = "reused".into();
+        reused.packages.get_mut("qutebrowser").unwrap().source = PackageSource::LastKnownGood;
+        store.append(&reused).unwrap();
+        let mut secondary = record(PackageSource::Input, "qutebrowser");
+        secondary.commit = "later".into();
+        secondary.packages.get_mut("qutebrowser").unwrap().input = Some("nixpkgs-stable".into());
+        store.append(&secondary).unwrap();
+
+        let store = JsonlHistoryStore::new(temp.path());
+        let lkg = store
+            .last_working_primary("lambda", "nixpkgs", "qutebrowser")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lkg.locked, locked());
+        assert_eq!(lkg.approved_commit, release.commit);
+        assert!(
+            store
+                .last_working_primary("lambda", "other", "qutebrowser")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .last_working_primary("server", "nixpkgs", "qutebrowser")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .last_working_primary("lambda", "nixpkgs", "other")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn counts_input_records_without_approving_the_primary() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = JsonlHistoryStore::new(temp.path());
+        let mut secondary = record(PackageSource::Input, "fclones");
+        secondary.packages.get_mut("fclones").unwrap().input = Some("nixpkgs-stable".into());
+        for _ in 0..15 {
+            store.append(&secondary).unwrap();
+        }
+        assert!(
+            store
+                .last_working_primary("lambda", "nixpkgs", "fclones")
+                .unwrap()
+                .is_none()
+        );
+        let message = store.primary_history_diagnostic("lambda", "nixpkgs", "fclones");
+        assert!(
+            message.contains("15 history record(s) [nixpkgs-stable: 15]"),
+            "{message}"
+        );
     }
 
     #[test]

@@ -70,13 +70,15 @@ let
         throw "nfu.lock: override '${name}' with source 'input' must specify non-empty 'input'"
       else
         entry
-    else if entry.source == "last-known-good" then
+    else if entry.source == "release" && !(isNonEmptyString (entry.locked.rev or null)) then
+      throw "nfu.lock: release override '${name}' requires a locked rev"
+    else if entry.source == "last-known-good" || entry.source == "release" then
       entry
       // {
         locked = sanitizeLocked name (entry.locked or null);
       }
     else
-      throw "nfu.lock: override '${name}' has unsupported source '${entry.source}' (expected 'input' or 'last-known-good')";
+      throw "nfu.lock: override '${name}' has unsupported source '${entry.source}' (expected 'input', 'release' or 'last-known-good')";
 
   validateOverridesMap =
     context: overrides:

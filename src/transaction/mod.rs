@@ -346,6 +346,23 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             discover_packages(self.nix, baseline.path(), candidate.target, &base_policy)
                 .map_err(baseline_discovery_error)
         };
+        if candidate.ephemeral_baseline.is_none()
+            && self
+                .validated_commit(&candidate.target.name)
+                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?
+                .is_some()
+            && self
+                .history
+                .latest_for_target(&candidate.target.name)
+                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?
+                .is_none()
+        {
+            self.report_progress(format!(
+                "[{}] Validated Git ref {} exists, but .git/nfu/history.jsonl has no package history for this target. Continuing with configured fallbacks.",
+                candidate.target.name,
+                workspace::validated_ref_name(&candidate.target.name)
+            ));
+        }
         let history = promote::BaselineOverlayHistory {
             base: self.history,
             ephemeral: candidate.ephemeral_baseline,

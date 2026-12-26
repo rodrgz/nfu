@@ -65,6 +65,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
     };
 
+        let order = if secondary_input.is_some() {
+            r#"["primary", "last_known_good", "secondary"]"#
+        } else {
+            r#"["primary", "last_known_good"]"#
+        };
         let toml_content = format!(
             r#"version = 1
 lock_file = "nfu.lock"
@@ -80,10 +85,7 @@ checks = true
 
 [fallback]
 enable = true
-prefer_binary_cache = true
-prefer_secondary_over_last_known_good = false
-allow_secondary = true
-allow_last_known_good = true
+order = {order}
 
 [packages]
 {packages_block}"#,

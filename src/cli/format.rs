@@ -201,6 +201,12 @@ pub(super) fn format_init_human(r: &InitReport) -> String {
         "  nfu.lock: {}",
         if r.created_lock { "created" } else { "kept" }
     );
+    let _ = writeln!(
+        out,
+        "  inputs: primary = {}, secondary = {}",
+        r.primary_input,
+        r.secondary_input.as_deref().unwrap_or("disabled")
+    );
     if let Some(warning) = &r.discovery_warning {
         let _ = writeln!(out, "Warning: {warning}");
     }

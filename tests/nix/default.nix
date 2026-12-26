@@ -128,6 +128,22 @@ let
   };
   lkgApplied = lkgOverlay basePrev basePrev;
 
+  releaseOverlay = nfuLib.mkOverlay {
+    inputs = { };
+    lockFile = {
+      version = 1;
+      targets.lambda.overrides.qutebrowser = lkgLock.overrides.qutebrowser // {
+        source = "release";
+      };
+    };
+    target = "lambda";
+    fetchTree =
+      locked:
+      assert locked == lkgLock.overrides.qutebrowser.locked;
+      fakeHistoricalSrc;
+  };
+  releaseApplied = releaseOverlay basePrev basePrev;
+
   nestedOverlay = nfuLib.mkOverlay {
     inputs.nixpkgs-stable = fakeStableSrc;
     fetchTree = _: fakeHistoricalSrc;
@@ -216,6 +232,7 @@ let
               "https://cache.nixos.org"
               "https://custom.cachix.org"
             ];
+            fallback.remoteCacheCheck = false;
             packages = {
               mode = "explicit";
               include = [ "hello" ];
@@ -249,9 +266,16 @@ let
       {
         programs.nfu = {
           enable = true;
+          inputs.secondary = null;
+          fallback.order = [
+            "primary"
+            "cache:https://cache.nixos.org"
+          ];
+          buildCommand = null;
           packages = {
             mode = "explicit";
             include = [ "hello" ];
+            exclude = [ ];
           };
         };
       }
@@ -500,6 +524,12 @@ in
       message = "input override must substitute only the overridden package and forward nixpkgs config";
     }
     {
+      condition =
+        releaseApplied.qutebrowser.name == "qutebrowser-lkg-aaaa"
+        && releaseApplied.qutebrowser.passthru.nfuRevision == lkgLock.overrides.qutebrowser.locked.rev;
+      message = "release override must resolve via locked source with no flake inputs or local history";
+    }
+    {
       condition = lkgApplied.qutebrowser.name == "qutebrowser-lkg-aaaa";
       message = "last-known-good override must resolve package via fetchTree locked revision";
     }
@@ -555,6 +585,8 @@ in
     {
       condition =
         evalNixosModule.config.programs.nfu._internal.spec.inputs.primary == "nixpkgs"
+        && evalNixosModule.config.programs.nfu._internal.spec.version == 2
+        && !(evalNixosModule.config.programs.nfu._internal.spec.fallback ? enable)
         &&
           evalNixosModule.config.programs.nfu._internal.spec.buildCommand == [
             "nix"
@@ -579,6 +611,9 @@ in
     {
       condition =
         darwinOverlayApplied.qutebrowser.name == "qutebrowser-stable"
+        && evalDarwinModule.config.programs.nfu._internal.spec.fallback.remoteCacheCheck == false
+        && !(evalDarwinModule.config.programs.nfu._internal.spec.fallback ? order)
+        && !(evalDarwinModule.config.programs.nfu._internal.spec.packages ? exclude)
         && builtins.elem nfuPackage evalDarwinModule.config.environment.systemPackages;
       message = "darwinModules.default must apply the selected target overlay and install nfu";
     }
@@ -586,6 +621,16 @@ in
       condition =
         evalHomeModule.config.programs.nfu._internal.spec.enable == true
         && evalHomeModule.config.programs.nfu._internal.spec.inputs.secondary == null
+        && !(evalHomeModule.config.programs.nfu._internal.spec.inputs ? primary)
+        && evalHomeModule.config.programs.nfu._internal.spec.buildCommand == null
+        && evalHomeModule.config.programs.nfu._internal.spec.packages.exclude == [ ]
+        &&
+          evalHomeModule.config.programs.nfu._internal.spec.fallback == {
+            order = [
+              "primary"
+              "cache:https://cache.nixos.org"
+            ];
+          }
         && builtins.elem nfuPackage evalHomeModule.config.home.packages;
       message = "homeManagerModules.default must export _internal.spec and install nfu in home.packages";
     }

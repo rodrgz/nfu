@@ -11,16 +11,17 @@ pub(crate) const DEFAULT_REMOTE_CACHE: &str = "https://cache.nixos.org";
 
 #[derive(Debug, Default)]
 pub(crate) struct RemoteCacheMemo {
+    pub recursive_missing: BTreeMap<(String, String), String>,
     pub recursive_ok: BTreeSet<(String, String)>,
     pub path_info: BTreeMap<(String, String), Option<Vec<String>>>,
 }
 
-pub(crate) fn remote_caches_have_closure(
+pub(crate) fn missing_remote_path(
     adapter: &NixCliAdapter,
     cwd: &Path,
     installable: &str,
     store_urls: &[String],
-) -> Result<bool, NixFailure> {
+) -> Result<Option<String>, NixFailure> {
     let urls: Vec<String> = if store_urls.is_empty() {
         vec![DEFAULT_REMOTE_CACHE.to_string()]
     } else {
@@ -38,9 +39,21 @@ pub(crate) fn remote_caches_have_closure(
             .recursive_ok
             .contains(&(url.clone(), out_path.clone()))
         {
-            return Ok(true);
+            return Ok(None);
         }
 
+        let key = (url.clone(), out_path.clone());
+        if let Some(missing) = adapter
+            .remote_cache_memo
+            .borrow()
+            .recursive_missing
+            .get(&key)
+        {
+            if urls.len() == 1 {
+                return Ok(Some(missing.clone()));
+            }
+            continue;
+        }
         let args = [
             "path-info",
             "--recursive",
@@ -48,12 +61,36 @@ pub(crate) fn remote_caches_have_closure(
             url.as_str(),
             out_path.as_str(),
         ];
-        let command = format_command("nix", &args);
-        let fallback = format!("remote binary cache '{url}' query failed");
-        let out = adapter.run_raw_command(cwd, &args, false)?;
-        if let Err(error) = check_command_output(&command, &out, Some(&fallback)) {
-            if error.kind == NixFailureKind::NetworkInconclusive {
+        let safe_url = crate::policy::redacted_cache(url);
+        let command = format_command("nix", &args).replace(url, &safe_url);
+        let fallback = format!("remote binary cache '{safe_url}' query failed");
+        let out = run_store_query(adapter, cwd, &args, url)?;
+        if let Err(mut error) = check_command_output(&command, &out, Some(&fallback)) {
+            error.stderr = error.stderr.replace(url, &safe_url);
+            error.summary = error.summary.replace(url, &safe_url);
+            if error.kind != NixFailureKind::EvalOrBuildFailure
+                || (urls.len() == 1 && !is_missing_path_error(&error.stderr))
+            {
                 return Err(error);
+            }
+            if is_missing_path_error(&error.stderr) {
+                let missing = error
+                    .stderr
+                    .lines()
+                    .filter(|line| is_missing_path_error(line))
+                    .find_map(|line| line.split_once("/nix/store/"))
+                    .map(|(_, name)| name.split([' ', '\'', '"']).next().unwrap_or_default())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&out_path)
+                    .to_owned();
+                adapter
+                    .remote_cache_memo
+                    .borrow_mut()
+                    .recursive_missing
+                    .insert(key, missing.clone());
+                if urls.len() == 1 {
+                    return Ok(Some(missing));
+                }
             }
         } else {
             adapter
@@ -61,12 +98,8 @@ pub(crate) fn remote_caches_have_closure(
                 .borrow_mut()
                 .recursive_ok
                 .insert((url.clone(), out_path.clone()));
-            return Ok(true);
+            return Ok(None);
         }
-    }
-
-    if urls.len() <= 1 {
-        return Ok(false);
     }
 
     // Split-cache closure BFS: each store path is queried at most once per
@@ -104,12 +137,29 @@ pub(crate) fn remote_caches_have_closure(
             unresolved.retain(|path| !found.contains(path));
         }
 
-        if !unresolved.is_empty() {
-            return Ok(false);
+        if let Some(path) = unresolved.into_iter().next() {
+            return Ok(Some(path));
         }
         frontier.extend(next_refs);
     }
-    Ok(true)
+    Ok(None)
+}
+
+fn run_store_query(
+    adapter: &NixCliAdapter,
+    cwd: &Path,
+    args: &[&str],
+    url: &str,
+) -> Result<crate::shared::process::CommandOutput, NixFailure> {
+    adapter
+        .run_raw_command(cwd, args, false)
+        .map_err(|mut error| {
+            let safe = crate::policy::redacted_cache(url);
+            error.command = error.command.replace(url, &safe);
+            error.summary = error.summary.replace(url, &safe);
+            error.stderr = error.stderr.replace(url, &safe);
+            error
+        })
 }
 
 fn query_and_memoize_paths(
@@ -120,21 +170,24 @@ fn query_and_memoize_paths(
 ) -> Result<(), NixFailure> {
     let use_json_format = adapter.supports_json_format.get();
     let mut args = build_path_info_args(store_url, paths, use_json_format);
-    let mut out = adapter.run_raw_command(cwd, &args, false)?;
+    let mut out = run_store_query(adapter, cwd, &args, store_url)?;
     if !out.status.success()
         && use_json_format
         && is_unrecognised_json_format_error(&out.stderr_lossy())
     {
         adapter.supports_json_format.set(false);
         args = build_path_info_args(store_url, paths, false);
-        out = adapter.run_raw_command(cwd, &args, false)?;
+        out = run_store_query(adapter, cwd, &args, store_url)?;
     }
 
-    let command = format_command("nix", &args);
-    let fallback = format!("remote binary cache '{store_url}' query failed");
+    let display = crate::policy::redacted_cache(store_url);
+    let command = format_command("nix", &args).replace(store_url, &display);
+    let fallback = format!("remote binary cache '{display}' query failed");
     let parsed = match check_command_output(&command, &out, Some(&fallback)) {
         Ok((stdout, _)) => parse_path_info(&stdout).unwrap_or_default(),
-        Err(error) => {
+        Err(mut error) => {
+            error.stderr = error.stderr.replace(store_url, &display);
+            error.summary = error.summary.replace(store_url, &display);
             if error.kind == NixFailureKind::NetworkInconclusive {
                 return Err(error);
             }
@@ -323,15 +376,11 @@ mod tests {
         ));
         assert!(is_missing_path_error("error: narinfo not found"));
 
-        assert!(!is_missing_path_error(
-            "error: unrecognised flag '--bogus'"
-        ));
+        assert!(!is_missing_path_error("error: unrecognised flag '--bogus'"));
         assert!(!is_missing_path_error(
             "error: cannot open connection to remote store 'https://cache.invalid'"
         ));
-        assert!(!is_missing_path_error(
-            "error: invalid URI 'not-a-uri'"
-        ));
+        assert!(!is_missing_path_error("error: invalid URI 'not-a-uri'"));
         assert!(!is_missing_path_error(""));
     }
 

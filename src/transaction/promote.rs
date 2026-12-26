@@ -81,17 +81,17 @@ impl HistoryLedgerPort for BaselineOverlayHistory<'_> {
         if let Some(rec) = self.ephemeral
             && rec.target == target
             && rec.primary_input == primary
-            && rec
-                .packages
-                .get(package)
-                .is_some_and(|entry| entry.source == PackageSource::Primary)
+            && let Some(entry) = rec.packages.get(package)
+            && let Some(approved) = rec.approved_primary(entry)
         {
-            return Ok(Some(LastKnownGood {
-                locked: rec.primary_locked.clone(),
-                approved_commit: rec.commit.clone(),
-            }));
+            return Ok(Some(approved));
         }
         self.base.last_working_primary(target, primary, package)
+    }
+
+    fn primary_history_diagnostic(&self, target: &str, primary: &str, package: &str) -> String {
+        self.base
+            .primary_history_diagnostic(target, primary, package)
     }
 
     fn latest_for_target(
@@ -169,12 +169,37 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let primary_locked = flake_lock
             .root_input_locked(&policy.inputs.primary)
             .map_err(|err| BaselineError::Failed(err.to_string()))?;
-        let packages = match discover_packages(self.nix, wt.path(), target, &policy) {
-            Ok(packages) => packages,
-            Err(err) if err.aborts_resolution() => return Err(BaselineError::nix(err)),
-            Err(_) => Vec::new(),
+        let packages = if !policy.fallback.enable {
+            Vec::new()
+        } else {
+            match discover_packages(self.nix, wt.path(), target, &policy) {
+                Ok(packages) => packages,
+                Err(err) if err.aborts_resolution() => return Err(BaselineError::nix(err)),
+                Err(_) => Vec::new(),
+            }
         };
 
+        let overrides = nfu_lock.effective_overrides(&target.name);
+        for package in &packages {
+            if let Some(OverrideSource::Release { locked }) =
+                overrides.get(&package.attr).map(|entry| &entry.source)
+            {
+                let installable = target
+                    .target_type
+                    .pkg_installable(&target.attr, target.pkgs_attr.as_deref(), &package.attr)
+                    .map_err(|err| BaselineError::Fatal(err.into()))?;
+                let revision = self
+                    .nix
+                    .eval_raw(wt.path(), &format!("{installable}.passthru.nfuRevision"))
+                    .map_err(BaselineError::nix)?;
+                if Some(revision.trim()) != locked.rev() {
+                    return Err(BaselineError::Failed(format!(
+                        "release override for '{}' is not applied by nfu.lib.mkOverlay",
+                        package.attr
+                    )));
+                }
+            }
+        }
         run_full_validation(
             self.nix,
             wt.path(),
@@ -183,12 +208,12 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             verbose,
         )
         .map_err(BaselineError::nix)?;
-        let overrides = nfu_lock.effective_overrides(&target.name);
         Ok(build_history_record(
             &target.name,
             commit,
             &policy.inputs.primary,
             primary_locked,
+            &flake_lock,
             &packages,
             &overrides,
         ))
@@ -200,7 +225,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         record: &ApprovedBuildRecord,
     ) -> Result<()> {
         self.history.append(record)?;
-        self.repo.update_validated_ref(target_name, &record.commit)?;
+        self.repo
+            .update_validated_ref(target_name, &record.commit)?;
         Ok(())
     }
 
@@ -256,7 +282,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let should_update_ref = !promotion.no_commit
             && !promotion.has_unrelated_dirty
             && (should_commit
-                || self.validated_commit(&promotion.target.name)?.as_deref() != Some(base_head));
+                || self.validated_commit(&promotion.target.name)?.as_deref() != Some(base_head)
+                || self
+                    .history
+                    .latest_for_target(&promotion.target.name)?
+                    .is_none());
         let primary_locked = should_update_ref
             .then(|| {
                 promotion
@@ -291,6 +321,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 commit,
                 &promotion.eval.policy.inputs.primary,
                 primary_locked,
+                promotion.candidate_lock,
                 &promotion.eval.packages,
                 &promotion.eval.selected_overrides,
             ))?;
@@ -334,32 +365,40 @@ fn build_history_record(
     commit: &str,
     primary_input: &str,
     primary_locked: LockedSource,
+    flake_lock: &FlakeLock,
     packages: &[ManagedPackage],
     overrides: &BTreeMap<String, OverrideEntry>,
 ) -> ApprovedBuildRecord {
     let mut pkg_map = BTreeMap::new();
     for p in packages {
-        let entry = match overrides.get(&p.attr) {
-            None => PackageHistoryEntry {
-                source: PackageSource::Primary,
-                version: p.version.clone(),
-                input: Some(primary_input.to_string()),
-                rev: primary_locked.rev().map(|s| s.to_string()),
-            },
-            Some(ov) => match &ov.source {
-                OverrideSource::Input { input } => PackageHistoryEntry {
-                    source: PackageSource::Input,
-                    version: p.version.clone(),
-                    input: Some(input.clone()),
-                    rev: None,
-                },
-                OverrideSource::LastKnownGood { locked, .. } => PackageHistoryEntry {
-                    source: PackageSource::LastKnownGood,
-                    version: p.version.clone(),
-                    input: None,
-                    rev: locked.rev().map(|s| s.to_string()),
-                },
-            },
+        let (source, input, locked) = match overrides.get(&p.attr).map(|ov| &ov.source) {
+            None if !p.eval_ok => continue,
+            None => (PackageSource::Primary, primary_input, None),
+            Some(OverrideSource::Input { input }) => (
+                PackageSource::Input,
+                input.as_str(),
+                flake_lock.root_input_locked(input).ok(),
+            ),
+            Some(OverrideSource::Release { locked }) => {
+                (PackageSource::Release, primary_input, Some(locked.clone()))
+            }
+            Some(OverrideSource::LastKnownGood { locked, .. }) => (
+                PackageSource::LastKnownGood,
+                primary_input,
+                Some(locked.clone()),
+            ),
+        };
+        let entry = PackageHistoryEntry {
+            rev: if source == PackageSource::Primary {
+                primary_locked.rev()
+            } else {
+                locked.as_ref().and_then(LockedSource::rev)
+            }
+            .map(str::to_owned),
+            locked,
+            source,
+            version: p.version.clone(),
+            input: Some(input.to_string()),
         };
         pkg_map.insert(p.attr.clone(), entry);
     }

@@ -30,6 +30,8 @@ impl OverrideReason {
 pub enum OverrideSource {
     #[serde(rename = "input")]
     Input { input: String },
+    #[serde(rename = "release")]
+    Release { locked: LockedSource },
     #[serde(rename = "last-known-good")]
     LastKnownGood {
         locked: LockedSource,
@@ -46,6 +48,7 @@ impl OverrideSource {
     pub fn display_label(&self) -> String {
         match self {
             Self::Input { input } => input.clone(),
+            Self::Release { locked } => format!("release ({})", locked.short_rev()),
             Self::LastKnownGood { locked, .. } => {
                 format!("last-known-good ({})", locked.short_rev())
             }
@@ -55,6 +58,7 @@ impl OverrideSource {
     pub fn short_label(&self) -> &str {
         match self {
             Self::Input { input } => input,
+            Self::Release { .. } => "release",
             Self::LastKnownGood { .. } => "last-known-good",
         }
     }
@@ -265,6 +269,13 @@ fn validate_override_entries(
     entries: &BTreeMap<String, OverrideEntry>,
 ) -> Result<()> {
     for (name, entry) in entries {
+        if let OverrideSource::Release { locked } = &entry.source
+            && locked.rev().is_none()
+        {
+            return Err(LockfileError::Invalid(format!(
+                "nfu.lock: release override '{name}' in '{context}' requires a locked rev"
+            )));
+        }
         if let OverrideSource::Input { input } = &entry.source
             && input.trim().is_empty()
         {
@@ -317,6 +328,37 @@ mod tests {
                 .to_string()
                 .contains("foo.bar")
         );
+    }
+
+    #[test]
+    fn release_roundtrip_is_target_scoped_and_requires_both_pins() {
+        let mut raw = serde_json::json!({
+            "version": 1,
+            "targets": {"lambda":{"overrides":{"browser":{
+                "source": "release",
+                "locked":{
+                    "type":"github", "owner":"NixOS", "repo":"nixpkgs",
+                    "rev":"abc123", "narHash":"sha256-abc"
+                }
+            }}}}
+        });
+        let lock: NfuLock = raw.to_string().parse().expect("valid release");
+        assert!(lock.effective_overrides("server").is_empty());
+        assert_eq!(
+            lock.effective_overrides("lambda")["browser"]
+                .source
+                .display_label(),
+            "release (abc123)"
+        );
+        assert_eq!(lock.to_pretty_string().parse::<NfuLock>().unwrap(), lock);
+        for field in ["rev", "narHash"] {
+            let mut invalid = raw.clone();
+            invalid["targets"]["lambda"]["overrides"]["browser"]["locked"][field] =
+                serde_json::Value::Null;
+            assert!(invalid.to_string().parse::<NfuLock>().is_err());
+        }
+        raw["targets"]["lambda"]["overrides"]["browser"]["source"] = "last-known-good".into();
+        assert!(raw.to_string().parse::<NfuLock>().is_ok());
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub type Result<T> = std::result::Result<T, HistoryError>;
 #[serde(rename_all = "kebab-case")]
 pub enum PackageSource {
     Primary,
+    Release,
     Input,
     LastKnownGood,
 }
@@ -34,6 +35,8 @@ pub struct PackageHistoryEntry {
     pub input: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<LockedSource>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -54,6 +57,22 @@ pub struct LastKnownGood {
     pub approved_commit: String,
 }
 
+impl ApprovedBuildRecord {
+    /// Older last-known-good records lack a full pin. Never substitute
+    /// the global candidate revision for a missing package pin.
+    pub fn approved_primary(&self, entry: &PackageHistoryEntry) -> Option<LastKnownGood> {
+        let locked = match entry.source {
+            PackageSource::Primary => &self.primary_locked,
+            PackageSource::Release | PackageSource::LastKnownGood => entry.locked.as_ref()?,
+            PackageSource::Input => return None,
+        };
+        Some(LastKnownGood {
+            locked: locked.clone(),
+            approved_commit: self.commit.clone(),
+        })
+    }
+}
+
 /// Port used by the transaction core to read and append approved builds.
 pub trait HistoryLedgerPort {
     fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()>;
@@ -63,6 +82,9 @@ pub trait HistoryLedgerPort {
         primary: &str,
         package: &str,
     ) -> Result<Option<LastKnownGood>>;
+    fn primary_history_diagnostic(&self, _target: &str, primary: &str, _package: &str) -> String {
+        format!("no package history available for primary '{primary}'")
+    }
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>>;
 }
 

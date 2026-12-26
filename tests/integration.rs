@@ -111,6 +111,8 @@ qb_override_source() {{
   if [ ! -f "$lock_file" ]; then echo "primary"; return; fi
   if grep -q '"source": "input"' "$lock_file"; then
     echo "stable"
+  elif grep -q '"source": "release"' "$lock_file"; then
+    sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1
   elif grep -q '"source": "last-known-good"' "$lock_file"; then
     rev=$(sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1)
     echo "lkg:$rev"
@@ -181,6 +183,11 @@ case "$sub" in
         exit 0
         ;;
       metadata)
+        if echo "$*" | grep -q 'github:'; then
+          rev=$(echo "$*" | sed 's|.*/||')
+          printf '{{"locked":{{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"%s","narHash":"sha256-pin="}}}}\n' "$rev"
+          exit 0
+        fi
         printf '{{"path":"."}}\n'
         exit 0
         ;;
@@ -190,6 +197,16 @@ case "$sub" in
     all_args="$*"
     if echo "$all_args" | grep -q ".#homeConfigurations" && echo "$all_args" | grep -q "builtins.attrNames"; then
       printf '["erik@generic","erik@lambda"]\n'
+      exit 0
+    fi
+    if echo "$all_args" | grep -q 'passthru.nfuRevision'; then
+      if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
+      pinned="$(qb_override_source)"
+      echo "${{pinned#lkg:}}"
+      exit 0
+    fi
+    if echo "$all_args" | grep -q 'qutebrowser.version'; then
+      echo 3.6.0
       exit 0
     fi
     if echo "$all_args" | grep -q ".outPath"; then
@@ -240,6 +257,14 @@ case "$sub" in
     ;;
   path-info)
     all_args="$*"
+    if [ -f "$STATE_DIR/archive" ]; then
+      echo "$*" >> "$STATE_DIR/queries"
+      if [ -f "$STATE_DIR/inconclusive" ]; then echo "error: failed to connect" >&2; exit 1; fi
+      if echo "$*" | grep -q 'bbbbbbbbbbbb'; then
+        echo "error: path '/nix/store/python3.14-pykeepass-4.2.0' is not valid" >&2
+        exit 1
+      fi
+    fi
     if echo "$all_args" | grep -q -- "--recursive"; then
       # Simulate split closure: neither cache alone has the full recursive closure for rev-SPLIT:primary.
       if echo "$all_args" | grep -q "out-rev-SPLIT-primary-qutebrowser"; then
@@ -306,6 +331,14 @@ case "$sub" in
         exit 0
       fi
     else
+      if [ -f "$STATE_DIR/otp-test" ]; then
+        echo "error: Cannot build '/nix/store/abc-python3.14-pykeepass-4.2.0.drv'." >&2
+        echo "       > FAILED tests/test_otp.py::test_decode_secret" >&2
+        echo "       > E ValueError: OTP secret must be at least 80 bits after decoding" >&2
+        echo "error: Cannot build '/nix/store/def-qutebrowser-3.7.0.drv'." >&2
+        echo "error: Cannot build '/nix/store/xyz-nixos-system-lambda.drv'." >&2
+        exit 1
+      fi
       # Actual full or package build
       rule_key="$rev:$src"
       rule="$(read_flag "build-$rule_key" "ok")"
@@ -1529,7 +1562,11 @@ fn init_discovers_opaque_home_configurations_and_quotes_recovery_commands() {
         .mode()
         & 0o777;
     assert_eq!(mode_toml, mode_lock);
-    assert_ne!(mode_toml & 0o044, 0, "expected readable mode, got {mode_toml:o}");
+    assert_ne!(
+        mode_toml & 0o044,
+        0,
+        "expected readable mode, got {mode_toml:o}"
+    );
 
     // Verify rollback --to-validated shell-quotes quoted Nix attributes.
     let head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
@@ -1634,4 +1671,191 @@ fn successful_update_clears_stale_failure_diagnostic_and_rollback_recovers_delet
         String::from_utf8_lossy(&rb.stderr)
     );
     assert_eq!(h.read_flake_lock(), expected);
+}
+
+fn archive_fixture() -> TestHarness {
+    let h = TestHarness::new("archive");
+    let config = h.repo_dir.join("nfu.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let start = original.find("prefer_binary_cache").unwrap();
+    let end = original.find("[packages]").unwrap();
+    fs::write(
+        &config,
+        format!(
+            r#"{}order = ["primary", "cache:https://cache.nixos.org", "last_known_good"]
+
+{}"#,
+            &original[..start],
+            &original[end..]
+        ),
+    )
+    .unwrap();
+    h.git(&["commit", "-am", "test: opt into archived releases"]);
+    let curl = h.bin_dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+for url do :; done
+case "$url" in
+  *bbbbbbbbbbbb/git-revision) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+  *cccccccccccc/git-revision) echo cccccccccccccccccccccccccccccccccccccccc ;;
+  *aaaaaaaaaaaa/git-revision) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
+  *list-type=2*)
+    echo '<ListBucketResult><IsTruncated>false</IsTruncated>
+    <CommonPrefixes><Prefix>nixos/unstable/nixos-26.11pre103.aaaaaaaaaaaa/</Prefix></CommonPrefixes>
+    <CommonPrefixes><Prefix>nixos/unstable/nixos-26.11pre101.cccccccccccc/</Prefix></CommonPrefixes>
+    <CommonPrefixes><Prefix>nixos/unstable/nixos-26.11pre102.bbbbbbbbbbbb/</Prefix></CommonPrefixes></ListBucketResult>' ;;
+  *) echo "unexpected archive URL $url" >&2; exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let rev = "a".repeat(40);
+    let mut candidate: serde_json::Value =
+        serde_json::from_str(&make_flake_lock(&rev, "sha256-new=", "other-A")).unwrap();
+    candidate["nodes"]["nixpkgs_3"]["original"] = serde_json::json!({"type":"github","owner":"NixOS","repo":"nixpkgs","ref":"nixos-unstable"});
+    h.set_state(
+        "next-flake.lock",
+        &serde_json::to_string_pretty(&candidate).unwrap(),
+    );
+    h.set_state("archive", "1");
+    h.set_state(&format!("rule-{rev}:primary"), "cache-miss");
+    h
+}
+
+#[test]
+fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
+    let h = archive_fixture();
+    let before = h.read_flake_lock();
+    let preview = h.run_nfu(&["plan", "-v"]);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert_eq!(before, h.read_flake_lock());
+    assert!(h.validated_ref().is_none());
+    let diagnostics = String::from_utf8_lossy(&preview.stderr);
+    assert!(
+        diagnostics.contains("python3.14-pykeepass"),
+        "{diagnostics}"
+    );
+    let queries = fs::read_to_string(h.state_dir.join("queries")).unwrap();
+    assert_eq!(queries.lines().count(), 2);
+    assert!(queries.lines().next().unwrap().contains("bbbbbbbbbbbb"));
+    let update = h.run_nfu(&["update"]);
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    let lock = h.read_nfu_lock();
+    assert!(
+        lock.contains(r#""source": "release""#) && lock.contains(&"c".repeat(40)),
+        "{lock}"
+    );
+    let path = h.repo_dir.join("nfu.toml");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)
+            .unwrap()
+            .replace(r#""cache:https://cache.nixos.org", "#, ""),
+    )
+    .unwrap();
+    h.git(&["commit", "-am", "test: only local history"]);
+    h.set_next_flake_lock("rev-D", "sha256-d=", "other-D");
+    h.set_state("rule-rev-D:primary", "cache-miss");
+    let later = h.run_nfu(&["update"]);
+    assert!(
+        later.status.success(),
+        "{}",
+        String::from_utf8_lossy(&later.stderr)
+    );
+    let reused = h.read_nfu_lock();
+    assert!(
+        reused.contains("last-known-good") && reused.contains(&"c".repeat(40)),
+        "{reused}"
+    );
+}
+
+#[test]
+fn inconclusive_release_queries_and_unused_overlay_abort_promotion() {
+    let h = archive_fixture();
+    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+    for flag in ["inconclusive", "ignore-overlay"] {
+        h.set_state(flag, "1");
+        let out = h.run_nfu(&["update"]);
+        assert!(!out.status.success(), "{flag}");
+        assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+        h.clear_state(flag);
+    }
+}
+
+#[test]
+fn combined_build_failure_reports_original_test_and_keeps_approval() {
+    let h = archive_fixture();
+    let initial = h.run_nfu(&["update"]);
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let baseline = (h.read_flake_lock(), h.read_nfu_lock(), h.validated_ref());
+    let ledger = h.repo_dir.join(".git/nfu/history.jsonl");
+    let before = fs::read(&ledger).unwrap();
+    h.set_state("otp-test", "1");
+    let result = h.run_nfu(&["update"]);
+    assert!(!result.status.success());
+    let summary = String::from_utf8_lossy(&result.stderr);
+    for term in [
+        "test_decode_secret",
+        "80 bits after decoding",
+        "python3.14-pykeepass",
+        "qutebrowser",
+        "system-lambda",
+    ] {
+        assert!(summary.contains(term), "{summary}");
+    }
+    let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
+    assert!(log.contains("Command:") && log.contains("test_decode_secret"));
+    assert_eq!(
+        baseline,
+        (h.read_flake_lock(), h.read_nfu_lock(), h.validated_ref())
+    );
+    assert_eq!(before, fs::read(&ledger).unwrap());
+}
+
+#[test]
+fn healthy_candidate_clears_release_without_querying_the_index() {
+    let h = archive_fixture();
+    let first = h.run_nfu(&["update"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(h.read_nfu_lock().contains("release"));
+    let curl = h.bin_dir.join("curl");
+    fs::write(curl, "#!/bin/sh\nexit 1\n").unwrap();
+    h.clear_state(&format!("rule-{}:primary", "a".repeat(40)));
+    let second = h.run_nfu(&["update"]);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+}
+
+#[test]
+fn release_no_commit_writes_the_pin_without_recording_approval() {
+    let h = archive_fixture();
+    let before = h.git(&["rev-parse", "HEAD"]);
+    let result = h.run_nfu(&["update", "--no-commit"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(h.read_nfu_lock().contains("release"));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]), before);
+    assert!(h.validated_ref().is_none());
+    assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
 }

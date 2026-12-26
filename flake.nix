@@ -77,6 +77,7 @@
             rustc
             rustfmt
             clippy
+            curl
             git
             nixfmt
           ];

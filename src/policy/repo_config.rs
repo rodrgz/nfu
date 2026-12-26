@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::effective_policy::EffectivePolicy;
-use super::{PolicyError, Result};
+use super::{FallbackStep, PolicyError, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -89,6 +89,7 @@ impl Default for InputsConfig {
 
 #[derive(Debug, Clone)]
 pub struct FallbackConfig {
+    pub order: Option<Vec<FallbackStep>>,
     pub enable: bool,
     pub prefer_binary_cache: bool,
     pub prefer_secondary_over_last_known_good: bool,
@@ -102,6 +103,7 @@ impl Default for FallbackConfig {
     fn default() -> Self {
         Self {
             enable: true,
+            order: None,
             prefer_binary_cache: true,
             prefer_secondary_over_last_known_good: false,
             allow_secondary: true,
@@ -109,6 +111,28 @@ impl Default for FallbackConfig {
             remote_cache_check: false,
             remote_caches: Vec::new(),
         }
+    }
+}
+
+impl FallbackConfig {
+    pub fn steps(&self) -> Vec<FallbackStep> {
+        use FallbackStep::*;
+        if !self.enable {
+            return vec![Primary];
+        }
+        let mut steps = self.order.clone().unwrap_or_else(|| {
+            if self.prefer_secondary_over_last_known_good {
+                vec![Primary, Secondary, LastKnownGood]
+            } else {
+                vec![Primary, LastKnownGood, Secondary]
+            }
+        });
+        steps.retain(|step| match step {
+            Secondary => self.allow_secondary,
+            LastKnownGood => self.allow_last_known_good,
+            _ => true,
+        });
+        steps
     }
 }
 
@@ -148,6 +172,7 @@ pub struct TargetConfig {
 
 #[derive(Debug, Clone)]
 pub struct RepoConfig {
+    pub(super) explicit: Vec<&'static str>,
     pub lock_file: String,
     pub build_command: Option<Vec<String>>,
     pub inputs: InputsConfig,
@@ -196,6 +221,7 @@ struct RawTomlInputs {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawFallback {
+    order: Option<Vec<String>>,
     enable: Option<bool>,
     #[serde(alias = "preferBinaryCache")]
     prefer_binary_cache: Option<bool>,
@@ -212,28 +238,72 @@ pub(super) struct RawFallback {
 }
 
 impl RawFallback {
-    pub(super) fn apply_to(self, target: &mut FallbackConfig) {
-        if let Some(value) = self.enable {
-            target.enable = value;
+    pub(super) fn apply_to(
+        self,
+        target: &mut FallbackConfig,
+        source: &str,
+        explicit: &mut Vec<&'static str>,
+    ) -> Result<()> {
+        let legacy = [
+            ("prefer_binary_cache", self.prefer_binary_cache.is_some()),
+            (
+                "prefer_secondary_over_last_known_good",
+                self.prefer_secondary_over_last_known_good.is_some(),
+            ),
+            ("allow_secondary", self.allow_secondary.is_some()),
+            (
+                "allow_last_known_good",
+                self.allow_last_known_good.is_some(),
+            ),
+            ("remote_cache_check", self.remote_cache_check.is_some()),
+            ("remote_caches", self.remote_caches.is_some()),
+        ];
+        let conflicts: Vec<_> = legacy
+            .into_iter()
+            .filter_map(|(key, present)| present.then_some(key))
+            .collect();
+        if let Some(order) = self.order {
+            if !conflicts.is_empty() {
+                return Err(PolicyError::Invalid(format!(
+                    "{source}.order conflicts with legacy options: {}. Remove these keys to migrate: order uses build to permit compilation and cache:<url> to search previous releases. Omit order to keep current-revision remote checks.",
+                    conflicts.join(", ")
+                )));
+            }
+            target.order = Some(super::order::parse_order(order, source)?);
+            explicit.push("order");
         }
-        if let Some(value) = self.prefer_binary_cache {
-            target.prefer_binary_cache = value;
+        if let Some(enable) = self.enable {
+            target.enable = enable;
+            explicit.push("enable");
         }
-        if let Some(value) = self.prefer_secondary_over_last_known_good {
-            target.prefer_secondary_over_last_known_good = value;
+        // An ordered policy never inherits legacy probes or build permissions.
+        // An explicit veto at either level still applies.
+        if target.order.is_some() {
+            target.prefer_binary_cache = true;
+            target.prefer_secondary_over_last_known_good = false;
+            target.remote_cache_check = false;
+            target.remote_caches.clear();
+            target.allow_secondary &= self.allow_secondary.unwrap_or(true);
+            target.allow_last_known_good &= self.allow_last_known_good.unwrap_or(true);
+        } else {
+            target.prefer_binary_cache = self
+                .prefer_binary_cache
+                .unwrap_or(target.prefer_binary_cache);
+            target.prefer_secondary_over_last_known_good = self
+                .prefer_secondary_over_last_known_good
+                .unwrap_or(target.prefer_secondary_over_last_known_good);
+            target.allow_secondary = self.allow_secondary.unwrap_or(target.allow_secondary);
+            target.allow_last_known_good = self
+                .allow_last_known_good
+                .unwrap_or(target.allow_last_known_good);
+            target.remote_cache_check =
+                self.remote_cache_check.unwrap_or(target.remote_cache_check);
+            if let Some(caches) = self.remote_caches {
+                target.remote_caches = caches;
+            }
         }
-        if let Some(value) = self.allow_secondary {
-            target.allow_secondary = value;
-        }
-        if let Some(value) = self.allow_last_known_good {
-            target.allow_last_known_good = value;
-        }
-        if let Some(value) = self.remote_cache_check {
-            target.remote_cache_check = value;
-        }
-        if let Some(value) = self.remote_caches {
-            target.remote_caches = value;
-        }
+        explicit.extend(conflicts);
+        Ok(())
     }
 }
 
@@ -247,17 +317,21 @@ pub(super) struct RawPackages {
 }
 
 impl RawPackages {
-    pub(super) fn apply_to(self, target: &mut PackagesConfig) {
+    pub(super) fn apply_to(self, target: &mut PackagesConfig, explicit: &mut Vec<&'static str>) {
         if let Some(mode) = self.mode {
+            explicit.push("packages.mode");
             target.mode = mode;
         }
         if let Some(include) = self.include {
+            explicit.push("packages.include");
             target.include = include;
         }
         if let Some(exclude) = self.exclude {
+            explicit.push("packages.exclude");
             target.exclude = exclude;
         }
         if let Some(policy) = self.policy {
+            explicit.push("packages.policy");
             target.policy = policy;
         }
     }
@@ -343,6 +417,10 @@ impl RepoConfig {
         }
 
         let lock_file = validate_lock_file(parsed.lock_file.as_deref().unwrap_or("nfu.lock"))?;
+        let mut explicit = Vec::new();
+        if parsed.build_command.is_some() {
+            explicit.push("build_command");
+        }
         let build_command = match parsed.build_command {
             None => None,
             Some(command) => command.into_argv("nfu.toml: build_command")?,
@@ -355,9 +433,11 @@ impl RepoConfig {
                     "nfu.toml: inputs.primary cannot be empty".to_string(),
                 ));
             }
+            explicit.push("inputs.primary");
             inputs.primary = primary;
         }
         if let Some(secondary) = parsed.inputs.secondary {
+            explicit.push("inputs.secondary");
             inputs.secondary = if secondary.is_empty() {
                 None
             } else {
@@ -366,10 +446,12 @@ impl RepoConfig {
         }
 
         let mut fallback = FallbackConfig::default();
-        parsed.fallback.apply_to(&mut fallback);
+        parsed
+            .fallback
+            .apply_to(&mut fallback, "nfu.toml: fallback", &mut explicit)?;
 
         let mut packages = PackagesConfig::default();
-        parsed.packages.apply_to(&mut packages);
+        parsed.packages.apply_to(&mut packages, &mut explicit);
 
         let raw_targets = parsed.targets.ok_or_else(|| {
             PolicyError::Invalid("nfu.toml: missing [targets.<name>] section".to_string())
@@ -399,6 +481,7 @@ impl RepoConfig {
         }
 
         Ok(Self {
+            explicit,
             lock_file,
             build_command,
             inputs,
@@ -439,6 +522,8 @@ impl RepoConfig {
     pub fn fallback_policy(&self) -> EffectivePolicy {
         EffectivePolicy {
             from_nix_module: false,
+            merged_discovery: false,
+            diagnostics: self.diagnostics(&[], &self.inputs, &self.fallback),
             build_command: self.build_command.clone(),
             inputs: self.inputs.clone(),
             fallback: self.fallback.clone(),

@@ -82,7 +82,10 @@ impl NixToolchainPort for TestNix {
         }
     }
 
-    fn eval_raw(&self, _: &Path, _: &str) -> Result<String, NixFailure> {
+    fn eval_raw(&self, _: &Path, attr: &str) -> Result<String, NixFailure> {
+        if attr.ends_with(".passthru.nfuRevision") {
+            return Ok("known-good".into());
+        }
         match self.raw_failure {
             Some(kind) => Err(failure(kind)),
             None => Ok(DRV.to_string()),
@@ -101,17 +104,18 @@ impl NixToolchainPort for TestNix {
         vec!["https://cache.nixos.org".to_string()]
     }
 
-    fn remote_caches_have_closure(
+    fn missing_remote_path(
         &self,
         _: &Path,
         _: &str,
         _: &[String],
-    ) -> Result<bool, NixFailure> {
-        Ok(self
+    ) -> Result<Option<String>, NixFailure> {
+        let present = self
             .remote
             .borrow_mut()
             .pop_front()
-            .expect("unexpected remote cache query"))
+            .expect("unexpected remote cache query");
+        Ok((!present).then(|| "missing".to_string()))
     }
 
     fn build_no_link(
@@ -632,4 +636,41 @@ fn batch_network_and_interrupted_abort_without_fallback() {
         assert_eq!(nix.dry_run_calls.get(), 1);
         assert!(nix.dry_runs.borrow().is_empty());
     }
+}
+
+#[test]
+fn ordered_build_stops_at_its_position_and_primary_only_rejects_misses() {
+    use crate::policy::FallbackStep::*;
+    for (order, passed) in [
+        (vec![Primary], false),
+        (vec![Primary, Build, LastKnownGood], true),
+    ] {
+        let mut cfg = config(false);
+        cfg.fallback.order = Some(order);
+        let nix = TestNix {
+            dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss(), cache_miss()])),
+            ..Default::default()
+        };
+        let history = TestHistory::default();
+        let report = evaluate_with_config(&nix, &history, cfg, &mut Vec::new());
+        assert_eq!(report.is_ok(), passed);
+        if let Ok(report) = report {
+            assert_eq!(report.planned_local_builds, ["firefox"]);
+            assert!(report.selected_overrides.is_empty());
+        }
+        assert_eq!(history.lookups.get(), 0);
+    }
+}
+
+#[test]
+fn disabled_resolution_goes_directly_to_system_validation() {
+    let mut cfg = config(true);
+    cfg.fallback.enable = false;
+    let nix = TestNix {
+        discovery_failure: Some(NixFailureKind::NetworkInconclusive),
+        ..Default::default()
+    };
+    let eval = evaluate_with_config(&nix, &TestHistory::default(), cfg, &mut Vec::new()).unwrap();
+    assert!(eval.selected_overrides.is_empty());
+    assert_eq!(nix.dry_run_calls.get(), 0);
 }

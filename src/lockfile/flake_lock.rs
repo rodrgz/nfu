@@ -151,17 +151,23 @@ impl FlakeLock {
         resolve_input_ref(nodes, reference)
     }
 
+    pub(crate) fn root_input_node(&self, input_name: &str) -> Result<&Value> {
+        let name = self.resolve_root_input_node(input_name)?;
+        self.raw["nodes"].get(&name).ok_or_else(|| {
+            LockfileError::Invalid(format!(
+                "flake.lock: missing node '{name}' for input '{input_name}'"
+            ))
+        })
+    }
+
     pub fn root_input_locked(&self, input_name: &str) -> Result<LockedSource> {
-        let node_name = self.resolve_root_input_node(input_name)?;
         let locked = self
-            .raw
-            .get("nodes")
-            .and_then(|value| value.get(&node_name))
-            .and_then(|value| value.get("locked"))
+            .root_input_node(input_name)?
+            .get("locked")
             .ok_or_else(|| {
                 LockfileError::Invalid(format!(
-                    "flake.lock: node '{}' for input '{}' has no 'locked' section",
-                    node_name, input_name
+                    "flake.lock: input '{}' has no 'locked' section",
+                    input_name
                 ))
             })?;
         LockedSource::from_json(locked)

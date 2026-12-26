@@ -2,6 +2,7 @@
   lib,
   rustPlatform,
   makeWrapper,
+  curl,
   git,
   nix,
 }:
@@ -36,7 +37,12 @@ rustPlatform.buildRustPackage {
 
   postInstall = ''
     wrapProgram "$out/bin/nfu" \
-      --prefix PATH : ${lib.makeBinPath [ git ]} \
+      --prefix PATH : ${
+        lib.makeBinPath [
+          git
+          curl
+        ]
+      } \
       --suffix PATH : ${lib.makeBinPath [ nix ]}
   '';
 

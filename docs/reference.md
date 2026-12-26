@@ -18,18 +18,51 @@ For `--mode explicit`, fill `packages.include` before planning. For a custom bui
 
 ### Inputs and fallback order
 
-Assign the roles using the input names in your flake. For example, to try `rolling`, then `release`, then the last validated revision of `rolling`, use:
+Use the root input names in your flake. The following policy tries the candidate, earlier publications of its channel, validated local history, then a second input.
 
 ```toml
 [inputs]
-primary = "rolling"
-secondary = "release"
+primary = "nixpkgs"
+secondary = "nixpkgs-stable"
 
 [fallback]
-prefer_secondary_over_last_known_good = true
+enable = true
+order = ["primary", "cache:https://cache.nixos.org", "last_known_good", "secondary"]
 ```
 
-To use the same order in a Nix module, set `programs.nfu.fallback.preferSecondaryOverLastKnownGood = true;`. The primary input always comes first. `nfu` skips disabled or unavailable fallbacks.
+In a module, use the same strings in `programs.nfu.fallback.order`. Each package starts at the beginning. Omitting a step disables it. The list must start with `primary` and contain no duplicates. Use `["primary"]` to require the candidate to pass the package probes. With `enable = false`, the target goes directly to full validation and Nix can build locally.
+
+| Step | Selection rule |
+| --- | --- |
+| `primary` | Evaluate the candidate and query the Nix build plan. Significant local builds require permission. |
+| `cache:<url>` | Try up to ten earlier publications, newest first. Require the checked output and its entire runtime closure on this HTTP(S) cache, even if already installed. Different caches can occupy different positions. |
+| `build` | Try a local build of the candidate here. For example, put it after the cache and before history. |
+| `last_known_good` | Probe the last approved primary revision for this target, input and attribute against the new configuration. |
+| `secondary` | Probe the named secondary input when configured. |
+
+A package policy with `allow_local_build = true` permits an immediate primary build. With an explicit order, history and secondary must pass the binary check. The legacy configuration applies the per-package permission to all three inputs. The archive always requires a binary closure. The cache URL selects a store for inspection. Nix still uses your own substituters and trust settings during validation. A publication can exist while its package or a dependency is missing. If a query is inconclusive, the transaction stops.
+
+The channel comes from the original reference and resolved GitHub source for NixOS/nixpkgs in the candidate lock. The CLI reads the public nix-releases S3 index using curl, verifies full revisions and asks Nix for their fixed sources. It shares listing pages and pins across probes. Forks, ambiguous channels and candidates absent from the archive skip this step. Use `-v` to see policy sources, revisions, rejected attempts and listing costs. The lookup uses no Git history walk and needs no npc installation.
+
+Apply the overlay to the same package set the target exposes, including when setting `applyOverlay = false`. The CLI checks the pinned revision on the selected package. Commit both locks. Lock format 1 accepts `source = "release"`. Upgrade both the CLI and the Nix library together. Older readers reject this source. The overlay uses the stored revision and narHash directly, so another checkout can build without the CLI, the release index or local history.
+
+### Migrating fallback settings
+
+Without an explicit order, the existing primary, history and optional secondary policy applies. Publication search is opt-in. Replace the legacy keys in the same configuration source together.
+
+- Replace `prefer_secondary_over_last_known_good` with the desired list order. Omit a disabled step in place of `allow_secondary` or `allow_last_known_good`.
+- Replace `prefer_binary_cache = false` with an explicit `build` position to permit a primary build after a miss.
+- `remote_cache_check` and `remote_caches` verify known candidates. Keep that configuration for the previous behavior. A `cache:<url>` step searches earlier revisions after the primary fails.
+
+Version 2 of the module specification exports only explicitly defined options. An explicit empty list or null clears an inherited value where the option permits it. With version 1 modules the CLI treats values equal to module defaults as omitted, since their origin is unavailable.
+
+Explicit module values take priority over TOML, followed by defaults. A module list replaces the entire TOML list. Neither source can re-enable fallback or alternatives vetoed by the other source. A declared secondary input alone cannot add a step to an explicit list.
+
+### Validation and recovery
+
+`plan` probes the candidate in a temporary worktree and reports permitted local builds without recording approval. `update` and `retry` run configured checks and build the full target with all selected overrides before promotion. A failed combined build ends the attempt. Inspect the command and complete diagnostic in `.git/nfu/last-failure.log`. Activation is manual.
+
+`refs/nfu/validated/<target>` records the approved commit. The per-package ledger in `.git/nfu/history.jsonl` records the source actually used, including an earlier primary release. A secondary success preserves the preceding primary approval. Validation covers the target build, which can use cached binaries. It requires neither activation nor launching the application. With no validated ref, the CLI first tries HEAD. Missing history still allows archive search. `--no-commit` writes locks without advancing approval. Use `rollback --all` to restore the previous lock pair or `rollback --to-validated` to print recovery commands.
 
 ### Overlays and multiple hosts
 
@@ -68,13 +101,7 @@ Configure `programs.nfu` in a module at the repository root. Adjust the lock pat
 
     fallback = {
       enable = true;
-      preferBinaryCache = true;
-      preferSecondaryOverLastKnownGood = false;
-      allowSecondary = true;
-      allowLastKnownGood = true;
-      # Optional: require transitive closure on remote caches (defaults to Nix's configured substituters)
-      # remoteCacheCheck = true;
-      # remoteCaches = [ "https://cache.nixos.org" "https://your-cache.cachix.org" ];
+      order = [ "primary" "cache:https://cache.nixos.org" "last_known_good" "secondary" ];
     };
 
     # Option A: explicit package list
@@ -116,12 +143,7 @@ checks = true
 
 [fallback]
 enable = true
-prefer_binary_cache = true
-prefer_secondary_over_last_known_good = false
-allow_secondary = true
-allow_last_known_good = true
-remote_cache_check = false
-remote_caches = []
+order = ["primary", "last_known_good", "secondary"]
 
 [packages]
 mode = "auto"

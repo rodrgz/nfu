@@ -2,6 +2,7 @@ nfuPackages:
 {
   lib,
   config,
+  options,
   pkgs,
   ...
 }@args:
@@ -12,6 +13,11 @@ let
     types
     ;
   cfg = config.programs.nfu;
+  opts = options.programs.nfu;
+  # Option defaults have priority 1500. Keep explicit definitions even
+  # when their value equals the default (including null and empty lists).
+  explicit = opt: opt.highestPrio < 1500;
+  specified = group: lib.mapAttrs (_: opt: opt.value) (lib.filterAttrs (_: explicit) group);
   discoveryLib = import ../lib/discovery.nix;
   moduleInputs = args.inputs or { };
 
@@ -85,6 +91,16 @@ in
     };
 
     fallback = {
+      order = mkOption {
+        type = types.nullOr (types.listOf types.str);
+        default = null;
+        description = ''
+          Ordered package attempts starting with primary. Subsequent entries
+          may be cache:<url>, last_known_good, secondary or build.
+          Leave null to inherit the TOML order or use legacy settings.
+        '';
+      };
+
       enable = mkOption {
         type = types.bool;
         default = true;
@@ -185,30 +201,13 @@ in
   config = lib.mkIf cfg.enable {
     programs.nfu._internal = {
       spec = {
-        version = 1;
+        version = 2;
         enable = cfg.enable;
-        buildCommand = cfg.buildCommand;
-        inputs = {
-          inherit (cfg.inputs) primary secondary;
-        };
-        fallback = {
-          inherit (cfg.fallback)
-            enable
-            preferBinaryCache
-            preferSecondaryOverLastKnownGood
-            allowSecondary
-            allowLastKnownGood
-            remoteCacheCheck
-            remoteCaches
-            ;
-        };
-        packages = {
-          inherit (cfg.packages) mode include exclude;
-          policy = lib.mapAttrs (_: p: {
-            inherit (p) allowLocalBuild checkAttr;
-          }) cfg.packages.policy;
-        };
-      };
+        inputs = specified opts.inputs;
+        fallback = specified opts.fallback;
+        packages = specified opts.packages;
+      }
+      // lib.optionalAttrs (explicit opts.buildCommand) { inherit (cfg) buildCommand; };
 
       discover =
         target:

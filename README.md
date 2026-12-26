@@ -2,7 +2,14 @@
 
 **Transactional Nix flake updates with binary-cache checks, per-package fallbacks, and automatic override cleanup.**
 
-Every update starts from the original package in your primary `nixpkgs` channel inside an isolated `git worktree`. If an independent application fails evaluation, misses the binary cache (when local builds are not permitted), or fails to build, `nfu` tries the last validated primary `nixpkgs` revision for that package first, then the secondary input if configured. As soon as the primary package works again on a future update, `nfu` removes the override automatically.
+Each update starts with the new primary revision in an isolated Git worktree. When a package needs a local build, you can ask `nfu` to look for an earlier publication with all runtime dependencies available remotely, even on the first update. Add this table to `nfu.toml` to try the archive before local history and skip the secondary input.
+
+```toml
+[fallback]
+order = ["primary", "cache:https://cache.nixos.org", "last_known_good"]
+```
+
+The search checks up to ten earlier publications of the same official channel. It runs only when you include a cache step. A successful update records the selected source in `nfu.lock`. When the primary recovers, the next validated update removes the override. See [fallback order and migration](docs/reference.md#inputs-and-fallback-order).
 
 ## Guarantees
 

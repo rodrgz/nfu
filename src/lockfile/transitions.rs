@@ -148,7 +148,11 @@ mod tests {
             ),
             (
                 "kept-detail".to_string(),
-                entry(stable.clone(), OverrideReason::BuildFailure, "still failing"),
+                entry(
+                    stable.clone(),
+                    OverrideReason::BuildFailure,
+                    "still failing",
+                ),
             ),
             (
                 "opened-default".to_string(),

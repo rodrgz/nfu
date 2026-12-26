@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::lockfile::OverrideReason;
-use crate::policy::{EffectivePolicy, ManagedPackage, PackageMode, RepoConfig, TargetConfig};
+use crate::policy::{
+    EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, RepoConfig, TargetConfig,
+};
 
 use super::{
     EvalDiag, EvalFailureKind, NixFailure, NixFailureKind, NixToolchainPort, RunEvent,
@@ -34,10 +36,17 @@ impl ProbeContext<'_> {
         installable: &str,
         pkg: &ManagedPackage,
         source_label: &str,
+        step: &FallbackStep,
+        prior_plan: Option<Result<super::DryRunPlan, NixFailure>>,
     ) -> Result<ProbeOutcome, EvalDiag> {
-        let dry_res = self
-            .nix
-            .dry_run_installables(self.wt_path, &[installable.to_string()]);
+        let cache = match step {
+            FallbackStep::Cache(url) => Some(url.as_str()),
+            _ => None,
+        };
+        let dry_res = prior_plan.unwrap_or_else(|| {
+            self.nix
+                .dry_run_installables(self.wt_path, &[installable.to_string()])
+        });
         let plan = match dry_res {
             Ok(p) => p,
             Err(e) if e.aborts_resolution() => {
@@ -49,6 +58,14 @@ impl ProbeContext<'_> {
                     ),
                     "",
                     EvalFailureKind::Other,
+                ));
+            }
+            Err(e) if e.stderr.contains("syntax error,") || e.stderr.contains("The option `") => {
+                return Err(EvalDiag::from_nix(
+                    e,
+                    "network error evaluating package",
+                    "local module error during package evaluation",
+                    EvalFailureKind::LocalModule,
                 ));
             }
             Err(e) => {
@@ -63,38 +80,42 @@ impl ProbeContext<'_> {
         let non_trivial_builds = self.nix.filter_non_trivial_drvs(&plan.will_be_built);
 
         if non_trivial_builds.is_empty() {
-            if self.policy.fallback.remote_cache_check {
-                let caches = if self.policy.fallback.remote_caches.is_empty() {
+            if cache.is_some() || self.policy.fallback.remote_cache_check {
+                let caches = if let Some(url) = cache {
+                    vec![url.to_string()]
+                } else if self.policy.fallback.remote_caches.is_empty() {
                     self.nix.configured_substituters(self.wt_path)
                 } else {
                     self.policy.fallback.remote_caches.clone()
                 };
+                let display = caches
+                    .iter()
+                    .map(|url| crate::policy::redacted_cache(url))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 match self
                     .nix
-                    .remote_caches_have_closure(self.wt_path, installable, &caches)
+                    .missing_remote_path(self.wt_path, installable, &caches)
                 {
-                    Ok(true) => return Ok(ProbeOutcome::Passed),
-                    Ok(false) => {
+                    Ok(None) => return Ok(ProbeOutcome::Passed),
+                    Ok(Some(missing)) => {
                         return Ok(ProbeOutcome::Failed {
                             reason: OverrideReason::CacheMiss,
                             detail: format!(
-                                "{} missing transitive closure on remote caches ({})",
-                                source_label,
-                                caches.join(", ")
+                                "{} missing transitive closure on remote caches ({}): {missing}",
+                                source_label, display
                             ),
                             log: format!(
-                                "Remote cache check failed for {} ({}) across [{}]\n",
-                                installable,
-                                source_label,
-                                caches.join(", ")
+                                "Remote cache check failed for {} ({}) across [{}]: {missing}\n",
+                                installable, source_label, display
                             ),
                         });
                     }
-                    Err(e) if e.aborts_resolution() => {
+                    Err(e) if cache.is_some() || e.aborts_resolution() => {
                         return Err(EvalDiag::from_nix(
                             e,
                             &format!("network error checking remote cache for '{}'", pkg.attr),
-                            "",
+                            "inconclusive remote cache query",
                             EvalFailureKind::Other,
                         ));
                     }
@@ -114,7 +135,17 @@ impl ProbeContext<'_> {
         }
 
         // Non-trivial derivations need to be built locally.
-        let must_have_binary = self.policy.fallback.prefer_binary_cache && !pkg.allow_local_build;
+        let must_have_binary = match step {
+            FallbackStep::Cache(_) => true,
+            FallbackStep::Build => false,
+            FallbackStep::Primary => {
+                self.policy.fallback.prefer_binary_cache && !pkg.allow_local_build
+            }
+            FallbackStep::Secondary | FallbackStep::LastKnownGood => {
+                self.policy.fallback.order.is_some()
+                    || (self.policy.fallback.prefer_binary_cache && !pkg.allow_local_build)
+            }
+        };
         if must_have_binary {
             let drvs = drv_short_names(&non_trivial_builds, 4);
             return Ok(ProbeOutcome::Failed {
@@ -135,7 +166,7 @@ impl ProbeContext<'_> {
         // Local build is permitted: actually build it with --no-link to prove it succeeds!
         if self.verbose {
             self.observer.emit(RunEvent::Verbose(&format!(
-                "Building '{}' ({}) locally (allowLocalBuild = true)...",
+                "Building '{}' ({}) locally...",
                 pkg.attr, source_label
             )));
         }
@@ -173,7 +204,7 @@ pub(crate) fn resolve_effective_policy(
                 kind: NixFailureKind::EvalOrBuildFailure,
                 command: "parse programs.nfu._internal.spec".to_string(),
                 exit_code: Some(0),
-                stdout: spec_json.to_string(),
+                stdout: String::new(),
                 stderr: msg.clone(),
                 summary: msg,
             }
@@ -189,7 +220,10 @@ pub(crate) fn discover_packages(
     target: &TargetConfig,
     policy: &EffectivePolicy,
 ) -> std::result::Result<Vec<ManagedPackage>, NixFailure> {
-    if policy.from_nix_module && target.target_type.supports_module_discovery() {
+    if policy.from_nix_module
+        && !policy.merged_discovery
+        && target.target_type.supports_module_discovery()
+    {
         nix.discover_packages_via_module(wt_path, target)
     } else if policy.packages.mode == PackageMode::Auto {
         if target.target_type.supports_module_discovery() {

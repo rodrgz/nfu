@@ -94,12 +94,12 @@ pub trait NixToolchainPort {
         installables: &[String],
     ) -> Result<DryRunPlan, NixFailure>;
     fn configured_substituters(&self, cwd: &Path) -> Vec<String>;
-    fn remote_caches_have_closure(
+    fn missing_remote_path(
         &self,
         cwd: &Path,
         installable: &str,
         store_urls: &[String],
-    ) -> Result<bool, NixFailure>;
+    ) -> Result<Option<String>, NixFailure>;
     fn build_no_link(
         &self,
         cwd: &Path,

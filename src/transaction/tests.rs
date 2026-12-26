@@ -366,7 +366,10 @@ impl NixToolchainPort for MockNix<'_> {
         }])
     }
 
-    fn eval_raw(&self, _: &Path, _: &str) -> NixResult<String> {
+    fn eval_raw(&self, _: &Path, attr: &str) -> NixResult<String> {
+        if attr.ends_with(".passthru.nfuRevision") {
+            return Ok("base".into());
+        }
         Ok(TEST_DRV.to_string())
     }
 
@@ -381,8 +384,8 @@ impl NixToolchainPort for MockNix<'_> {
         vec!["https://cache.nixos.org".to_string()]
     }
 
-    fn remote_caches_have_closure(&self, _: &Path, _: &str, _: &[String]) -> NixResult<bool> {
-        Ok(true)
+    fn missing_remote_path(&self, _: &Path, _: &str, _: &[String]) -> NixResult<Option<String>> {
+        Ok(None)
     }
 
     fn build_no_link(&self, _: &Path, _: &str, _: Option<&[String]>, _: bool) -> NixResult<()> {

@@ -124,14 +124,14 @@ let
 
         # Memoize historical nixpkgs imports by narHash so multiple overrides
         # pinned to the same revision share a single package set evaluation.
-        lkgByHash = builtins.listToAttrs (
+        pinnedByHash = builtins.listToAttrs (
           builtins.concatLists (
             map (
               attr:
               let
                 entry = activeOverrides.${attr};
               in
-              if entry.source == "last-known-good" then
+              if entry.source != "input" then
                 [
                   {
                     name = entry.locked.narHash;
@@ -151,14 +151,23 @@ let
               if entry.source == "input" then
                 inputPkgsByName.${entry.input}
               else
-                lkgByHash.${entry.locked.narHash};
+                pinnedByHash.${entry.locked.narHash};
             parts = splitPath attr;
+            package = builtins.foldl' (
+              current: key: current.${key} or (throw "nfu: attribute '${attr}' not found in fallback package set")
+            ) source parts;
           in
           {
             inherit parts;
-            value = builtins.foldl' (
-              current: key: current.${key} or (throw "nfu: attribute '${attr}' not found in fallback package set")
-            ) source parts;
+            # A passthru marker leaves the derivation unchanged and lets the CLI
+            # verify that the target actually consumed the pinned overlay.
+            value =
+              if entry.source == "input" || !(entry.locked ? rev) || !(builtins.isAttrs package) then
+                package
+              else
+                package // {
+                  passthru = (package.passthru or { }) // { nfuRevision = entry.locked.rev; };
+                };
           };
       in
       patchPackages prev (map resolve names);

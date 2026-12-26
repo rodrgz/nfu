@@ -10,6 +10,7 @@ use crate::shared::process::{CommandOutput, ProcessError, run_command};
 
 mod discovery;
 mod dry_run;
+pub(crate) mod releases;
 mod remote_cache;
 
 use dry_run::{is_trivial_local_drv, parse_dry_run_output};
@@ -133,7 +134,12 @@ impl NixToolchainPort for NixCliAdapter {
         let Some(spec_attr) = target.target_type.spec_installable(&target.attr) else {
             return Ok(None);
         };
-        let args = ["eval", "--json", "--no-update-lock-file", spec_attr.as_str()];
+        let args = [
+            "eval",
+            "--json",
+            "--no-update-lock-file",
+            spec_attr.as_str(),
+        ];
         let command = format_command("nix", &args);
         let output = self.run_raw_command(cwd, &args, false)?;
         let stdout = match check_command_output(&command, &output, None) {
@@ -242,13 +248,13 @@ impl NixToolchainPort for NixCliAdapter {
         urls
     }
 
-    fn remote_caches_have_closure(
+    fn missing_remote_path(
         &self,
         cwd: &Path,
         installable: &str,
         store_urls: &[String],
-    ) -> Result<bool, NixFailure> {
-        remote_cache::remote_caches_have_closure(self, cwd, installable, store_urls)
+    ) -> Result<Option<String>, NixFailure> {
+        remote_cache::missing_remote_path(self, cwd, installable, store_urls)
     }
 
     fn build_no_link(
@@ -328,6 +334,11 @@ fn is_network_error_text(text: &str) -> bool {
         "couldn't resolve host",
         "could not resolve host",
         "failed to connect",
+        "connection reset by peer",
+        "couldn't connect to server",
+        "http error 429",
+        "tls handshake",
+        "ssl certificate problem",
         "connection timed out",
         "operation timed out",
         "temporary failure in name resolution",
@@ -355,6 +366,7 @@ pub(crate) fn check_command_output(
     let combined = format!("{stdout}\n{stderr}");
     if is_network_error_text(&combined) {
         let summary = first_meaningful_line(&stderr)
+            .or_else(|| first_meaningful_line(&stdout))
             .or_else(|| fallback_summary.map(str::to_string))
             .unwrap_or_else(|| "network or binary cache error".to_string());
         return Err(NixFailure {
@@ -367,7 +379,7 @@ pub(crate) fn check_command_output(
         });
     }
     if !output.status.success() {
-        let summary = first_meaningful_line(&stderr)
+        let summary = first_meaningful_line(&combined)
             .or_else(|| fallback_summary.map(str::to_string))
             .unwrap_or_else(|| format!("command exited with {:?}", output.status.code()));
         return Err(NixFailure {
@@ -389,6 +401,29 @@ fn first_meaningful_line(text: &str) -> Option<String> {
         .find(|line| line.starts_with("warning: unable to download"))
     {
         return Some(warning.to_string());
+    }
+    let lines = text.lines().map(str::trim);
+    let mut failures = lines.clone().filter(|line| {
+        line.starts_with("error:")
+            && (line.contains("builder for ")
+                || line.contains("Cannot build ")
+                || line.contains("dependencies of derivation"))
+    });
+    if let Some(root) = failures.next() {
+        let mut summary = root.to_string();
+        for line in lines
+            .filter(|line| {
+                let line = line.trim_start_matches(['>', ' ']);
+                line.starts_with("FAILED ") || line.starts_with("E ") || line.contains("Error: ")
+            })
+            .take(3)
+        {
+            summary.push_str(&format!(" | {}", line.trim_start_matches(['>', ' '])));
+        }
+        for dependency in failures.take(8) {
+            summary.push_str(&format!(" -> {}", dependency.trim_start_matches("error: ")));
+        }
+        return Some(summary);
     }
     if let Some(error) = text.lines().map(str::trim).rev().find(|line| {
         line.strip_prefix("error:")
