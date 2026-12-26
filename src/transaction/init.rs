@@ -184,7 +184,7 @@ struct DetectedTarget {
 }
 
 fn detect_flake_target(
-    nix: &dyn NixToolchainPort,
+    nix: &dyn FlakeInspectorPort,
     repo_root: &Path,
     preferred: Option<&str>,
 ) -> Result<DetectedTarget> {

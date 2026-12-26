@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use crate::history::{HistoryReadPort, LastKnownGood};
 use crate::lockfile::{LockedSource, OverrideSource};
 use crate::policy::{ManagedPackage, PackagesConfig};
-use crate::resolution::{DryRunPlan, ReleaseArchivePort};
+use crate::resolution::{
+    BuildProbePort, DryRunPlan, FlakeInspectorPort, PackageDiscoveryPort, ReleaseArchivePort,
+};
 use crate::resolution::tests::{FLAKE_LOCK, TestHistory, TestNix, TestObserver, config};
 
 use super::promote::Promotion;
@@ -308,7 +310,7 @@ fn cache_miss() -> NixResult<DryRunPlan> {
     })
 }
 
-impl NixToolchainPort for MockNix<'_> {
+impl FlakeInspectorPort for MockNix<'_> {
     fn flake_show_json(&self, _: &Path) -> NixResult<serde_json::Value> {
         Ok(serde_json::Value::Null)
     }
@@ -329,7 +331,9 @@ impl NixToolchainPort for MockNix<'_> {
         }
         Ok(())
     }
+}
 
+impl PackageDiscoveryPort for MockNix<'_> {
     fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> NixResult<()> {
         Ok(())
     }
@@ -375,7 +379,9 @@ impl NixToolchainPort for MockNix<'_> {
             version: "1".to_string(),
         }])
     }
+}
 
+impl BuildProbePort for MockNix<'_> {
     fn eval_raw(&self, _: &Path, attr: &str) -> NixResult<String> {
         if attr.ends_with(".passthru.nfuRevision") {
             return Ok("base".into());

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::resolution::{NixFailure, NixFailureKind, NixToolchainPort};
+use crate::resolution::{BuildProbePort, NixFailure, NixFailureKind};
 
 use super::{NixCliAdapter, check_command_output, format_command};
 

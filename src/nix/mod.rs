@@ -5,7 +5,10 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig, TargetType};
-use crate::resolution::{DryRunPlan, NixFailure, NixFailureKind, NixToolchainPort};
+use crate::resolution::{
+    BuildProbePort, DryRunPlan, FlakeInspectorPort, NixFailure, NixFailureKind,
+    PackageDiscoveryPort,
+};
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
 
 mod discovery;
@@ -65,7 +68,7 @@ impl NixCliAdapter {
     }
 }
 
-impl NixToolchainPort for NixCliAdapter {
+impl FlakeInspectorPort for NixCliAdapter {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure> {
         let args = ["flake", "show", "--json", "--no-update-lock-file", "."];
         let command = format_command("nix", &args);
@@ -111,7 +114,9 @@ impl NixToolchainPort for NixCliAdapter {
         }
         Ok(())
     }
+}
 
+impl PackageDiscoveryPort for NixCliAdapter {
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
         if let Some(pkgs_root) = target.pkgs_attr_root() {
             self.eval_raw(cwd, &format!("{pkgs_root}.hello.drvPath"))?;
@@ -190,7 +195,9 @@ impl NixToolchainPort for NixCliAdapter {
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
         discovery::resolve_explicit_packages(self, cwd, target, packages_cfg)
     }
+}
 
+impl BuildProbePort for NixCliAdapter {
     fn eval_raw(&self, cwd: &Path, installable: &str) -> Result<String, NixFailure> {
         let args = ["eval", "--raw", "--no-update-lock-file", installable];
         let command = format_command("nix", &args);

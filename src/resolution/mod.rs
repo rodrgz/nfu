@@ -60,10 +60,13 @@ pub struct DryRunPlan {
     pub raw_stderr: String,
 }
 
-pub trait NixToolchainPort {
+pub trait FlakeInspectorPort {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure>;
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure>;
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure>;
+}
+
+pub trait PackageDiscoveryPort {
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure>;
     fn try_eval_module_spec(
         &self,
@@ -88,6 +91,9 @@ pub trait NixToolchainPort {
         target: &TargetConfig,
         packages: &PackagesConfig,
     ) -> Result<Vec<ManagedPackage>, NixFailure>;
+}
+
+pub trait BuildProbePort {
     fn eval_raw(&self, cwd: &Path, installable: &str) -> Result<String, NixFailure>;
     fn dry_run_installables(
         &self,
@@ -112,6 +118,12 @@ pub trait NixToolchainPort {
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String>;
 }
 
+pub trait NixResolutionPort: PackageDiscoveryPort + BuildProbePort {}
+impl<T: PackageDiscoveryPort + BuildProbePort + ?Sized> NixResolutionPort for T {}
+
+pub trait NixToolchainPort: FlakeInspectorPort + NixResolutionPort {}
+impl<T: FlakeInspectorPort + NixResolutionPort + ?Sized> NixToolchainPort for T {}
+
 impl NixFailure {
     pub(crate) fn aborts_resolution(&self) -> bool {
         self.kind != NixFailureKind::EvalOrBuildFailure
@@ -129,16 +141,6 @@ pub(crate) trait ReleaseArchivePort {
         worktree: &Path,
     ) -> Result<Option<LockedSource>, EvalDiag>;
     fn metrics(&self) -> String;
-}
-
-pub enum RunEvent<'a> {
-    Status(&'a str),
-    Verbose(&'a str),
-    Clear,
-}
-
-pub trait RunObserverPort {
-    fn emit(&self, event: RunEvent<'_>);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

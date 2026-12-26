@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::resolution::{RunEvent, RunObserverPort};
+use crate::shared::observer::{RunEvent, RunObserverPort};
 
 pub(super) struct QuietObserver;
 

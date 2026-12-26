@@ -17,10 +17,11 @@ use crate::history::{ApprovedBuildRecord, HistoryError, HistoryLedgerPort};
 use crate::lockfile::{FlakeLock, LockfileError, NfuLock, OverrideEntry, OverrideTransition};
 use crate::policy::{PackageMode, PolicyError, RepoConfig, TargetConfig, TargetType};
 use crate::resolution::{
-    CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, NixFailure, NixFailureKind,
-    NixToolchainPort, ReleaseArchivePort, RunEvent, RunObserverPort, discover_packages,
+    CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, FlakeInspectorPort,
+    NixFailure, NixFailureKind, NixToolchainPort, ReleaseArchivePort, discover_packages,
     evaluate_candidate_in_worktree, resolve_effective_policy,
 };
+use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::check_interrupted;
 use crate::shared::time::now_utc_iso8601;
 

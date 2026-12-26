@@ -6,9 +6,10 @@ use crate::policy::{
     CacheUrl, EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, RepoConfig, TargetConfig,
 };
 
+use crate::shared::observer::{RunEvent, RunObserverPort};
+
 use super::{
-    EvalDiag, EvalFailureKind, NixFailure, NixFailureKind, NixToolchainPort, RunEvent,
-    RunObserverPort,
+    BuildProbePort, EvalDiag, EvalFailureKind, NixFailure, NixFailureKind, PackageDiscoveryPort,
 };
 
 pub(super) enum ProbeOutcome {
@@ -22,7 +23,7 @@ pub(super) enum ProbeOutcome {
 }
 
 pub(super) struct ProbeContext<'a> {
-    pub(super) nix: &'a dyn NixToolchainPort,
+    pub(super) nix: &'a dyn BuildProbePort,
     pub(super) wt_path: &'a Path,
     pub(super) policy: &'a EffectivePolicy,
     pub(super) dry_run_only: bool,
@@ -196,7 +197,7 @@ impl ProbeContext<'_> {
     }
 }
 pub(crate) fn resolve_effective_policy(
-    nix: &dyn NixToolchainPort,
+    nix: &dyn PackageDiscoveryPort,
     wt_path: &Path,
     config: &RepoConfig,
     target: &TargetConfig,
@@ -219,7 +220,7 @@ pub(crate) fn resolve_effective_policy(
 }
 
 pub(crate) fn discover_packages(
-    nix: &dyn NixToolchainPort,
+    nix: &dyn PackageDiscoveryPort,
     wt_path: &Path,
     target: &TargetConfig,
     policy: &EffectivePolicy,
@@ -253,7 +254,7 @@ pub(crate) fn discover_packages(
 }
 
 pub(super) fn probe_baseline_packages_in_candidate(
-    nix: &dyn NixToolchainPort,
+    nix: &dyn BuildProbePort,
     wt_path: &Path,
     target: &TargetConfig,
     base_pkgs: &[ManagedPackage],
@@ -281,7 +282,7 @@ pub(super) fn probe_baseline_packages_in_candidate(
 }
 
 pub(crate) fn run_full_validation(
-    nix: &dyn NixToolchainPort,
+    nix: &dyn BuildProbePort,
     wt_path: &Path,
     target: &TargetConfig,
     build_command: Option<&[String]>,

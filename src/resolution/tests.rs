@@ -6,6 +6,7 @@ use crate::history::{
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
 use crate::policy::RepoConfig;
+use crate::shared::observer::{RunEvent, RunObserverPort};
 
 use super::*;
 
@@ -24,7 +25,7 @@ pub(crate) struct TestNix {
     remote: RefCell<VecDeque<bool>>,
 }
 
-impl NixToolchainPort for TestNix {
+impl FlakeInspectorPort for TestNix {
     fn flake_show_json(&self, _: &Path) -> Result<Value, NixFailure> {
         Ok(Value::Null)
     }
@@ -36,7 +37,9 @@ impl NixToolchainPort for TestNix {
     fn flake_update(&self, _: &Path, _: &[String]) -> Result<(), NixFailure> {
         Ok(())
     }
+}
 
+impl PackageDiscoveryPort for TestNix {
     fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
         self.preflight_calls.set(self.preflight_calls.get() + 1);
         self.preflight_results
@@ -85,7 +88,9 @@ impl NixToolchainPort for TestNix {
                 .unwrap_or_else(|| vec![package(self.allow_local_build)])),
         }
     }
+}
 
+impl BuildProbePort for TestNix {
     fn eval_raw(&self, _: &Path, attr: &str) -> Result<String, NixFailure> {
         if attr.ends_with(".passthru.nfuRevision") {
             self.eval_rev_calls.set(self.eval_rev_calls.get() + 1);
