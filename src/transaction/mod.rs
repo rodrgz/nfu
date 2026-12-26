@@ -3,6 +3,7 @@ mod plan;
 mod promote;
 mod retry;
 mod rollback;
+mod status;
 #[cfg(test)]
 mod tests;
 mod update;
@@ -137,13 +138,16 @@ pub(crate) struct RunReport {
     pub(crate) notes: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct StatusReport {
     pub(crate) lock_present: bool,
     pub(crate) target: String,
     pub(crate) validated_commit: Option<String>,
     pub(crate) last_successful_build: Option<String>,
+    #[serde(rename = "overrides")]
     pub(crate) active_overrides: BTreeMap<String, OverrideEntry>,
+    pub(crate) active_count: usize,
     pub(crate) last_failure_log: Option<String>,
 }
 
@@ -186,36 +190,6 @@ struct Candidate<'a> {
 }
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
-    pub(crate) fn status(&self, opts: &StatusOptions) -> Result<StatusReport> {
-        let repo = self.repo;
-        let config = self.load_config()?;
-        let target = config.select_target(opts.target.as_deref())?;
-        let lock_path = repo.root().join(&config.lock_file);
-        let nfu_lock = self.load_nfu_lock(&lock_path)?;
-
-        nfu_lock
-            .validate_paths(&target.name)
-            .map_err(|e| TransactionError::Failure(format!("{}: {e}", lock_path.display())))?;
-        let validated_commit = self.validated_commit(&target.name)?;
-        let last_successful_build = self
-            .history
-            .latest_for_target(&target.name)?
-            .map(|r| r.validated_at);
-        let last_failure_log = self
-            .diagnostics
-            .existing_path()
-            .map(|path| path.to_string_lossy().to_string());
-
-        Ok(StatusReport {
-            lock_present: repo.file_exists(&lock_path),
-            target: target.name.clone(),
-            validated_commit,
-            last_successful_build,
-            active_overrides: nfu_lock.effective_overrides(&target.name),
-            last_failure_log,
-        })
-    }
-
     // Legacy refs can belong to multiple targets. Trust them only if the
     // latest approval for this exact target records the same commit.
     fn validated_commit(&self, target: &str) -> Result<Option<String>> {

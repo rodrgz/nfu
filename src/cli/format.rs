@@ -1,10 +1,9 @@
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use anstyle::{AnsiColor, Effects, Style};
 use serde::Serialize;
 
-use crate::lockfile::{OverrideEntry, TransitionKind};
+use crate::lockfile::TransitionKind;
 use crate::transaction::{InitReport, RollbackReport, RunReport, StatusReport};
 
 use super::Result;
@@ -20,30 +19,6 @@ pub(super) fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
     let mut out = serde_json::to_string_pretty(value)?;
     out.push('\n');
     Ok(out)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StatusJson<'a> {
-    lock_present: bool,
-    target: &'a str,
-    validated_commit: Option<&'a str>,
-    last_successful_build: Option<&'a str>,
-    overrides: &'a BTreeMap<String, OverrideEntry>,
-    active_count: usize,
-    last_failure_log: Option<&'a str>,
-}
-
-pub(super) fn format_status_json(r: &StatusReport) -> Result<String> {
-    to_pretty_json(&StatusJson {
-        lock_present: r.lock_present,
-        target: &r.target,
-        validated_commit: r.validated_commit.as_deref(),
-        last_successful_build: r.last_successful_build.as_deref(),
-        overrides: &r.active_overrides,
-        active_count: r.active_overrides.len(),
-        last_failure_log: r.last_failure_log.as_deref(),
-    })
 }
 
 pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
@@ -225,4 +200,60 @@ pub(super) fn format_rollback_human(r: &RollbackReport) -> String {
         let _ = writeln!(out, "  {CYAN}{cmd}{CYAN:#}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::lockfile::{OverrideEntry, OverrideReason, OverrideSource};
+
+    use super::*;
+
+    #[test]
+    fn status_report_serializes_expected_json_contract() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "hello".to_string(),
+            OverrideEntry {
+                source: OverrideSource::Input {
+                    input: "nixpkgs-stable".to_string(),
+                },
+                reason: OverrideReason::CacheMiss,
+                detail: String::new(),
+                candidate_nixpkgs_rev: None,
+            },
+        );
+        let report = StatusReport {
+            lock_present: true,
+            target: "lambda".to_string(),
+            validated_commit: Some("deadbeef".to_string()),
+            last_successful_build: Some("2026-12-26T00:00:00Z".to_string()),
+            active_count: overrides.len(),
+            active_overrides: overrides,
+            last_failure_log: None,
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&to_pretty_json(&report).unwrap()).unwrap();
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "activeCount",
+                "lastFailureLog",
+                "lastSuccessfulBuild",
+                "lockPresent",
+                "overrides",
+                "target",
+                "validatedCommit",
+            ]
+        );
+        assert_eq!(value["activeCount"], 1);
+        assert_eq!(value["overrides"]["hello"]["input"], "nixpkgs-stable");
+    }
 }

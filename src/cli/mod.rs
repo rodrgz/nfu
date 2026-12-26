@@ -188,7 +188,7 @@ pub fn run(args: &[String]) -> Result<String> {
             let opts = StatusOptions { target };
             let report = deps.status(&opts).map_err(CliError::execution)?;
             if json {
-                format_status_json(&report)
+                to_pretty_json(&report)
             } else {
                 Ok(format_status_human(&report, verbose))
             }
