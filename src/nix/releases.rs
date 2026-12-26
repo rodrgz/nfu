@@ -24,42 +24,27 @@ fn is_sha(rev: &str) -> bool {
     rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn official(source: &serde_json::Value) -> bool {
-    source["type"] == "github"
-        && source["owner"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("NixOS"))
-        && source["repo"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("nixpkgs"))
-        && source.get("host").is_none_or(|s| s == "github.com")
-        && source.get("dir").is_none()
-}
-
-struct Channel<'a> {
-    name: &'a str,
-    rev: &'a str,
+struct Channel {
+    name: String,
+    rev: String,
     prefix: String,
 }
 
-impl<'a> Channel<'a> {
-    fn resolve(lock: &'a FlakeLock, input: &str) -> Result<Self, &'static str> {
-        let node = lock
-            .root_input_node(input)
+impl Channel {
+    fn resolve(lock: &FlakeLock, input: &str) -> Result<Self, &'static str> {
+        let (original, locked) = lock
+            .root_input_origin(input)
             .map_err(|_| "invalid primary input")?;
-        let original = &node["original"];
-        let locked = &node["locked"];
-        if !official(locked) || !official(original) {
+        if !locked.is_official_nixpkgs() || !original.is_official_nixpkgs() {
             return Err("unsupported source (requires github:NixOS/nixpkgs)");
         }
-        let name = original["ref"]
-            .as_str()
-            .ok_or("missing original channel reference")?;
-        let prefix = channel_prefix(name).ok_or("unsupported or ambiguous channel")?;
-        let rev = locked["rev"]
-            .as_str()
+        let name = original.r#ref.ok_or("missing original channel reference")?;
+        let prefix = channel_prefix(&name).ok_or("unsupported or ambiguous channel")?;
+        let rev = locked
+            .rev()
             .filter(|rev| is_sha(rev))
-            .ok_or("missing full candidate revision")?;
+            .ok_or("missing full candidate revision")?
+            .to_owned();
         Ok(Self { name, rev, prefix })
     }
 }
@@ -304,7 +289,7 @@ fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSourc
         serde_json::from_str(&json).map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
     let source = LockedSource::from_json(&metadata["locked"])
         .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
-    if !official(&metadata["locked"]) || source.rev() != Some(rev) {
+    if !source.is_official_nixpkgs() || source.rev() != Some(rev) {
         return Err(EvalDiag::from_error(
             "Nix returned a different source than requested",
             EvalFailureKind::Other,
@@ -328,8 +313,8 @@ impl Releases {
             Err(reason) => return reason.to_string(),
         };
         let mut text = format!("{} {}", channel.name, channel.rev);
-        if let Some(index) = self.channels.get(channel.name)
-            && !index.revisions.values().any(|rev| rev == channel.rev)
+        if let Some(index) = self.channels.get(&channel.name)
+            && !index.revisions.values().any(|rev| rev == &channel.rev)
         {
             text.push_str(" (candidate absent from archive, cannot establish publication order)");
         }
@@ -363,7 +348,7 @@ impl Releases {
         if index >= LIMIT {
             return Ok(None);
         }
-        let archive = self.channels.entry(channel.name.to_owned());
+        let archive = self.channels.entry(channel.name);
         let archive = match archive {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -379,7 +364,7 @@ impl Releases {
                 })
             }
         };
-        let Some(sha) = archive.earlier(channel.rev, index, |url| fetch(worktree, url))? else {
+        let Some(sha) = archive.earlier(&channel.rev, index, |url| fetch(worktree, url))? else {
             return Ok(None);
         };
         if let Some(source) = self.pinned.get(&sha) {

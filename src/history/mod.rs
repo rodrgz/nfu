@@ -73,9 +73,8 @@ impl ApprovedBuildRecord {
     }
 }
 
-/// Port used by the transaction core to read and append approved builds.
-pub trait HistoryLedgerPort {
-    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()>;
+/// Read-only port used by resolution and baseline overlays to inspect approved builds.
+pub trait HistoryReadPort {
     fn last_working_primary(
         &self,
         target: &str,
@@ -86,6 +85,11 @@ pub trait HistoryLedgerPort {
         format!("no package history available for primary '{primary}'")
     }
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>>;
+}
+
+/// Port used by the transaction core to read and append approved builds.
+pub trait HistoryLedgerPort: HistoryReadPort {
+    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()>;
 }
 
 mod jsonl_store;

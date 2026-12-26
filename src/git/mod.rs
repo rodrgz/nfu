@@ -23,8 +23,10 @@ impl BaseSnapshot {
     pub fn capture(repository: &GitCliAdapter, lock_file: &str) -> Result<Self, GitError> {
         Ok(Self {
             head_sha: repository.head_sha()?,
-            flake_lock_hash: fs_atomic::file_hash(&repository.root().join("flake.lock"))?,
-            nfu_lock_hash: fs_atomic::file_hash(&repository.root().join(lock_file))?,
+            flake_lock_hash: fs_atomic::file_hash(&repository.root().join("flake.lock"))
+                .map_err(map_fs_error)?,
+            nfu_lock_hash: fs_atomic::file_hash(&repository.root().join(lock_file))
+                .map_err(map_fs_error)?,
         })
     }
 
@@ -297,7 +299,7 @@ impl GitWorkspacePort for GitCliAdapter {
             .prefix("nfu-worktree-")
             .tempdir()
             .map_err(|error| {
-                GitError::Filesystem(FsError::new("create temporary worktree directory", ".", error))
+                map_fs_error(FsError::new("create temporary worktree directory", ".", error))
             })?;
         let worktree_path = temporary.path().join("wt");
         let path_string = worktree_path.to_string_lossy().to_string();
@@ -315,7 +317,7 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 
     fn acquire_run_lock(&self) -> Result<RunLock, GitError> {
-        RunLock::acquire(&self.git_common_dir).map_err(GitError::from)
+        RunLock::acquire(&self.git_common_dir).map_err(|err| GitError::RunLock(err.to_string()))
     }
 
     fn capture_snapshot(&self, lock_file: &str) -> Result<BaseSnapshot, GitError> {
@@ -335,13 +337,13 @@ impl GitWorkspacePort for GitCliAdapter {
         match fs::read_to_string(&resolved) {
             Ok(content) => Ok(Some(content)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(GitError::Filesystem(FsError::new("read", resolved, error))),
+            Err(error) => Err(map_fs_error(FsError::new("read", resolved, error))),
         }
     }
 
     fn write_file(&self, path: &Path, content: &str) -> Result<(), GitError> {
         let resolved = self.resolve_path(path);
-        fs_atomic::atomic_write_file(&resolved, content).map_err(GitError::from)
+        fs_atomic::atomic_write_file(&resolved, content).map_err(map_fs_error)
     }
 
     fn file_exists(&self, path: &Path) -> bool {
@@ -387,10 +389,14 @@ fn command_failed(args: &[&str], output: &CommandOutput) -> GitError {
     }
 }
 
+pub(super) fn map_fs_error(error: FsError) -> GitError {
+    GitError::Filesystem(error.to_string())
+}
+
 fn map_process_error(error: ProcessError) -> GitError {
     if matches!(error, ProcessError::Interrupted { .. }) {
         GitError::Interrupted
     } else {
-        GitError::Process(error)
+        GitError::Process(error.to_string())
     }
 }

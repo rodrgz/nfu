@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::shared::fs_atomic::FsError;
 
 use super::{
-    ApprovedBuildRecord, HistoryError, HistoryLedgerPort, LastKnownGood, PackageSource, Result,
+    ApprovedBuildRecord, HistoryError, HistoryLedgerPort, HistoryReadPort, LastKnownGood,
+    PackageSource, Result,
 };
 
 #[derive(Default)]
@@ -112,27 +113,7 @@ impl JsonlHistoryStore {
     }
 }
 
-impl HistoryLedgerPort for JsonlHistoryStore {
-    /// Append a record and update an already-loaded index in place.
-    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()> {
-        self.ensure_dir()?;
-        let path = self.history_path();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|source| FsError::new("open", &path, source))?;
-        let line = serde_json::to_string(record)?;
-        writeln!(file, "{}", line).map_err(|source| FsError::new("write", &path, source))?;
-        file.sync_all()
-            .map_err(|source| FsError::new("fsync", &path, source))?;
-
-        if let Some(index) = self.index.get_mut().as_mut() {
-            index.insert(record.clone());
-        }
-        Ok(())
-    }
-
+impl HistoryReadPort for JsonlHistoryStore {
     fn last_working_primary(
         &self,
         target: &str,
@@ -180,6 +161,28 @@ impl HistoryLedgerPort for JsonlHistoryStore {
             .latest_by_target
             .get(target)
             .cloned())
+    }
+}
+
+impl HistoryLedgerPort for JsonlHistoryStore {
+    /// Append a record and update an already-loaded index in place.
+    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()> {
+        self.ensure_dir()?;
+        let path = self.history_path();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|source| FsError::new("open", &path, source))?;
+        let line = serde_json::to_string(record)?;
+        writeln!(file, "{}", line).map_err(|source| FsError::new("write", &path, source))?;
+        file.sync_all()
+            .map_err(|source| FsError::new("fsync", &path, source))?;
+
+        if let Some(index) = self.index.get_mut().as_mut() {
+            index.insert(record.clone());
+        }
+        Ok(())
     }
 }
 

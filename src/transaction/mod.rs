@@ -240,7 +240,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     fn load_config(&self) -> Result<RepoConfig> {
         let path = self.repo.root().join("nfu.toml");
         crate::shared::fs_atomic::check_path(self.repo.root(), Path::new("nfu.toml"))
-            .map_err(workspace::GitError::from)?;
+            .map_err(|err| workspace::GitError::Filesystem(err.to_string()))?;
         let raw = self.repo.read_file(&path)?.ok_or_else(|| {
             TransactionError::Failure(format!(
                 "nfu.toml missing in '{}'. Run nfu init there or change to the intended Git flake. The current Git flake takes precedence over $FLAKE.",

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use crate::history::LastKnownGood;
+use crate::history::{HistoryReadPort, LastKnownGood};
 use crate::lockfile::OverrideSource;
 use crate::policy::{ManagedPackage, PackagesConfig};
 use crate::resolution::DryRunPlan;
@@ -241,12 +241,7 @@ struct EmptyHistory {
     records: Vec<ApprovedBuildRecord>,
 }
 
-impl HistoryLedgerPort for EmptyHistory {
-    fn append(&mut self, record: &ApprovedBuildRecord) -> std::result::Result<(), HistoryError> {
-        self.records.push(record.clone());
-        Ok(())
-    }
-
+impl HistoryReadPort for EmptyHistory {
     fn last_working_primary(
         &self,
         _: &str,
@@ -261,6 +256,13 @@ impl HistoryLedgerPort for EmptyHistory {
         _: &str,
     ) -> std::result::Result<Option<ApprovedBuildRecord>, HistoryError> {
         Ok(None)
+    }
+}
+
+impl HistoryLedgerPort for EmptyHistory {
+    fn append(&mut self, record: &ApprovedBuildRecord) -> std::result::Result<(), HistoryError> {
+        self.records.push(record.clone());
+        Ok(())
     }
 }
 

@@ -3,14 +3,12 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::shared::{fs_atomic::FsError, process::ProcessError, run_lock::RunLockError};
-
 #[derive(Debug, Error)]
 pub(crate) enum GitError {
     #[error("git command interrupted by signal")]
     Interrupted,
     #[error("failed to start git: {0}")]
-    Process(#[from] ProcessError),
+    Process(String),
     #[error("git {args} failed (exit {status:?}): {details}")]
     CommandFailed {
         args: String,
@@ -18,9 +16,9 @@ pub(crate) enum GitError {
         details: String,
     },
     #[error("filesystem error: {0}")]
-    Filesystem(#[from] FsError),
+    Filesystem(String),
     #[error("run-lock error: {0}")]
-    RunLock(#[from] RunLockError),
+    RunLock(String),
     #[error("{0}")]
     Message(String),
 }
@@ -35,7 +33,8 @@ type Result<T> = std::result::Result<T, GitError>;
 
 pub(super) fn check_lock_paths(root: &Path, lock_file: &str) -> Result<()> {
     for file in ["flake.lock", lock_file] {
-        crate::shared::fs_atomic::check_path(root, Path::new(file))?;
+        crate::shared::fs_atomic::check_path(root, Path::new(file))
+            .map_err(|err| GitError::Filesystem(err.to_string()))?;
     }
     Ok(())
 }

@@ -67,6 +67,44 @@ impl<'de> Deserialize<'de> for LockedSource {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginalSource {
+    pub kind: Option<String>,
+    pub owner: Option<String>,
+    pub repo: Option<String>,
+    pub r#ref: Option<String>,
+    pub host: Option<String>,
+    pub dir: Option<String>,
+}
+
+impl OriginalSource {
+    fn from_json(value: &Value) -> Self {
+        let str_field = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        Self {
+            kind: str_field("type"),
+            owner: str_field("owner"),
+            repo: str_field("repo"),
+            r#ref: str_field("ref"),
+            host: str_field("host"),
+            dir: str_field("dir"),
+        }
+    }
+
+    pub fn is_official_nixpkgs(&self) -> bool {
+        self.kind.as_deref() == Some("github")
+            && self
+                .owner
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("NixOS"))
+            && self
+                .repo
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("nixpkgs"))
+            && self.host.as_deref().is_none_or(|s| s == "github.com")
+            && self.dir.is_none()
+    }
+}
+
 impl LockedSource {
     pub fn from_json(value: &Value) -> Result<Self> {
         serde_json::from_value(value.clone())
@@ -75,6 +113,20 @@ impl LockedSource {
 
     pub fn rev(&self) -> Option<&str> {
         self.fields.get("rev").map(String::as_str)
+    }
+
+    pub fn is_official_nixpkgs(&self) -> bool {
+        self.fields.get("type").map(String::as_str) == Some("github")
+            && self
+                .fields
+                .get("owner")
+                .is_some_and(|s| s.eq_ignore_ascii_case("NixOS"))
+            && self
+                .fields
+                .get("repo")
+                .is_some_and(|s| s.eq_ignore_ascii_case("nixpkgs"))
+            && self.fields.get("host").is_none_or(|s| s == "github.com")
+            && !self.fields.contains_key("dir")
     }
 
     pub fn short_rev(&self) -> &str {
@@ -151,13 +203,29 @@ impl FlakeLock {
         resolve_input_ref(nodes, reference)
     }
 
-    pub(crate) fn root_input_node(&self, input_name: &str) -> Result<&Value> {
+    fn root_input_node(&self, input_name: &str) -> Result<&Value> {
         let name = self.resolve_root_input_node(input_name)?;
         self.raw["nodes"].get(&name).ok_or_else(|| {
             LockfileError::Invalid(format!(
                 "flake.lock: missing node '{name}' for input '{input_name}'"
             ))
         })
+    }
+
+    pub fn root_input_origin(&self, input_name: &str) -> Result<(OriginalSource, LockedSource)> {
+        let node = self.root_input_node(input_name)?;
+        let locked = node.get("locked").ok_or_else(|| {
+            LockfileError::Invalid(format!(
+                "flake.lock: input '{}' has no 'locked' section",
+                input_name
+            ))
+        })?;
+        let locked = LockedSource::from_json(locked)?;
+        let original = node
+            .get("original")
+            .map(OriginalSource::from_json)
+            .unwrap_or_default();
+        Ok((original, locked))
     }
 
     pub fn root_input_locked(&self, input_name: &str) -> Result<LockedSource> {

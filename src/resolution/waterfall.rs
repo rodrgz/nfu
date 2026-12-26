@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::history::HistoryLedgerPort;
+use crate::history::HistoryReadPort;
 use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry, OverrideReason, OverrideSource};
 use crate::nix::releases::{LIMIT, Releases};
 use crate::policy::{EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig};
@@ -22,7 +22,7 @@ pub(crate) struct CandidateEvalResult {
 
 pub(crate) struct EvaluationContext<'a> {
     pub nix: &'a dyn NixToolchainPort,
-    pub history: &'a dyn HistoryLedgerPort,
+    pub history: &'a dyn HistoryReadPort,
     pub observer: &'a dyn RunObserverPort,
     pub worktree: &'a Path,
     pub config: &'a RepoConfig,

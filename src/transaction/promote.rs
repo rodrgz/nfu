@@ -1,4 +1,4 @@
-use crate::history::{LastKnownGood, PackageHistoryEntry, PackageSource};
+use crate::history::{HistoryReadPort, LastKnownGood, PackageHistoryEntry, PackageSource};
 use crate::lockfile::{LockedSource, OverrideSource, diff_transitions};
 use crate::policy::ManagedPackage;
 use crate::resolution::run_full_validation;
@@ -63,15 +63,11 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
 }
 
 pub(super) struct BaselineOverlayHistory<'a> {
-    pub base: &'a dyn HistoryLedgerPort,
+    pub base: &'a dyn HistoryReadPort,
     pub ephemeral: Option<&'a ApprovedBuildRecord>,
 }
 
-impl HistoryLedgerPort for BaselineOverlayHistory<'_> {
-    fn append(&mut self, _: &ApprovedBuildRecord) -> std::result::Result<(), HistoryError> {
-        unreachable!("resolution never appends to history")
-    }
-
+impl HistoryReadPort for BaselineOverlayHistory<'_> {
     fn last_working_primary(
         &self,
         target: &str,

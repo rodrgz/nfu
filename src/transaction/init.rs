@@ -10,7 +10,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         workspace::check_lock_paths(repo.root(), "nfu.lock")?;
         crate::shared::fs_atomic::check_path(repo.root(), Path::new("nfu.toml"))
-            .map_err(workspace::GitError::from)?;
+            .map_err(|err| workspace::GitError::Filesystem(err.to_string()))?;
         if repo.file_exists(&toml_path) && !opts.force {
             return Err(TransactionError::Failure(format!(
                 "'{}' already exists (pass --force to overwrite)",

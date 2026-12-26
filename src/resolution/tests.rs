@@ -1,7 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
-use crate::history::{ApprovedBuildRecord, HistoryError, HistoryLedgerPort, LastKnownGood};
+use crate::history::{
+    ApprovedBuildRecord, HistoryError, HistoryLedgerPort, HistoryReadPort, LastKnownGood,
+};
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
 use crate::policy::RepoConfig;
 
@@ -186,17 +188,7 @@ pub(crate) struct TestHistory {
     pub fail_append: bool,
 }
 
-impl HistoryLedgerPort for TestHistory {
-    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<(), HistoryError> {
-        if self.fail_append {
-            return Err(HistoryError::Invalid(
-                "failed to append history".to_string(),
-            ));
-        }
-        self.records.push(record.clone());
-        Ok(())
-    }
-
+impl HistoryReadPort for TestHistory {
     fn last_working_primary(
         &self,
         _: &str,
@@ -216,6 +208,18 @@ impl HistoryLedgerPort for TestHistory {
 
     fn latest_for_target(&self, _: &str) -> Result<Option<ApprovedBuildRecord>, HistoryError> {
         Ok(None)
+    }
+}
+
+impl HistoryLedgerPort for TestHistory {
+    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<(), HistoryError> {
+        if self.fail_append {
+            return Err(HistoryError::Invalid(
+                "failed to append history".to_string(),
+            ));
+        }
+        self.records.push(record.clone());
+        Ok(())
     }
 }
 
