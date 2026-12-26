@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  nix-flake-check:
+    name: Nix flake check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Run nix flake check
+        run: nix flake check
+
+  rust-checks:
+    name: Rust fmt, clippy, tests, docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run Clippy
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo clippy --locked --all-targets
+      - name: Run unit, integration, and doc tests
+        run: cargo test --locked
+      - name: Build documentation
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo doc --no-deps --locked
+
+  msrv:
+    name: MSRV (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89.0"
+      - name: Check MSRV compatibility
+        run: cargo check --locked --all-targets
+
+  miri:
+    name: Miri (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly toolchain with Miri
+        run: |
+          rustup toolchain install nightly --component miri
+          rustup override set nightly
+          cargo miri setup
+      - name: Run Miri on pure library tests
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
+        run: cargo miri test --lib --locked -- lockfile:: policy:: shared::time::

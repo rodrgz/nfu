@@ -723,6 +723,13 @@ in
     }
   ];
 
+  nfu-rustfmt = pkgs.runCommand "nfu-rustfmt" { nativeBuildInputs = [ pkgs.rustfmt ]; } ''
+    set -eu
+    cd "${nfuPackage.src}"
+    find src tests -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024 --check
+    touch "$out"
+  '';
+
   nfu-clippy = pkgs.rustPlatform.buildRustPackage {
     name = "nfu-clippy";
     inherit (nfuPackage) src cargoDeps;
