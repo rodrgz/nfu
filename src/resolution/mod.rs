@@ -16,7 +16,7 @@ pub(crate) use waterfall::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NixFailureKind {
+pub(crate) enum NixFailureKind {
     NetworkInconclusive,
     Interrupted,
     EvalOrBuildFailure,
@@ -24,17 +24,17 @@ pub enum NixFailureKind {
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{summary}")]
-pub struct NixFailure {
-    pub kind: NixFailureKind,
-    pub command: String,
-    pub exit_code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-    pub summary: String,
+pub(crate) struct NixFailure {
+    pub(crate) kind: NixFailureKind,
+    pub(crate) command: String,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) summary: String,
 }
 
 impl NixFailure {
-    pub fn format_diagnostic(&self) -> String {
+    pub(crate) fn format_diagnostic(&self) -> String {
         let mut s = format!(
             "Command: {}\nExit code: {:?}\nClassification: {:?}\nSummary: {}\n",
             self.command, self.exit_code, self.kind, self.summary
@@ -51,22 +51,26 @@ impl NixFailure {
         }
         s
     }
+
+    pub(crate) const fn aborts_resolution(&self) -> bool {
+        !matches!(self.kind, NixFailureKind::EvalOrBuildFailure)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct DryRunPlan {
-    pub will_be_built: Vec<String>,
-    pub will_be_fetched: Vec<String>,
-    pub raw_stderr: String,
+pub(crate) struct DryRunPlan {
+    pub(crate) will_be_built: Vec<String>,
+    pub(crate) will_be_fetched: Vec<String>,
+    pub(crate) raw_stderr: String,
 }
 
-pub trait FlakeInspectorPort {
+pub(crate) trait FlakeInspectorPort {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure>;
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure>;
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure>;
 }
 
-pub trait PackageDiscoveryPort {
+pub(crate) trait PackageDiscoveryPort {
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure>;
     fn try_eval_module_spec(
         &self,
@@ -93,7 +97,7 @@ pub trait PackageDiscoveryPort {
     ) -> Result<Vec<ManagedPackage>, NixFailure>;
 }
 
-pub trait BuildProbePort {
+pub(crate) trait BuildProbePort {
     fn eval_raw(&self, cwd: &Path, installable: &str) -> Result<String, NixFailure>;
     fn dry_run_installables(
         &self,
@@ -118,17 +122,11 @@ pub trait BuildProbePort {
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String>;
 }
 
-pub trait NixResolutionPort: PackageDiscoveryPort + BuildProbePort {}
+pub(crate) trait NixResolutionPort: PackageDiscoveryPort + BuildProbePort {}
 impl<T: PackageDiscoveryPort + BuildProbePort + ?Sized> NixResolutionPort for T {}
 
-pub trait NixToolchainPort: FlakeInspectorPort + NixResolutionPort {}
+pub(crate) trait NixToolchainPort: FlakeInspectorPort + NixResolutionPort {}
 impl<T: FlakeInspectorPort + NixResolutionPort + ?Sized> NixToolchainPort for T {}
-
-impl NixFailure {
-    pub(crate) fn aborts_resolution(&self) -> bool {
-        self.kind != NixFailureKind::EvalOrBuildFailure
-    }
-}
 
 pub(crate) trait ReleaseArchivePort {
     fn limit(&self) -> usize;
@@ -153,13 +151,13 @@ pub(crate) enum EvalFailureKind {
 
 #[derive(Debug)]
 pub(crate) struct EvalDiag {
-    pub headline: String,
-    pub log: String,
-    pub kind: EvalFailureKind,
+    pub(crate) headline: String,
+    pub(crate) log: String,
+    pub(crate) kind: EvalFailureKind,
 }
 
 impl EvalDiag {
-    pub fn from_error(err: impl std::fmt::Display, kind: EvalFailureKind) -> Self {
+    pub(crate) fn from_error(err: impl std::fmt::Display, kind: EvalFailureKind) -> Self {
         let msg = err.to_string();
         Self {
             headline: msg.clone(),
@@ -168,8 +166,8 @@ impl EvalDiag {
         }
     }
 
-    pub fn from_nix(
-        err: NixFailure,
+    pub(crate) fn from_nix(
+        err: &NixFailure,
         network_summary: &str,
         failure_summary: &str,
         failure_kind: EvalFailureKind,

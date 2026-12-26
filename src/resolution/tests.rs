@@ -5,7 +5,7 @@ use crate::history::{
     ApprovedBuildRecord, HistoryError, HistoryLedgerPort, HistoryReadPort, LastKnownGood,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
-use crate::policy::RepoConfig;
+use crate::policy::{FallbackStrategy, LegacyFallbackOptions, RepoConfig};
 use crate::shared::observer::{RunEvent, RunObserverPort};
 
 use super::*;
@@ -350,7 +350,7 @@ fn evaluate_with_releases(
 ) -> Result<CandidateEvalResult, EvalDiag> {
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let writes = RefCell::new(writes);
-    evaluate_candidate_in_worktree(EvaluationContext {
+    evaluate_candidate_in_worktree(&EvaluationContext {
         nix,
         releases,
         history,
@@ -409,9 +409,11 @@ fn fallback_priority_controls_probe_order() {
     for prefer_secondary_over_last_known_good in [false, true] {
         for first_fails in [false, true] {
             let mut cfg = config(false);
-            assert!(!cfg.fallback.prefer_secondary_over_last_known_good);
-            cfg.fallback.prefer_secondary_over_last_known_good =
-                prefer_secondary_over_last_known_good;
+            let FallbackStrategy::Legacy(legacy) = &mut cfg.fallback.strategy else {
+                panic!("expected legacy fallback strategy");
+            };
+            assert!(!legacy.prefer_secondary_over_last_known_good);
+            legacy.prefer_secondary_over_last_known_good = prefer_secondary_over_last_known_good;
             let nix = TestNix::default();
             nix.dry_runs
                 .borrow_mut()
@@ -454,7 +456,10 @@ fn disabled_fallback_is_skipped() {
         let mut cfg = config(false);
         cfg.fallback.allow_secondary = allow_secondary;
         cfg.fallback.allow_last_known_good = !allow_secondary;
-        cfg.fallback.prefer_secondary_over_last_known_good = !allow_secondary;
+        cfg.fallback.strategy = FallbackStrategy::Legacy(LegacyFallbackOptions {
+            prefer_secondary_over_last_known_good: !allow_secondary,
+            ..LegacyFallbackOptions::default()
+        });
         let nix = TestNix::default();
         nix.dry_runs
             .borrow_mut()
@@ -564,7 +569,10 @@ fn planned_local_build_recorded_when_resolved_via_secondary() {
     };
     let history = TestHistory::default();
     let mut cfg = config(false);
-    cfg.fallback.prefer_secondary_over_last_known_good = true;
+    cfg.fallback.strategy = FallbackStrategy::Legacy(LegacyFallbackOptions {
+        prefer_secondary_over_last_known_good: true,
+        ..LegacyFallbackOptions::default()
+    });
     let result = evaluate_with_config(&nix, &history, cfg, &mut Vec::new()).unwrap();
     assert!(matches!(
         &result.selected_overrides["firefox"].source,
@@ -713,7 +721,7 @@ fn ordered_build_stops_at_its_position_and_primary_only_rejects_misses() {
         (vec![Primary, Build, LastKnownGood], true),
     ] {
         let mut cfg = config(false);
-        cfg.fallback.order = Some(order);
+        cfg.fallback.strategy = FallbackStrategy::Ordered(order);
         let nix = TestNix {
             dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss(), cache_miss()])),
             ..Default::default()
@@ -758,7 +766,7 @@ fn cache_step_resolves_from_earlier_release_and_records_release_override() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
     let mut cfg = config(false);
-    cfg.fallback.order = Some(vec![
+    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![
         Primary,
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
@@ -783,8 +791,7 @@ fn cache_step_resolves_from_earlier_release_and_records_release_override() {
         ..Default::default()
     };
     let history = TestHistory::default();
-    let result =
-        evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new()).unwrap();
+    let result = evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new()).unwrap();
     assert!(matches!(
         &result.selected_overrides["firefox"].source,
         OverrideSource::Release { locked } if locked.rev() == Some("release-2")
@@ -799,7 +806,7 @@ fn cache_step_exhaustion_falls_through_to_last_known_good() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
     let mut cfg = config(false);
-    cfg.fallback.order = Some(vec![
+    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![
         Primary,
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
@@ -824,8 +831,7 @@ fn cache_step_exhaustion_falls_through_to_last_known_good() {
         ..Default::default()
     };
     let history = TestHistory::default();
-    let result =
-        evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new()).unwrap();
+    let result = evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new()).unwrap();
     assert!(matches!(
         &result.selected_overrides["firefox"].source,
         OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
@@ -839,7 +845,7 @@ fn cache_step_inconclusive_network_error_aborts_without_fallback() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
     let mut cfg = config(false);
-    cfg.fallback.order = Some(vec![
+    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![
         Primary,
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
@@ -868,7 +874,7 @@ fn cache_step_reuses_evaluated_pin_across_distinct_cache_steps() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
     let mut cfg = config(false);
-    cfg.fallback.order = Some(vec![
+    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![
         Primary,
         Cache(CacheUrl::parse("https://cache-a.example").unwrap()),
         Cache(CacheUrl::parse("https://cache-b.example").unwrap()),
@@ -889,8 +895,7 @@ fn cache_step_reuses_evaluated_pin_across_distinct_cache_steps() {
         ..Default::default()
     };
     let history = TestHistory::default();
-    let result =
-        evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new()).unwrap();
+    let result = evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new()).unwrap();
     assert!(matches!(
         &result.selected_overrides["firefox"].source,
         OverrideSource::Release { locked } if locked.rev() == Some("release-1")

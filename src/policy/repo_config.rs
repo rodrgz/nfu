@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -7,9 +8,9 @@ use super::target::{TargetConfig, TargetType};
 use super::{FallbackStep, PolicyError, Result};
 
 #[derive(Debug, Clone)]
-pub struct InputsConfig {
-    pub primary: String,
-    pub secondary: Option<String>,
+pub(crate) struct InputsConfig {
+    pub(crate) primary: String,
+    pub(crate) secondary: Option<String>,
 }
 
 impl Default for InputsConfig {
@@ -21,58 +22,116 @@ impl Default for InputsConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct FallbackConfig {
-    pub order: Option<Vec<FallbackStep>>,
-    pub enable: bool,
-    pub prefer_binary_cache: bool,
-    pub prefer_secondary_over_last_known_good: bool,
-    pub allow_secondary: bool,
-    pub allow_last_known_good: bool,
-    pub remote_cache_check: bool,
-    pub remote_caches: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LegacyFallbackOptions {
+    pub(crate) prefer_binary_cache: bool,
+    pub(crate) prefer_secondary_over_last_known_good: bool,
+    pub(crate) remote_cache_check: bool,
+    pub(crate) remote_caches: Vec<String>,
 }
 
-impl Default for FallbackConfig {
+impl Default for LegacyFallbackOptions {
     fn default() -> Self {
         Self {
-            enable: true,
-            order: None,
             prefer_binary_cache: true,
             prefer_secondary_over_last_known_good: false,
-            allow_secondary: true,
-            allow_last_known_good: true,
             remote_cache_check: false,
             remote_caches: Vec::new(),
         }
     }
 }
 
-impl FallbackConfig {
-    pub fn steps(&self) -> Vec<FallbackStep> {
-        use FallbackStep::*;
-        if !self.enable {
-            return vec![Primary];
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FallbackStrategy {
+    Ordered(Vec<FallbackStep>),
+    Legacy(LegacyFallbackOptions),
+}
+
+impl Default for FallbackStrategy {
+    fn default() -> Self {
+        Self::Legacy(LegacyFallbackOptions::default())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FallbackConfig {
+    pub(crate) enable: bool,
+    pub(crate) allow_secondary: bool,
+    pub(crate) allow_last_known_good: bool,
+    pub(crate) strategy: FallbackStrategy,
+}
+
+impl Default for FallbackConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            allow_secondary: true,
+            allow_last_known_good: true,
+            strategy: FallbackStrategy::default(),
         }
-        let mut steps = self.order.clone().unwrap_or_else(|| {
-            if self.prefer_secondary_over_last_known_good {
-                vec![Primary, Secondary, LastKnownGood]
-            } else {
-                vec![Primary, LastKnownGood, Secondary]
+    }
+}
+
+impl FallbackConfig {
+    pub(crate) const fn is_ordered(&self) -> bool {
+        matches!(self.strategy, FallbackStrategy::Ordered(_))
+    }
+
+    pub(crate) const fn prefer_binary_cache(&self) -> bool {
+        match &self.strategy {
+            FallbackStrategy::Ordered(_) => true,
+            FallbackStrategy::Legacy(legacy) => legacy.prefer_binary_cache,
+        }
+    }
+
+    pub(crate) const fn remote_cache_check(&self) -> bool {
+        match &self.strategy {
+            FallbackStrategy::Ordered(_) => false,
+            FallbackStrategy::Legacy(legacy) => legacy.remote_cache_check,
+        }
+    }
+
+    pub(crate) fn remote_caches(&self) -> &[String] {
+        match &self.strategy {
+            FallbackStrategy::Ordered(_) => &[],
+            FallbackStrategy::Legacy(legacy) => &legacy.remote_caches,
+        }
+    }
+
+    pub(crate) fn steps(&self) -> Vec<FallbackStep> {
+        if !self.enable {
+            return vec![FallbackStep::Primary];
+        }
+        let mut steps = match &self.strategy {
+            FallbackStrategy::Ordered(order) => order.clone(),
+            FallbackStrategy::Legacy(legacy) => {
+                if legacy.prefer_secondary_over_last_known_good {
+                    vec![
+                        FallbackStep::Primary,
+                        FallbackStep::Secondary,
+                        FallbackStep::LastKnownGood,
+                    ]
+                } else {
+                    vec![
+                        FallbackStep::Primary,
+                        FallbackStep::LastKnownGood,
+                        FallbackStep::Secondary,
+                    ]
+                }
             }
-        });
+        };
         steps.retain(|step| match step {
-            Secondary => self.allow_secondary,
-            LastKnownGood => self.allow_last_known_good,
-            _ => true,
+            FallbackStep::Secondary => self.allow_secondary,
+            FallbackStep::LastKnownGood => self.allow_last_known_good,
+            FallbackStep::Primary | FallbackStep::Cache(_) | FallbackStep::Build => true,
         });
         steps
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum PackageMode {
+pub(crate) enum PackageMode {
     #[default]
     Explicit,
     Auto,
@@ -80,30 +139,30 @@ pub enum PackageMode {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PackagePolicyOverride {
+pub(crate) struct PackagePolicyOverride {
     #[serde(default, alias = "allowLocalBuild")]
-    pub allow_local_build: Option<bool>,
+    pub(crate) allow_local_build: Option<bool>,
     #[serde(default, alias = "checkAttr")]
-    pub check_attr: Option<String>,
+    pub(crate) check_attr: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct PackagesConfig {
-    pub mode: PackageMode,
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub policy: BTreeMap<String, PackagePolicyOverride>,
+pub(crate) struct PackagesConfig {
+    pub(crate) mode: PackageMode,
+    pub(crate) include: Vec<String>,
+    pub(crate) exclude: Vec<String>,
+    pub(crate) policy: BTreeMap<String, PackagePolicyOverride>,
 }
 
 #[derive(Debug, Clone)]
-pub struct RepoConfig {
+pub(crate) struct RepoConfig {
     pub(super) explicit: Vec<&'static str>,
-    pub lock_file: String,
-    pub build_command: Option<Vec<String>>,
-    pub inputs: InputsConfig,
-    pub fallback: FallbackConfig,
-    pub packages: PackagesConfig,
-    pub targets: BTreeMap<String, TargetConfig>,
+    pub(crate) lock_file: String,
+    pub(crate) build_command: Option<Vec<String>>,
+    pub(crate) inputs: InputsConfig,
+    pub(crate) fallback: FallbackConfig,
+    pub(crate) packages: PackagesConfig,
+    pub(crate) targets: BTreeMap<String, TargetConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,10 +183,9 @@ impl RawBuildCommand {
                 }
             }
             Self::Argv(argv) => {
-                if argv.is_empty() || argv[0].trim().is_empty() {
+                if argv.first().is_none_or(|bin| bin.trim().is_empty()) {
                     return Err(PolicyError::Invalid(format!(
-                        "{} list must contain a non-empty executable",
-                        field_name
+                        "{field_name} list must contain a non-empty executable"
                     )));
                 }
                 Ok(Some(argv))
@@ -169,7 +227,7 @@ impl RawFallback {
         source: &str,
         explicit: &mut Vec<&'static str>,
     ) -> Result<()> {
-        let legacy = [
+        let legacy_flags = [
             ("prefer_binary_cache", self.prefer_binary_cache.is_some()),
             (
                 "prefer_secondary_over_last_known_good",
@@ -183,7 +241,7 @@ impl RawFallback {
             ("remote_cache_check", self.remote_cache_check.is_some()),
             ("remote_caches", self.remote_caches.is_some()),
         ];
-        let conflicts: Vec<_> = legacy
+        let conflicts: Vec<_> = legacy_flags
             .into_iter()
             .filter_map(|(key, present)| present.then_some(key))
             .collect();
@@ -194,7 +252,7 @@ impl RawFallback {
                     conflicts.join(", ")
                 )));
             }
-            target.order = Some(super::order::parse_order(order, source)?);
+            target.strategy = FallbackStrategy::Ordered(super::order::parse_order(&order, source)?);
             explicit.push("order");
         }
         if let Some(enable) = self.enable {
@@ -203,28 +261,27 @@ impl RawFallback {
         }
         // An ordered policy never inherits legacy probes or build permissions.
         // An explicit veto at either level still applies.
-        if target.order.is_some() {
-            target.prefer_binary_cache = true;
-            target.prefer_secondary_over_last_known_good = false;
-            target.remote_cache_check = false;
-            target.remote_caches.clear();
-            target.allow_secondary &= self.allow_secondary.unwrap_or(true);
-            target.allow_last_known_good &= self.allow_last_known_good.unwrap_or(true);
-        } else {
-            target.prefer_binary_cache = self
-                .prefer_binary_cache
-                .unwrap_or(target.prefer_binary_cache);
-            target.prefer_secondary_over_last_known_good = self
-                .prefer_secondary_over_last_known_good
-                .unwrap_or(target.prefer_secondary_over_last_known_good);
-            target.allow_secondary = self.allow_secondary.unwrap_or(target.allow_secondary);
-            target.allow_last_known_good = self
-                .allow_last_known_good
-                .unwrap_or(target.allow_last_known_good);
-            target.remote_cache_check =
-                self.remote_cache_check.unwrap_or(target.remote_cache_check);
-            if let Some(caches) = self.remote_caches {
-                target.remote_caches = caches;
+        match &mut target.strategy {
+            FallbackStrategy::Ordered(_) => {
+                target.allow_secondary &= self.allow_secondary.unwrap_or(true);
+                target.allow_last_known_good &= self.allow_last_known_good.unwrap_or(true);
+            }
+            FallbackStrategy::Legacy(legacy) => {
+                legacy.prefer_binary_cache = self
+                    .prefer_binary_cache
+                    .unwrap_or(legacy.prefer_binary_cache);
+                legacy.prefer_secondary_over_last_known_good = self
+                    .prefer_secondary_over_last_known_good
+                    .unwrap_or(legacy.prefer_secondary_over_last_known_good);
+                target.allow_secondary = self.allow_secondary.unwrap_or(target.allow_secondary);
+                target.allow_last_known_good = self
+                    .allow_last_known_good
+                    .unwrap_or(target.allow_last_known_good);
+                legacy.remote_cache_check =
+                    self.remote_cache_check.unwrap_or(legacy.remote_cache_check);
+                if let Some(caches) = self.remote_caches {
+                    legacy.remote_caches = caches;
+                }
             }
         }
         explicit.extend(conflicts);
@@ -262,7 +319,7 @@ impl RawPackages {
     }
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -280,7 +337,7 @@ struct RawTomlTarget {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRepoConfig {
-    version: Option<i64>,
+    version: Option<u32>,
     lock_file: Option<String>,
     build_command: Option<RawBuildCommand>,
     #[serde(default)]
@@ -299,7 +356,7 @@ fn validate_lock_file(raw: &str) -> Result<String> {
     let mut normalized = PathBuf::new();
     for part in path.components() {
         match part {
-            Component::CurDir => continue,
+            Component::CurDir => {}
             Component::Normal(name) if !name.eq_ignore_ascii_case(".git") => normalized.push(name),
             _ => {
                 return Err(PolicyError::Invalid(format!(
@@ -330,14 +387,21 @@ fn validate_lock_file(raw: &str) -> Result<String> {
     Ok(name.into_owned())
 }
 
+impl FromStr for RepoConfig {
+    type Err = PolicyError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        Self::parse_toml(raw)
+    }
+}
+
 impl RepoConfig {
-    pub fn parse_toml(raw: &str) -> Result<Self> {
+    pub(crate) fn parse_toml(raw: &str) -> Result<Self> {
         let parsed: RawRepoConfig = toml::from_str(raw)?;
         let version = parsed.version.unwrap_or(1);
         if version != 1 {
             return Err(PolicyError::Invalid(format!(
-                "nfu.toml: unsupported version {} (expected 1)",
-                version
+                "nfu.toml: unsupported version {version} (expected 1)"
             )));
         }
 
@@ -416,35 +480,37 @@ impl RepoConfig {
         })
     }
 
-    pub fn select_target(&self, requested: Option<&str>) -> Result<&TargetConfig> {
+    pub(crate) fn select_target(&self, requested: Option<&str>) -> Result<&TargetConfig> {
         match requested {
             Some(name) => self.targets.get(name).ok_or_else(|| {
                 let available: Vec<&str> = self.targets.keys().map(String::as_str).collect();
                 PolicyError::Invalid(format!(
-                    "unknown target '{}' (configured targets: {})",
-                    name,
+                    "unknown target '{name}' (configured targets: {})",
                     available.join(", ")
                 ))
             }),
             None => {
-                if self.targets.len() == 1 {
-                    Ok(self.targets.values().next().expect("one target exists"))
-                } else {
-                    let available: Vec<&str> = self.targets.keys().map(String::as_str).collect();
-                    Err(PolicyError::Invalid(format!(
-                        "multiple targets configured ({}); pass --target <name>",
-                        available.join(", ")
-                    )))
+                let mut values = self.targets.values();
+                match (values.next(), values.next()) {
+                    (Some(only), None) => Ok(only),
+                    _ => {
+                        let available: Vec<&str> =
+                            self.targets.keys().map(String::as_str).collect();
+                        Err(PolicyError::Invalid(format!(
+                            "multiple targets configured ({}); pass --target <name>",
+                            available.join(", ")
+                        )))
+                    }
                 }
             }
         }
     }
 
-    pub fn is_multi_target(&self) -> bool {
+    pub(crate) fn is_multi_target(&self) -> bool {
         self.targets.len() > 1
     }
 
-    pub fn fallback_policy(&self) -> EffectivePolicy {
+    pub(crate) fn fallback_policy(&self) -> EffectivePolicy {
         EffectivePolicy {
             from_nix_module: false,
             merged_discovery: false,
@@ -482,10 +548,7 @@ type = "nixos"
 attr = "nixosConfigurations.lambda"
 "#
             );
-            assert_eq!(
-                RepoConfig::parse_toml(&source).unwrap().inputs.secondary,
-                None
-            );
+            assert_eq!(source.parse::<RepoConfig>().unwrap().inputs.secondary, None);
         }
     }
 
@@ -526,14 +589,11 @@ allow_local_build = true
             TargetType::HomeManager
         );
         assert!(!config.fallback.enable);
-        assert!(!config.fallback.prefer_binary_cache);
+        assert!(!config.fallback.prefer_binary_cache());
         assert!(!config.fallback.allow_secondary);
         assert!(!config.fallback.allow_last_known_good);
-        assert!(config.fallback.remote_cache_check);
-        assert_eq!(
-            config.fallback.remote_caches,
-            vec!["https://cache.nixos.org".to_string()]
-        );
+        assert!(config.fallback.remote_cache_check());
+        assert_eq!(config.fallback.remote_caches(), ["https://cache.nixos.org"]);
         assert_eq!(config.packages.include.len(), 2);
         assert_eq!(
             config.packages.policy["codex"].allow_local_build,
@@ -556,5 +616,35 @@ attr = "nixosConfigurations.lambda"
             .expect_err("empty primary must fail");
             assert!(err.to_string().contains("inputs.primary cannot be empty"));
         }
+    }
+
+    #[test]
+    fn lock_file_validator_never_panics_and_blocks_traversal_and_reserved_paths() {
+        for forbidden in [
+            "",
+            "/",
+            "/etc/passwd",
+            "../nfu.lock",
+            "a/../b",
+            ".git/config",
+            ".GIT/HEAD",
+            "flake.lock",
+            "FLAKE.NIX",
+            "nfu.toml",
+            ":(top)nfu.lock",
+            "locks/*.lock",
+            "locks/",
+            "locks/.",
+            "a\0b",
+        ] {
+            assert!(
+                validate_lock_file(forbidden).is_err(),
+                "expected rejection for {forbidden:?}"
+            );
+        }
+        assert_eq!(
+            validate_lock_file("./locks/nfu.lock").expect("valid relative lock"),
+            "locks/nfu.lock"
+        );
     }
 }

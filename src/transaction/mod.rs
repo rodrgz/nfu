@@ -313,7 +313,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             discover_packages(self.nix, baseline.path(), candidate.target, &base_policy)
                 .map_err(baseline_discovery_error)
         };
-        evaluate_candidate_in_worktree(EvaluationContext {
+        evaluate_candidate_in_worktree(&EvaluationContext {
             nix: self.nix,
             releases: self.releases,
             history: self.history,
@@ -407,7 +407,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
 fn baseline_discovery_error(err: NixFailure) -> EvalDiag {
     EvalDiag::from_nix(
-        err,
+        &err,
         "network error discovering baseline packages",
         "baseline package discovery failed",
         EvalFailureKind::LocalModule,

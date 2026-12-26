@@ -2,6 +2,7 @@
 //! publication numbers are numeric and can span several development series.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -52,7 +53,7 @@ impl Channel {
 
 fn valid_series(version: &str) -> bool {
     version.len() == 5
-        && version.as_bytes()[2] == b'.'
+        && version.as_bytes().get(2) == Some(&b'.')
         && version
             .bytes()
             .enumerate()
@@ -85,7 +86,7 @@ fn channel_prefix(name: &str) -> Option<String> {
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct Publication {
     series: String,
-    number: i128,
+    number: u64,
     key: String,
     short: String,
 }
@@ -107,7 +108,8 @@ impl Publication {
         } else {
             let (series, number) = version.rsplit_once('.')?;
             if prefix
-                .strip_prefix(&format!("{family}/"))?
+                .strip_prefix(family)?
+                .strip_prefix('/')?
                 .split(['-', '/'])
                 .next()?
                 != series
@@ -149,10 +151,10 @@ fn fetch(worktree: &Path, url: &str) -> Result<String, EvalDiag> {
         url,
     ];
     let output = run_process(worktree, "curl", &args, false)
-        .and_then(|out| check_command_output("curl (nix-releases)", &out, None))
+        .and_then(|out| check_command_output(|| "curl (nix-releases)".to_owned(), &out, None))
         .map_err(|err| {
             EvalDiag::from_nix(
-                err,
+                &err,
                 "inconclusive archive query",
                 "inconclusive archive query",
                 EvalFailureKind::Network,
@@ -162,12 +164,12 @@ fn fetch(worktree: &Path, url: &str) -> Result<String, EvalDiag> {
 }
 
 fn token_param(token: &str) -> String {
-    let mut result = String::new();
+    let mut result = String::with_capacity(token.len());
     for byte in token.bytes() {
         if byte.is_ascii_alphanumeric() {
             result.push(byte as char);
         } else {
-            result.push_str(&format!("%{byte:02X}"));
+            let _ = write!(result, "%{byte:02X}");
         }
     }
     result
@@ -219,28 +221,27 @@ struct Index {
     revisions: BTreeMap<String, String>,
 }
 
-impl Index {
-    fn revision(
-        &mut self,
-        i: usize,
-        get: &mut impl FnMut(&str) -> Result<String, EvalDiag>,
-    ) -> Result<String, EvalDiag> {
-        let entry = &self.entries[i];
-        if let Some(sha) = self.revisions.get(&entry.key) {
-            return Ok(sha.clone());
-        }
-        let body = get(&format!("{BUCKET}/{}git-revision", entry.key))?;
-        let sha = body.trim();
-        if !is_sha(sha) || !sha.starts_with(&entry.short) {
-            return Err(inconclusive(format!(
-                "invalid git-revision for {}",
-                entry.key
-            )));
-        }
-        self.revisions.insert(entry.key.clone(), sha.into());
-        Ok(sha.into())
+fn lookup_revision(
+    revisions: &mut BTreeMap<String, String>,
+    entry: &Publication,
+    get: &mut impl FnMut(&str) -> Result<String, EvalDiag>,
+) -> Result<String, EvalDiag> {
+    if let Some(sha) = revisions.get(&entry.key) {
+        return Ok(sha.clone());
     }
+    let body = get(&format!("{BUCKET}/{}git-revision", entry.key))?;
+    let sha = body.trim();
+    if !is_sha(sha) || !sha.starts_with(&entry.short) {
+        return Err(inconclusive(format!(
+            "invalid git-revision for {}",
+            entry.key
+        )));
+    }
+    revisions.insert(entry.key.clone(), sha.into());
+    Ok(sha.into())
+}
 
+impl Index {
     fn earlier(
         &mut self,
         candidate: &str,
@@ -248,21 +249,20 @@ impl Index {
         mut get: impl FnMut(&str) -> Result<String, EvalDiag>,
     ) -> Result<Option<String>, EvalDiag> {
         let mut seen = BTreeSet::new();
-        let mut before = None;
-        for i in 0..self.entries.len() {
-            let entry = &self.entries[i];
-            if let Some((series, number)) = &before {
-                if (&entry.series, entry.number) >= (series, *number) {
+        let mut before: Option<(&str, u64)> = None;
+        for entry in &self.entries {
+            if let Some((series, number)) = before {
+                if (entry.series.as_str(), entry.number) >= (series, number) {
                     continue;
                 }
-                let sha = self.revision(i, &mut get)?;
+                let sha = lookup_revision(&mut self.revisions, entry, &mut get)?;
                 if sha != candidate && seen.insert(sha.clone()) && seen.len() > index {
                     return Ok(Some(sha));
                 }
             } else if candidate.starts_with(&entry.short)
-                && self.revision(i, &mut get)? == candidate
+                && lookup_revision(&mut self.revisions, entry, &mut get)? == candidate
             {
-                before = Some((self.entries[i].series.clone(), self.entries[i].number));
+                before = Some((entry.series.as_str(), entry.number));
             }
         }
         Ok(None)
@@ -270,17 +270,20 @@ impl Index {
 }
 
 fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSource, EvalDiag> {
-    let uri = format!(
-        "github:{}/{}/{rev}",
-        primary.fields["owner"], primary.fields["repo"]
-    );
+    let (Some(owner), Some(repo)) = (primary.fields.get("owner"), primary.fields.get("repo"))
+    else {
+        return Err(EvalDiag::from_error(
+            "primary locked source missing owner or repo",
+            EvalFailureKind::LocalModule,
+        ));
+    };
+    let uri = format!("github:{owner}/{repo}/{rev}");
     let args = ["flake", "metadata", "--json", &uri];
-    let command = format_command("nix", &args);
     let (json, _) = run_process(worktree, "nix", &args, false)
-        .and_then(|out| check_command_output(&command, &out, None))
+        .and_then(|out| check_command_output(|| format_command("nix", &args), &out, None))
         .map_err(|err| {
             EvalDiag::from_nix(
-                err,
+                &err,
                 "inconclusive publication fetch",
                 "cannot pin publication",
                 EvalFailureKind::Other,
@@ -288,7 +291,13 @@ fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSourc
         })?;
     let metadata: serde_json::Value =
         serde_json::from_str(&json).map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
-    let source = LockedSource::from_json(&metadata["locked"])
+    let locked_value = metadata.get("locked").ok_or_else(|| {
+        EvalDiag::from_error(
+            "Nix flake metadata response missing 'locked' section",
+            EvalFailureKind::Other,
+        )
+    })?;
+    let source = LockedSource::from_json(locked_value)
         .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
     if !source.is_official_nixpkgs() || source.rev() != Some(rev) {
         return Err(EvalDiag::from_error(
@@ -382,12 +391,12 @@ impl Releases {
 
 /// Anti-Corruption Layer adapter for the public `nix-releases` S3 archive.
 #[derive(Debug, Default)]
-pub struct S3ReleaseArchiveAdapter {
+pub(crate) struct S3ReleaseArchiveAdapter {
     inner: RefCell<Releases>,
 }
 
 impl S3ReleaseArchiveAdapter {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 }
@@ -408,9 +417,7 @@ impl ReleaseArchivePort for S3ReleaseArchiveAdapter {
         index: usize,
         worktree: &Path,
     ) -> Result<Option<LockedSource>, EvalDiag> {
-        self.inner
-            .borrow_mut()
-            .source(lock, input, index, worktree)
+        self.inner.borrow_mut().source(lock, input, index, worktree)
     }
 
     fn metrics(&self) -> String {
@@ -544,5 +551,27 @@ mod tests {
         assert!(
             Publication::parse("nixpkgs/", "nixpkgs/nixpkgs-25.11pre42.aaaaaaaaaaaa/").is_some()
         );
+    }
+
+    #[test]
+    fn publication_and_channel_parsers_never_panic_on_arbitrary_utf8() {
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let alphabet = [
+            'n', 'i', 'x', 'o', 's', 'p', 'r', 'e', '0', '2', '5', 'a', '.', '-', '/', 'é', '🦀',
+        ];
+        for len in 0..=40 {
+            for _ in 0..24 {
+                let mut candidate = String::with_capacity(len);
+                for _ in 0..len {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    candidate.push(alphabet[(seed as usize) % alphabet.len()]);
+                }
+                let _ = channel_prefix(&candidate);
+                let _ = Publication::parse("nixos/unstable/", &candidate);
+                let _ = Publication::parse("nixpkgs/", &candidate);
+            }
+        }
     }
 }

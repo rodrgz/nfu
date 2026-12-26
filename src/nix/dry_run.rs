@@ -2,6 +2,8 @@ use std::fs;
 
 use crate::resolution::DryRunPlan;
 
+use super::{contains_ascii_ci, ends_with_ascii_ci, starts_with_ascii_ci};
+
 pub(crate) fn parse_dry_run_output(stderr: &str) -> DryRunPlan {
     enum Section {
         None,
@@ -22,15 +24,16 @@ pub(crate) fn parse_dry_run_output(stderr: &str) -> DryRunPlan {
             section = Section::None;
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.ends_with("will be built:")
-            && (lower.starts_with("this derivation ") || lower.starts_with("these "))
+        if ends_with_ascii_ci(trimmed, "will be built:")
+            && (starts_with_ascii_ci(trimmed, "this derivation ")
+                || starts_with_ascii_ci(trimmed, "these "))
         {
             section = Section::Build;
             continue;
         }
-        if lower.contains("will be fetched")
-            && (lower.starts_with("this path ") || lower.starts_with("these "))
+        if contains_ascii_ci(trimmed, "will be fetched")
+            && (starts_with_ascii_ci(trimmed, "this path ")
+                || starts_with_ascii_ci(trimmed, "these "))
         {
             section = Section::Fetch;
             continue;

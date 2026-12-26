@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use crate::history::HistoryReadPort;
@@ -16,108 +16,49 @@ use super::{
 };
 
 pub(crate) struct CandidateEvalResult {
-    pub policy: EffectivePolicy,
-    pub packages: Vec<ManagedPackage>,
-    pub selected_overrides: BTreeMap<String, OverrideEntry>,
-    pub planned_local_builds: Vec<String>,
+    pub(crate) policy: EffectivePolicy,
+    pub(crate) packages: Vec<ManagedPackage>,
+    pub(crate) selected_overrides: BTreeMap<String, OverrideEntry>,
+    pub(crate) planned_local_builds: Vec<String>,
 }
 
 pub(crate) struct EvaluationContext<'a> {
-    pub nix: &'a dyn NixResolutionPort,
-    pub releases: &'a dyn ReleaseArchivePort,
-    pub history: &'a dyn HistoryReadPort,
-    pub observer: &'a dyn RunObserverPort,
-    pub worktree: &'a Path,
-    pub config: &'a RepoConfig,
-    pub target: &'a TargetConfig,
-    pub candidate_flake_lock: &'a FlakeLock,
-    pub worktree_lock: NfuLock,
-    pub write_lock: &'a dyn Fn(&NfuLock) -> Result<(), EvalDiag>,
-    pub discover_baseline: &'a dyn Fn(&EffectivePolicy) -> Result<Vec<ManagedPackage>, EvalDiag>,
-    pub dry_run_only: bool,
-    pub verbose: bool,
+    pub(crate) nix: &'a dyn NixResolutionPort,
+    pub(crate) releases: &'a dyn ReleaseArchivePort,
+    pub(crate) history: &'a dyn HistoryReadPort,
+    pub(crate) observer: &'a dyn RunObserverPort,
+    pub(crate) worktree: &'a Path,
+    pub(crate) config: &'a RepoConfig,
+    pub(crate) target: &'a TargetConfig,
+    pub(crate) candidate_flake_lock: &'a FlakeLock,
+    pub(crate) worktree_lock: NfuLock,
+    pub(crate) write_lock: &'a dyn Fn(&NfuLock) -> Result<(), EvalDiag>,
+    pub(crate) discover_baseline:
+        &'a dyn Fn(&EffectivePolicy) -> Result<Vec<ManagedPackage>, EvalDiag>,
+    pub(crate) dry_run_only: bool,
+    pub(crate) verbose: bool,
 }
 
 struct BatchDryRunSummary {
-    raw_built_set: BTreeSet<String>,
+    raw_built_set: HashSet<String>,
     has_non_trivial_builds: bool,
     force_individual_probe: bool,
 }
 
+#[derive(Default)]
 struct ProbeCache {
-    evaluated: BTreeMap<String, Result<String, NixFailure>>,
-    plans: BTreeMap<String, Result<DryRunPlan, NixFailure>>,
-}
-
-impl ProbeCache {
-    fn new() -> Self {
-        Self {
-            evaluated: BTreeMap::new(),
-            plans: BTreeMap::new(),
-        }
-    }
+    evaluated: HashMap<String, Result<String, NixFailure>>,
+    plans: HashMap<String, Result<DryRunPlan, NixFailure>>,
 }
 
 pub(crate) fn evaluate_candidate_in_worktree(
-    context: EvaluationContext<'_>,
+    context: &EvaluationContext<'_>,
 ) -> Result<CandidateEvalResult, EvalDiag> {
     let mut worktree_lock = context.worktree_lock.clone();
-
-    // Empty this target's overrides before evaluating any package.
-    worktree_lock.set_overrides_for_target(
-        &context.target.name,
-        context.config.is_multi_target(),
-        BTreeMap::new(),
-    );
-    (context.write_lock)(&worktree_lock)?;
-
-    context
-        .nix
-        .preflight_target_eval(context.worktree, context.target)
-        .map_err(|e| {
-            EvalDiag::from_nix(
-                e,
-                "inconclusive network error during evaluation",
-                "local module or flake evaluation error",
-                EvalFailureKind::LocalModule,
-            )
-        })?;
-
-    let policy =
-        resolve_effective_policy(context.nix, context.worktree, context.config, context.target)
-            .map_err(|e| {
-                EvalDiag::from_nix(
-                    e,
-                    "network error reading policy",
-                    "local module error reading programs.nfu policy",
-                    EvalFailureKind::LocalModule,
-                )
-            })?;
-
-    context
-        .candidate_flake_lock
-        .root_input_locked(&policy.inputs.primary)
-        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
-
-    context.observer.emit(RunEvent::Status(&format!(
-        "Discovering managed packages for '{}'...",
-        context.target.name
-    )));
+    let policy = prepare_candidate_policy(context, &mut worktree_lock)?;
     let steps = policy.fallback.steps();
-    if context.verbose {
-        context.observer.emit(RunEvent::Verbose(&format!(
-            "[{}] order: {}",
-            context.target.name,
-            steps
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" → ")
-        )));
-        for note in &policy.diagnostics {
-            context.observer.emit(RunEvent::Verbose(note));
-        }
-    }
+    log_policy_overview(context, &policy, &steps);
+
     if !policy.fallback.enable {
         return Ok(CandidateEvalResult {
             policy,
@@ -127,7 +68,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         });
     }
 
-    let mut packages = discover_with_baseline_fallback(&context, &policy)?;
+    let mut packages = discover_with_baseline_fallback(context, &policy)?;
     if packages.is_empty() {
         return Ok(CandidateEvalResult {
             policy,
@@ -137,7 +78,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         });
     }
 
-    let batch = run_batch_primary_dry_run(&context, &packages)?;
+    let batch = run_batch_primary_dry_run(context, &packages)?;
     let candidate_primary_rev = context
         .candidate_flake_lock
         .root_input_rev(&policy.inputs.primary);
@@ -153,7 +94,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
     };
 
     let resolver = PackageResolver {
-        context: &context,
+        context,
         worktree_lock: &worktree_lock,
         policy: &policy,
         steps: &steps,
@@ -175,7 +116,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
     );
     (context.write_lock)(&worktree_lock)?;
 
-    verify_combined_lock_and_versions(&context, &mut packages, &selected_overrides)?;
+    verify_combined_lock_and_versions(context, &mut packages, &selected_overrides)?;
 
     if context.verbose && steps.iter().any(|s| matches!(s, FallbackStep::Cache(_))) {
         context
@@ -190,6 +131,78 @@ pub(crate) fn evaluate_candidate_in_worktree(
     })
 }
 
+fn prepare_candidate_policy(
+    context: &EvaluationContext<'_>,
+    worktree_lock: &mut NfuLock,
+) -> Result<EffectivePolicy, EvalDiag> {
+    // Empty this target's overrides before evaluating any package.
+    worktree_lock.set_overrides_for_target(
+        &context.target.name,
+        context.config.is_multi_target(),
+        BTreeMap::new(),
+    );
+    (context.write_lock)(worktree_lock)?;
+
+    context
+        .nix
+        .preflight_target_eval(context.worktree, context.target)
+        .map_err(|e| {
+            EvalDiag::from_nix(
+                &e,
+                "inconclusive network error during evaluation",
+                "local module or flake evaluation error",
+                EvalFailureKind::LocalModule,
+            )
+        })?;
+
+    let policy = resolve_effective_policy(
+        context.nix,
+        context.worktree,
+        context.config,
+        context.target,
+    )
+    .map_err(|e| {
+        EvalDiag::from_nix(
+            &e,
+            "network error reading policy",
+            "local module error reading programs.nfu policy",
+            EvalFailureKind::LocalModule,
+        )
+    })?;
+
+    context
+        .candidate_flake_lock
+        .root_input_locked(&policy.inputs.primary)
+        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
+
+    Ok(policy)
+}
+
+fn log_policy_overview(
+    context: &EvaluationContext<'_>,
+    policy: &EffectivePolicy,
+    steps: &[FallbackStep],
+) {
+    context.observer.emit(RunEvent::Status(&format!(
+        "Discovering managed packages for '{}'...",
+        context.target.name
+    )));
+    if context.verbose {
+        context.observer.emit(RunEvent::Verbose(&format!(
+            "[{}] order: {}",
+            context.target.name,
+            steps
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" → ")
+        )));
+        for note in &policy.diagnostics {
+            context.observer.emit(RunEvent::Verbose(note));
+        }
+    }
+}
+
 fn discover_with_baseline_fallback(
     context: &EvaluationContext<'_>,
     policy: &EffectivePolicy,
@@ -197,7 +210,7 @@ fn discover_with_baseline_fallback(
     match discover_packages(context.nix, context.worktree, context.target, policy) {
         Ok(pkgs) => Ok(pkgs),
         Err(e) if e.aborts_resolution() => Err(EvalDiag::from_nix(
-            e,
+            &e,
             "network error during package discovery",
             "",
             EvalFailureKind::LocalModule,
@@ -211,7 +224,7 @@ fn discover_with_baseline_fallback(
             )
             .map_err(|e| {
                 EvalDiag::from_nix(
-                    e,
+                    &e,
                     "network error probing baseline packages",
                     "",
                     EvalFailureKind::LocalModule,
@@ -226,7 +239,7 @@ fn discover_with_baseline_fallback(
                 Err(diag)
             }
             _ => Err(EvalDiag::from_nix(
-                candidate_error,
+                &candidate_error,
                 "network error during package discovery",
                 "local module error during package discovery",
                 EvalFailureKind::LocalModule,
@@ -243,7 +256,7 @@ fn run_batch_primary_dry_run(
         "Querying binary cache for {} managed package(s)...",
         packages.len()
     )));
-    let mut batch_installables = Vec::new();
+    let mut batch_installables = Vec::with_capacity(packages.len());
     for pkg in packages {
         if pkg.eval_ok {
             let inst = context
@@ -264,7 +277,7 @@ fn run_batch_primary_dry_run(
             Ok(plan) => (plan, false),
             Err(e) if e.aborts_resolution() => {
                 return Err(EvalDiag::from_nix(
-                    e,
+                    &e,
                     "network error querying binary cache",
                     "dry-run failed on primary channel",
                     EvalFailureKind::Other,
@@ -276,7 +289,7 @@ fn run_batch_primary_dry_run(
                     .preflight_target_eval(context.worktree, context.target)
                     .map_err(|preflight_err| {
                         EvalDiag::from_nix(
-                            preflight_err,
+                            &preflight_err,
                             "inconclusive network error during evaluation",
                             "local module or flake evaluation error",
                             EvalFailureKind::LocalModule,
@@ -304,7 +317,7 @@ fn run_batch_primary_dry_run(
             batch_plan.will_be_fetched.len()
         )));
     }
-    let raw_built_set: BTreeSet<String> = batch_plan.will_be_built.iter().cloned().collect();
+    let raw_built_set: HashSet<String> = batch_plan.will_be_built.into_iter().collect();
     let has_non_trivial_builds = !non_trivial_batch.is_empty();
     let any_direct_drv_match = packages
         .iter()
@@ -356,11 +369,11 @@ impl PackageResolver<'_> {
 
         let primary_needs_probe = !pkg.eval_ok
             || batch.force_individual_probe
-            || (policy.fallback.order.is_some() && batch.has_non_trivial_builds)
+            || (policy.fallback.is_ordered() && batch.has_non_trivial_builds)
             || (batch.has_non_trivial_builds
                 && !pkg.drv_path.is_empty()
                 && batch.raw_built_set.contains(&pkg.drv_path))
-            || policy.fallback.remote_cache_check;
+            || policy.fallback.remote_cache_check();
 
         if !primary_needs_probe {
             // Fast path: 0 local builds in batched dry-run -> approved on primary!
@@ -376,7 +389,15 @@ impl PackageResolver<'_> {
         // Ensure worktree nfu.lock has NO override for this package while probing primary.
         self.write_probe_override(None)?;
 
-        let primary_outcome = if !pkg.eval_ok {
+        let primary_outcome = if pkg.eval_ok {
+            self.probe.probe_package_candidate(
+                &inst,
+                pkg,
+                &policy.inputs.primary,
+                &FallbackStep::Primary,
+                None,
+            )?
+        } else {
             ProbeOutcome::Failed {
                 reason: OverrideReason::EvalFailure,
                 detail: format!("primary ({}) failed evaluation", policy.inputs.primary),
@@ -385,17 +406,9 @@ impl PackageResolver<'_> {
                     pkg.attr
                 ),
             }
-        } else {
-            self.probe.probe_package_candidate(
-                &inst,
-                pkg,
-                &policy.inputs.primary,
-                &FallbackStep::Primary,
-                None,
-            )?
         };
 
-        let (primary_reason, primary_detail, mut failure_log) = match primary_outcome {
+        let (primary_reason, primary_detail, failure_log) = match primary_outcome {
             outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
                 record_selected_package(
                     &pkg.attr,
@@ -412,13 +425,36 @@ impl PackageResolver<'_> {
                 log,
             } => {
                 context.observer.emit(RunEvent::Status(&format!(
-                    "Probing fallback for '{}' ({})...",
-                    pkg.attr, detail
+                    "Probing fallback for '{}' ({detail})...",
+                    pkg.attr
                 )));
                 (reason, detail, log)
             }
         };
 
+        self.probe_fallback_steps(
+            pkg,
+            &inst,
+            primary_reason,
+            primary_detail,
+            failure_log,
+            selected_overrides,
+            planned_local_builds,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_fallback_steps(
+        &self,
+        pkg: &ManagedPackage,
+        inst: &str,
+        primary_reason: OverrideReason,
+        primary_detail: String,
+        mut failure_log: String,
+        selected_overrides: &mut BTreeMap<String, OverrideEntry>,
+        planned_local_builds: &mut Vec<String>,
+    ) -> Result<(), EvalDiag> {
+        let context = self.context;
         let mut details = vec![primary_detail];
         if context.verbose && !self.steps.contains(&FallbackStep::Secondary) {
             context
@@ -426,7 +462,7 @@ impl PackageResolver<'_> {
                 .emit(RunEvent::Verbose("secondary disabled by effective policy"));
         }
 
-        let mut cache = ProbeCache::new();
+        let mut cache = ProbeCache::default();
         for step in self.steps.iter().skip(1) {
             let attempts = if matches!(step, FallbackStep::Cache(_)) {
                 context.releases.limit()
@@ -440,39 +476,34 @@ impl PackageResolver<'_> {
                     // The package exception already attempted this build.
                     break;
                 }
-                let (source, label) = match candidate_for_step(context, policy, pkg, step, index)? {
-                    Candidate::Skip(message) => {
-                        if context.verbose {
-                            context.observer.emit(RunEvent::Verbose(&message));
+                let (source, label) =
+                    match candidate_for_step(context, self.policy, pkg, step, index)? {
+                        Candidate::Skip(message) => {
+                            if context.verbose {
+                                context.observer.emit(RunEvent::Verbose(&message));
+                            }
+                            details.push(message);
+                            break;
                         }
-                        details.push(message);
-                        break;
-                    }
-                    Candidate::Probe(source, label) => (source, label),
-                };
+                        Candidate::Probe(source, label) => (source, label),
+                    };
                 let probe_entry = source.map(|source| OverrideEntry {
                     source,
-                    reason: primary_reason.clone(),
+                    reason: primary_reason,
                     detail: details.join("; "),
                     candidate_nixpkgs_rev: self.candidate_primary_rev.map(str::to_owned),
                 });
                 self.write_probe_override(
                     probe_entry.clone().map(|entry| (pkg.attr.clone(), entry)),
                 )?;
-                let outcome = self.probe_fallback(
-                    pkg,
-                    &inst,
-                    step,
-                    &label,
-                    probe_entry.as_ref(),
-                    &mut cache,
-                )?;
+                let outcome =
+                    self.probe_fallback(pkg, inst, step, &label, probe_entry.as_ref(), &mut cache)?;
                 match outcome {
                     outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
                         if context.verbose {
                             context.observer.emit(RunEvent::Verbose(&format!(
-                                "  -> '{}' resolved via {}",
-                                pkg.attr, label
+                                "  -> '{}' resolved via {label}",
+                                pkg.attr
                             )));
                         }
                         record_selected_package(
@@ -487,8 +518,8 @@ impl PackageResolver<'_> {
                     ProbeOutcome::Failed { detail, log, .. } => {
                         if context.verbose {
                             context.observer.emit(RunEvent::Verbose(&format!(
-                                "  -> '{}' failed on {}: {}",
-                                pkg.attr, label, detail
+                                "  -> '{}' failed on {label}: {detail}",
+                                pkg.attr
                             )));
                         }
                         details.push(detail);
@@ -523,9 +554,10 @@ impl PackageResolver<'_> {
 
         let base = package_installable(self.context.target, &pkg.attr)?;
         let result = cache.evaluated.entry(rev.to_owned()).or_insert_with(|| {
-            self.context
-                .nix
-                .eval_raw(self.context.worktree, &format!("{base}.passthru.nfuRevision"))
+            self.context.nix.eval_raw(
+                self.context.worktree,
+                &format!("{base}.passthru.nfuRevision"),
+            )
         });
         match result {
             Ok(actual) if actual.trim() == rev => {
@@ -550,7 +582,8 @@ impl PackageResolver<'_> {
                     log: e.format_diagnostic(),
                 })
             }
-            _ => Err(overlay_failure(&pkg.attr, rev, result.as_ref().err())),
+            Ok(_) => Err(overlay_failure(&pkg.attr, rev, None)),
+            Err(err) => Err(overlay_failure(&pkg.attr, rev, Some(err))),
         }
     }
 }
@@ -583,7 +616,7 @@ fn verify_combined_lock_and_versions(
             Ok(version) => pkg.version = version,
             Err(e) if e.aborts_resolution() => {
                 return Err(EvalDiag::from_nix(
-                    e,
+                    &e,
                     "reading package version",
                     "",
                     EvalFailureKind::Other,
@@ -636,7 +669,7 @@ fn overlay_failure(attr: &str, rev: &str, error: Option<&NixFailure>) -> EvalDia
     };
     match error {
         Some(e) => EvalDiag::from_nix(
-            e.clone(),
+            e,
             "network error verifying overlay",
             &message,
             EvalFailureKind::LocalModule,

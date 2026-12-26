@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::Value;
@@ -17,11 +18,35 @@ mod releases;
 mod remote_cache;
 
 use dry_run::{is_trivial_local_drv, parse_dry_run_output};
-pub use releases::S3ReleaseArchiveAdapter;
+pub(crate) use releases::S3ReleaseArchiveAdapter;
 use remote_cache::RemoteCacheMemo;
 
+const NETWORK_ERROR_PATTERNS: &[&str] = &[
+    "unable to download",
+    "couldn't resolve host",
+    "could not resolve host",
+    "failed to connect",
+    "connection reset by peer",
+    "couldn't connect to server",
+    "http error 429",
+    "tls handshake",
+    "ssl certificate problem",
+    "connection timed out",
+    "operation timed out",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "ssl connect error",
+    "don't have internet access",
+    "http error 500",
+    "http error 502",
+    "http error 503",
+    "http error 504",
+    "error querying substituter",
+    "substituter returned",
+];
+
 #[derive(Debug)]
-pub struct NixCliAdapter {
+pub(crate) struct NixCliAdapter {
     pub(crate) remote_cache_memo: RefCell<RemoteCacheMemo>,
     pub(crate) supports_json_format: Cell<bool>,
 }
@@ -36,12 +61,11 @@ impl Default for NixCliAdapter {
 }
 
 impl NixCliAdapter {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     pub(crate) fn run_raw_command<S: AsRef<str>>(
-        &self,
         cwd: &Path,
         args: &[S],
         stream_output: bool,
@@ -50,37 +74,37 @@ impl NixCliAdapter {
     }
 
     pub(crate) fn eval_json(
-        &self,
         cwd: &Path,
         installable: &str,
         apply: Option<&str>,
     ) -> Result<Value, NixFailure> {
-        let mut args = vec!["eval", "--json", "--no-update-lock-file", installable];
+        let mut args = Vec::with_capacity(if apply.is_some() { 6 } else { 4 });
+        args.extend(["eval", "--json", "--no-update-lock-file", installable]);
         if let Some(expression) = apply {
             args.push("--apply");
             args.push(expression);
         }
-        let command = format_command("nix", &args);
-        let output = self.run_raw_command(cwd, &args, false)?;
-        let (stdout, _) = check_command_output(&command, &output, None)?;
-        serde_json::from_str(&stdout)
-            .map_err(|error| parse_failure(&command, stdout, error.to_string()))
+        let output = Self::run_raw_command(cwd, &args, false)?;
+        let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
+        serde_json::from_str(&stdout).map_err(|error| {
+            parse_failure(&format_command("nix", &args), stdout, error.to_string())
+        })
     }
 }
 
 impl FlakeInspectorPort for NixCliAdapter {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure> {
         let args = ["flake", "show", "--json", "--no-update-lock-file", "."];
-        let command = format_command("nix", &args);
-        let output = self.run_raw_command(cwd, &args, false)?;
-        let (stdout, _) = check_command_output(&command, &output, None)?;
-        serde_json::from_str(&stdout)
-            .map_err(|error| parse_failure(&command, stdout, error.to_string()))
+        let output = Self::run_raw_command(cwd, &args, false)?;
+        let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
+        serde_json::from_str(&stdout).map_err(|error| {
+            parse_failure(&format_command("nix", &args), stdout, error.to_string())
+        })
     }
 
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure> {
         let installable = format!(".#{attr}");
-        let value = self.eval_json(cwd, &installable, Some("builtins.attrNames"))?;
+        let value = Self::eval_json(cwd, &installable, Some("builtins.attrNames"))?;
         serde_json::from_value(value).map_err(|error| {
             parse_failure(
                 &format!(
@@ -99,13 +123,13 @@ impl FlakeInspectorPort for NixCliAdapter {
             args.push("--");
             args.extend(inputs.iter().map(String::as_str));
         }
-        let command = format_command("nix", &args);
-        let output = self.run_raw_command(cwd, &args, false)?;
-        let (stdout, stderr) = check_command_output(&command, &output, None)?;
+        let output = Self::run_raw_command(cwd, &args, false)?;
+        let (stdout, stderr) =
+            check_command_output(|| format_command("nix", &args), &output, None)?;
         if let Some(warning) = unmatched_flake_input_warning(&stderr) {
             return Err(NixFailure {
                 kind: NixFailureKind::EvalOrBuildFailure,
-                command,
+                command: format_command("nix", &args),
                 exit_code: output.status.code(),
                 stdout,
                 stderr,
@@ -123,9 +147,8 @@ impl PackageDiscoveryPort for NixCliAdapter {
             Ok(())
         } else {
             let args = ["flake", "metadata", "--json", "--no-update-lock-file", "."];
-            let command = format_command("nix", &args);
-            let output = self.run_raw_command(cwd, &args, false)?;
-            check_command_output(&command, &output, None).map(|_| ())
+            let output = Self::run_raw_command(cwd, &args, false)?;
+            check_command_output(|| format_command("nix", &args), &output, None).map(|_| ())
         }
     }
 
@@ -143,9 +166,8 @@ impl PackageDiscoveryPort for NixCliAdapter {
             "--no-update-lock-file",
             spec_attr.as_str(),
         ];
-        let command = format_command("nix", &args);
-        let output = self.run_raw_command(cwd, &args, false)?;
-        let stdout = match check_command_output(&command, &output, None) {
+        let output = Self::run_raw_command(cwd, &args, false)?;
+        let stdout = match check_command_output(|| format_command("nix", &args), &output, None) {
             Ok((stdout, _)) => stdout,
             Err(error) => {
                 if error.kind == NixFailureKind::NetworkInconclusive
@@ -153,20 +175,19 @@ impl PackageDiscoveryPort for NixCliAdapter {
                 {
                     return Err(error);
                 }
-                let lower = error.stderr.to_ascii_lowercase();
-                if lower.contains("does not provide attribute")
-                    || lower.contains("attribute 'nfu' missing")
-                    || lower.contains("attribute '_internal' missing")
-                    || lower.contains("attribute 'programs' missing")
+                if contains_ascii_ci(&error.stderr, "does not provide attribute")
+                    || contains_ascii_ci(&error.stderr, "attribute 'nfu' missing")
+                    || contains_ascii_ci(&error.stderr, "attribute '_internal' missing")
+                    || contains_ascii_ci(&error.stderr, "attribute 'programs' missing")
                 {
                     return Ok(None);
                 }
                 return Err(error);
             }
         };
-        serde_json::from_str(&stdout)
-            .map(Some)
-            .map_err(|error| parse_failure(&command, stdout, error.to_string()))
+        serde_json::from_str(&stdout).map(Some).map_err(|error| {
+            parse_failure(&format_command("nix", &args), stdout, error.to_string())
+        })
     }
 
     fn discover_packages_via_module(
@@ -174,7 +195,7 @@ impl PackageDiscoveryPort for NixCliAdapter {
         cwd: &Path,
         target: &TargetConfig,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        discovery::discover_packages_via_module(self, cwd, target)
+        discovery::discover_packages_via_module(cwd, target)
     }
 
     fn discover_packages_auto_standalone(
@@ -184,7 +205,7 @@ impl PackageDiscoveryPort for NixCliAdapter {
         primary_input: &str,
         packages_cfg: &PackagesConfig,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        discovery::discover_packages_auto_standalone(self, cwd, target, primary_input, packages_cfg)
+        discovery::discover_packages_auto_standalone(cwd, target, primary_input, packages_cfg)
     }
 
     fn resolve_explicit_packages(
@@ -193,16 +214,15 @@ impl PackageDiscoveryPort for NixCliAdapter {
         target: &TargetConfig,
         packages_cfg: &PackagesConfig,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        discovery::resolve_explicit_packages(self, cwd, target, packages_cfg)
+        discovery::resolve_explicit_packages(cwd, target, packages_cfg)
     }
 }
 
 impl BuildProbePort for NixCliAdapter {
     fn eval_raw(&self, cwd: &Path, installable: &str) -> Result<String, NixFailure> {
         let args = ["eval", "--raw", "--no-update-lock-file", installable];
-        let command = format_command("nix", &args);
-        let output = self.run_raw_command(cwd, &args, false)?;
-        let (stdout, _) = check_command_output(&command, &output, None)?;
+        let output = Self::run_raw_command(cwd, &args, false)?;
+        let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
         Ok(stdout.trim().to_string())
     }
 
@@ -223,18 +243,17 @@ impl BuildProbePort for NixCliAdapter {
             "raw",
         ]);
         args.extend(installables.iter().map(String::as_str));
-        let command = format_command("nix", &args);
-        let output = self.run_raw_command(cwd, &args, false)?;
-        let (_, stderr) = check_command_output(&command, &output, None)?;
+        let output = Self::run_raw_command(cwd, &args, false)?;
+        let (_, stderr) = check_command_output(|| format_command("nix", &args), &output, None)?;
         Ok(parse_dry_run_output(&stderr))
     }
 
     fn configured_substituters(&self, cwd: &Path) -> Vec<String> {
         let mut urls = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::new();
         for key in ["substituters", "extra-substituters"] {
             let args = ["config", "show", key];
-            let Ok(output) = self.run_raw_command(cwd, &args, false) else {
+            let Ok(output) = Self::run_raw_command(cwd, &args, false) else {
                 continue;
             };
             if !output.status.success() {
@@ -242,8 +261,10 @@ impl BuildProbePort for NixCliAdapter {
             }
             let stdout = output.stdout_lossy();
             for token in stdout.split_whitespace() {
-                if !token.is_empty() && seen.insert(token.to_string()) {
-                    urls.push(token.to_string());
+                if !token.is_empty() && !seen.contains(token) {
+                    let owned = token.to_owned();
+                    seen.insert(owned.clone());
+                    urls.push(owned);
                 }
             }
         }
@@ -271,15 +292,13 @@ impl BuildProbePort for NixCliAdapter {
     ) -> Result<(), NixFailure> {
         let (bin, args) = resolve_build_invocation(build_command, installable, stream_output);
         let output = run_process(cwd, &bin, &args, stream_output)?;
-        let command = format_command(&bin, &args);
-        check_command_output(&command, &output, None).map(|_| ())
+        check_command_output(|| format_command(&bin, &args), &output, None).map(|_| ())
     }
 
     fn flake_check(&self, cwd: &Path, stream_output: bool) -> Result<(), NixFailure> {
         let args = ["flake", "check", "--no-update-lock-file"];
-        let output = self.run_raw_command(cwd, &args, stream_output)?;
-        let command = format_command("nix", &args);
-        check_command_output(&command, &output, None).map(|_| ())
+        let output = Self::run_raw_command(cwd, &args, stream_output)?;
+        check_command_output(|| format_command("nix", &args), &output, None).map(|_| ())
     }
 
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String> {
@@ -334,7 +353,9 @@ fn process_error_to_failure<S: AsRef<str>>(
 }
 
 pub(crate) fn format_command<S: AsRef<str>>(bin: &str, args: &[S]) -> String {
-    let mut command = bin.to_string();
+    let total_len = bin.len() + args.iter().map(|arg| arg.as_ref().len() + 1).sum::<usize>();
+    let mut command = String::with_capacity(total_len);
+    command.push_str(bin);
     for arg in args {
         command.push(' ');
         command.push_str(arg.as_ref());
@@ -342,51 +363,59 @@ pub(crate) fn format_command<S: AsRef<str>>(bin: &str, args: &[S]) -> String {
     command
 }
 
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+pub(crate) fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix_lower.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix_lower.as_bytes()))
+}
+
+pub(crate) fn ends_with_ascii_ci(haystack: &str, suffix_lower: &str) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix_lower.len())
+        .and_then(|start| haystack.as_bytes().get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix_lower.as_bytes()))
+}
+
 fn is_network_error_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "unable to download",
-        "couldn't resolve host",
-        "could not resolve host",
-        "failed to connect",
-        "connection reset by peer",
-        "couldn't connect to server",
-        "http error 429",
-        "tls handshake",
-        "ssl certificate problem",
-        "connection timed out",
-        "operation timed out",
-        "temporary failure in name resolution",
-        "network is unreachable",
-        "ssl connect error",
-        "don't have internet access",
-        "http error 500",
-        "http error 502",
-        "http error 503",
-        "http error 504",
-        "error querying substituter",
-        "substituter returned",
-    ];
-    PATTERNS.iter().any(|pattern| lower.contains(pattern))
-        || (lower.contains("substituter") && lower.contains("failed"))
+    NETWORK_ERROR_PATTERNS
+        .iter()
+        .any(|pattern| contains_ascii_ci(text, pattern))
+        || (contains_ascii_ci(text, "substituter") && contains_ascii_ci(text, "failed"))
 }
 
 pub(crate) fn check_command_output(
-    command: &str,
+    command: impl FnOnce() -> String,
     output: &CommandOutput,
     fallback_summary: Option<&str>,
 ) -> Result<(String, String), NixFailure> {
     let stdout = output.stdout_lossy();
     let stderr = output.stderr_lossy();
-    let combined = format!("{stdout}\n{stderr}");
-    if is_network_error_text(&combined) {
+    let network_error = is_network_error_text(&stderr)
+        || is_network_error_text(&stdout)
+        || ((contains_ascii_ci(&stdout, "substituter")
+            || contains_ascii_ci(&stderr, "substituter"))
+            && (contains_ascii_ci(&stdout, "failed") || contains_ascii_ci(&stderr, "failed")));
+    if network_error {
         let summary = first_meaningful_line(&stderr)
             .or_else(|| first_meaningful_line(&stdout))
             .or_else(|| fallback_summary.map(str::to_string))
             .unwrap_or_else(|| "network or binary cache error".to_string());
         return Err(NixFailure {
             kind: NixFailureKind::NetworkInconclusive,
-            command: command.to_string(),
+            command: command(),
             exit_code: output.status.code(),
             stdout,
             stderr,
@@ -394,12 +423,13 @@ pub(crate) fn check_command_output(
         });
     }
     if !output.status.success() {
-        let summary = first_meaningful_line(&combined)
+        let summary = first_meaningful_line(&stderr)
+            .or_else(|| first_meaningful_line(&stdout))
             .or_else(|| fallback_summary.map(str::to_string))
             .unwrap_or_else(|| format!("command exited with {:?}", output.status.code()));
         return Err(NixFailure {
             kind: NixFailureKind::EvalOrBuildFailure,
-            command: command.to_string(),
+            command: command(),
             exit_code: output.status.code(),
             stdout,
             stderr,
@@ -433,10 +463,10 @@ fn first_meaningful_line(text: &str) -> Option<String> {
             })
             .take(3)
         {
-            summary.push_str(&format!(" | {}", line.trim_start_matches(['>', ' '])));
+            let _ = write!(summary, " | {}", line.trim_start_matches(['>', ' ']));
         }
         for dependency in failures.take(8) {
-            summary.push_str(&format!(" -> {}", dependency.trim_start_matches("error: ")));
+            let _ = write!(summary, " -> {}", dependency.trim_start_matches("error: "));
         }
         return Some(summary);
     }
@@ -458,9 +488,8 @@ fn unmatched_flake_input_warning(stderr: &str) -> Option<String> {
         .lines()
         .map(str::trim)
         .find(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.contains("does not match any input of this flake")
-                || (lower.contains("input '") && lower.contains("does not exist"))
+            contains_ascii_ci(line, "does not match any input of this flake")
+                || (contains_ascii_ci(line, "input '") && contains_ascii_ci(line, "does not exist"))
         })
         .map(str::to_string)
 }
@@ -477,7 +506,8 @@ fn parse_failure(command: &str, stdout: String, summary: String) -> NixFailure {
 }
 
 pub(crate) fn nix_string(value: &str) -> String {
-    let mut output = String::from("\"");
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push('"');
     for character in value.chars() {
         match character {
             '"' => output.push_str("\\\""),

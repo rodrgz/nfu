@@ -1,25 +1,27 @@
 //! Repository update policies.
 
 #[derive(Debug, thiserror::Error)]
-pub enum PolicyError {
+pub(crate) enum PolicyError {
     #[error(transparent)]
     Toml(#[from] toml::de::Error),
 
-    #[error("JSON parse error: {0}")]
+    #[error("failed to parse JSON: {0}")]
     Json(#[from] serde_json::Error),
 
     #[error("{0}")]
     Invalid(String),
 }
 
-pub type Result<T> = std::result::Result<T, PolicyError>;
+pub(crate) type Result<T> = std::result::Result<T, PolicyError>;
 
 mod effective_policy;
 mod order;
 mod repo_config;
 mod target;
 
-pub use effective_policy::{EffectivePolicy, ManagedPackage, parse_managed_packages};
-pub use order::{CacheUrl, FallbackStep, redacted_cache};
-pub use repo_config::{PackageMode, PackagesConfig, RepoConfig};
-pub use target::{TargetConfig, TargetType};
+pub(crate) use effective_policy::{EffectivePolicy, ManagedPackage, parse_managed_packages};
+pub(crate) use order::{CacheUrl, FallbackStep, redacted_cache};
+#[cfg(test)]
+pub(crate) use repo_config::{FallbackStrategy, LegacyFallbackOptions};
+pub(crate) use repo_config::{PackageMode, PackagesConfig, RepoConfig};
+pub(crate) use target::{TargetConfig, TargetType};

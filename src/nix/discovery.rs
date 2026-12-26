@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::Value;
@@ -10,21 +11,16 @@ use super::{NixCliAdapter, nix_string};
 pub(crate) const DISCOVERY_NIX: &str = include_str!("../../lib/discovery.nix");
 
 pub(crate) fn discover_packages_via_module(
-    adapter: &NixCliAdapter,
     cwd: &Path,
     target: &TargetConfig,
 ) -> Result<Vec<ManagedPackage>, NixFailure> {
     let installable = format!(".#{}", target.attr);
     let apply = "cfg: cfg.config.programs.nfu._internal.discover cfg";
-    let value = adapter.eval_json(cwd, &installable, Some(apply))?;
-    parse_managed_packages(
-        &value,
-        &format!("nix eval {} --apply '{}'", installable, apply),
-    )
+    let value = NixCliAdapter::eval_json(cwd, &installable, Some(apply))?;
+    parse_managed_packages(&value, &format!("nix eval {installable} --apply '{apply}'"))
 }
 
 pub(crate) fn discover_packages_auto_standalone(
-    adapter: &NixCliAdapter,
     cwd: &Path,
     target: &TargetConfig,
     primary_input: &str,
@@ -53,19 +49,15 @@ in discovery.discoverFromTarget {{
 }}"#,
         discovery = DISCOVERY_NIX,
         primary = nix_string(primary_input),
-        include = include,
-        exclude = exclude,
-        policy = policy,
     );
-    let value = adapter.eval_json(cwd, &installable, Some(&apply))?;
+    let value = NixCliAdapter::eval_json(cwd, &installable, Some(&apply))?;
     parse_managed_packages(
         &value,
-        &format!("nix eval {} --apply <auto-discovery>", installable),
+        &format!("nix eval {installable} --apply <auto-discovery>"),
     )
 }
 
 pub(crate) fn resolve_explicit_packages(
-    adapter: &NixCliAdapter,
     cwd: &Path,
     target: &TargetConfig,
     packages_cfg: &PackagesConfig,
@@ -74,19 +66,19 @@ pub(crate) fn resolve_explicit_packages(
         return Ok(Vec::new());
     }
     let pkgs_root = target.pkgs_attr_root().ok_or_else(|| {
-            let summary = "flake-attr target requires pkgs_attr in nfu.toml".to_string();
-            NixFailure {
-                kind: NixFailureKind::EvalOrBuildFailure,
-                command: "resolve_explicit_packages".to_string(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: summary.clone(),
-                summary,
-            }
-        })?;
+        let summary = "flake-attr target requires pkgs_attr in nfu.toml".to_string();
+        NixFailure {
+            kind: NixFailureKind::EvalOrBuildFailure,
+            command: "resolve_explicit_packages".to_string(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: summary.clone(),
+            summary,
+        }
+    })?;
 
     let apply = format!(
-        r#"pkgs:
+        r"pkgs:
 let
   discovery = (
 {discovery}
@@ -95,50 +87,49 @@ in discovery.discoverExplicit {{
   inherit pkgs;
   include = [ {include} ];
   policy = {{ {policy} }};
-}}"#,
+}}",
         discovery = DISCOVERY_NIX,
         include = nix_strings(&packages_cfg.include),
         policy = policy_map(packages_cfg),
     );
-    let value = adapter.eval_json(cwd, &pkgs_root, Some(&apply))?;
-    parse_managed_packages(
-        &value,
-        &format!("nix eval {} --apply <explicit>", pkgs_root),
-    )
+    let value = NixCliAdapter::eval_json(cwd, &pkgs_root, Some(&apply))?;
+    parse_managed_packages(&value, &format!("nix eval {pkgs_root} --apply <explicit>"))
 }
 
 fn nix_strings(values: &[String]) -> String {
-    values
-        .iter()
-        .map(|value| nix_string(value))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let cap = values.iter().map(|v| v.len() + 3).sum();
+    let mut out = String::with_capacity(cap);
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(&nix_string(value));
+    }
+    out
 }
 
 fn policy_map(packages_cfg: &PackagesConfig) -> String {
-    packages_cfg
-        .policy
-        .iter()
-        .map(|(attr, policy)| {
-            let allow = match policy.allow_local_build {
-                Some(true) => "true",
-                Some(false) => "false",
-                None => "null",
-            };
-            let check = policy
-                .check_attr
-                .as_deref()
-                .map(nix_string)
-                .unwrap_or_else(|| "null".to_string());
-            format!(
-                "{} = {{ allowLocalBuild = {}; checkAttr = {}; }};",
-                nix_string(attr),
-                allow,
-                check,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::new();
+    for (idx, (attr, policy)) in packages_cfg.policy.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let allow = match policy.allow_local_build {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        let check = policy
+            .check_attr
+            .as_deref()
+            .map_or_else(|| "null".to_string(), nix_string);
+        let _ = write!(
+            out,
+            "{} = {{ allowLocalBuild = {allow}; checkAttr = {check}; }};",
+            nix_string(attr),
+        );
+    }
+    out
 }
 
 fn parse_managed_packages(value: &Value, command: &str) -> Result<Vec<ManagedPackage>, NixFailure> {

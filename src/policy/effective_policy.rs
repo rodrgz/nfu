@@ -2,31 +2,31 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::repo_config::{
-    FallbackConfig, InputsConfig, PackagesConfig, RawBuildCommand, RawFallback, RawPackages,
-    RepoConfig,
+    FallbackConfig, FallbackStrategy, InputsConfig, LegacyFallbackOptions, PackagesConfig,
+    RawBuildCommand, RawFallback, RawPackages, RepoConfig,
 };
 use super::{PolicyError, Result, redacted_cache};
 
 /// Merged policy for a single target.
 #[derive(Debug, Clone)]
-pub struct EffectivePolicy {
-    pub from_nix_module: bool,
-    pub merged_discovery: bool,
-    pub diagnostics: Vec<String>,
-    pub build_command: Option<Vec<String>>,
-    pub inputs: InputsConfig,
-    pub fallback: FallbackConfig,
-    pub packages: PackagesConfig,
+pub(crate) struct EffectivePolicy {
+    pub(crate) from_nix_module: bool,
+    pub(crate) merged_discovery: bool,
+    pub(crate) diagnostics: Vec<String>,
+    pub(crate) build_command: Option<Vec<String>>,
+    pub(crate) inputs: InputsConfig,
+    pub(crate) fallback: FallbackConfig,
+    pub(crate) packages: PackagesConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManagedPackage {
-    pub attr: String,
-    pub check_attr: String,
-    pub allow_local_build: bool,
-    pub eval_ok: bool,
-    pub drv_path: String,
-    pub version: String,
+pub(crate) struct ManagedPackage {
+    pub(crate) attr: String,
+    pub(crate) check_attr: String,
+    pub(crate) allow_local_build: bool,
+    pub(crate) eval_ok: bool,
+    pub(crate) drv_path: String,
+    pub(crate) version: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,19 +51,22 @@ struct RawNixSpec {
 }
 
 impl EffectivePolicy {
-    pub fn from_nix_spec(spec: &Value, base: &RepoConfig) -> Result<Self> {
+    pub(crate) fn from_nix_spec(spec: &Value, base: &RepoConfig) -> Result<Self> {
         if !spec.is_object() {
             return Err(PolicyError::Invalid(
                 "programs.nfu._internal.spec must be a JSON object".to_string(),
             ));
         }
-        let mut spec = spec.clone();
-        let legacy_module = spec["version"] == 1;
-        if legacy_module {
-            strip_v1_defaults(&mut spec);
+        let legacy_module = spec.get("version").and_then(Value::as_u64) == Some(1);
+        let parsed: RawNixSpec = if legacy_module {
+            let mut stripped = spec.clone();
+            strip_v1_defaults(&mut stripped);
+            serde_json::from_value(stripped)
+        } else {
+            RawNixSpec::deserialize(spec)
         }
-        let parsed: RawNixSpec = serde_json::from_value(spec).map_err(|err| {
-            PolicyError::Invalid(format!("invalid programs.nfu._internal.spec: {}", err))
+        .map_err(|err| {
+            PolicyError::Invalid(format!("invalid programs.nfu._internal.spec: {err}"))
         })?;
 
         let mut explicit = Vec::new();
@@ -103,8 +106,8 @@ impl EffectivePolicy {
         parsed.packages.apply_to(&mut packages, &mut explicit);
         let mut diagnostics = base.diagnostics(&explicit, &inputs, &fallback);
         if explicit.contains(&"order")
-            && base.fallback.order.is_some()
-            && base.fallback.order != fallback.order
+            && base.fallback.is_ordered()
+            && base.fallback.strategy != fallback.strategy
         {
             diagnostics.push(
                 "conflicting fallback.order lists; applying the complete programs.nfu list".into(),
@@ -143,7 +146,12 @@ fn strip_v1_defaults(spec: &mut Value) {
     }
     for (group, options) in fields {
         if let Some(options) = options.as_object_mut() {
-            options.retain(|name, value| value != &defaults[group][name]);
+            let group_defaults = defaults.get(group.as_str());
+            options.retain(|name, value| {
+                group_defaults
+                    .and_then(|d| d.get(name.as_str()))
+                    .is_none_or(|default_val| value != default_val)
+            });
         }
     }
 }
@@ -204,43 +212,52 @@ impl RepoConfig {
             self.fallback.allow_last_known_good,
             true,
         );
-        if fallback.order.is_some() {
-            messages.push(format!("fallback.order from {}", origin("order")));
-        } else {
-            flag(
-                "prefer_binary_cache",
-                fallback.prefer_binary_cache,
-                self.fallback.prefer_binary_cache,
-                false,
-            );
-            flag(
-                "prefer_secondary_over_last_known_good",
-                fallback.prefer_secondary_over_last_known_good,
-                self.fallback.prefer_secondary_over_last_known_good,
-                false,
-            );
-            flag(
-                "remote_cache_check",
-                fallback.remote_cache_check,
-                self.fallback.remote_cache_check,
-                false,
-            );
-            let caches = fallback
-                .remote_caches
-                .iter()
-                .map(|url| redacted_cache(url))
-                .collect::<Vec<_>>();
-            messages.push(format!(
-                "fallback.remote_caches={caches:?} ({})",
-                origin("remote_caches")
-            ));
-            if self.explicit.contains(&"remote_caches")
-                && module.contains(&"remote_caches")
-                && self.fallback.remote_caches != fallback.remote_caches
-            {
-                messages.push(
-                    "conflicting remote_caches; applying programs.nfu.fallback.remoteCaches".into(),
+        match &fallback.strategy {
+            FallbackStrategy::Ordered(_) => {
+                messages.push(format!("fallback.order from {}", origin("order")));
+            }
+            FallbackStrategy::Legacy(legacy) => {
+                let default_legacy = LegacyFallbackOptions::default();
+                let base_legacy = match &self.fallback.strategy {
+                    FallbackStrategy::Legacy(base) => base,
+                    FallbackStrategy::Ordered(_) => &default_legacy,
+                };
+                flag(
+                    "prefer_binary_cache",
+                    legacy.prefer_binary_cache,
+                    base_legacy.prefer_binary_cache,
+                    false,
                 );
+                flag(
+                    "prefer_secondary_over_last_known_good",
+                    legacy.prefer_secondary_over_last_known_good,
+                    base_legacy.prefer_secondary_over_last_known_good,
+                    false,
+                );
+                flag(
+                    "remote_cache_check",
+                    legacy.remote_cache_check,
+                    base_legacy.remote_cache_check,
+                    false,
+                );
+                let caches = legacy
+                    .remote_caches
+                    .iter()
+                    .map(|url| redacted_cache(url))
+                    .collect::<Vec<_>>();
+                messages.push(format!(
+                    "fallback.remote_caches={caches:?} ({})",
+                    origin("remote_caches")
+                ));
+                if self.explicit.contains(&"remote_caches")
+                    && module.contains(&"remote_caches")
+                    && base_legacy.remote_caches != legacy.remote_caches
+                {
+                    messages.push(
+                        "conflicting remote_caches; applying programs.nfu.fallback.remoteCaches"
+                            .into(),
+                    );
+                }
             }
         }
         messages
@@ -262,9 +279,9 @@ struct RawManagedPackage {
     version: String,
 }
 
-pub fn parse_managed_packages(value: &Value) -> Result<Vec<ManagedPackage>> {
-    let raw: Vec<RawManagedPackage> = serde_json::from_value(value.clone()).map_err(|err| {
-        PolicyError::Invalid(format!("invalid discovered packages payload: {}", err))
+pub(crate) fn parse_managed_packages(value: &Value) -> Result<Vec<ManagedPackage>> {
+    let raw = Vec::<RawManagedPackage>::deserialize(value).map_err(|err| {
+        PolicyError::Invalid(format!("invalid discovered packages payload: {err}"))
     })?;
     Ok(raw
         .into_iter()
@@ -388,14 +405,14 @@ attr = "nixosConfigurations.lambda"
             serde_json::json!({"fallback":{"order":["primary","secondary","last_known_good"]}});
         let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
         assert_eq!(policy.fallback.steps(), [Primary, LastKnownGood]);
-        assert!(policy.fallback.prefer_binary_cache);
-        assert!(!policy.fallback.remote_cache_check);
+        assert!(policy.fallback.prefer_binary_cache());
+        assert!(!policy.fallback.remote_cache_check());
 
         let cfg = config("order = ['primary','build','last_known_good']").unwrap();
         let spec = serde_json::json!({"fallback":{"allowLastKnownGood":false,"allowSecondary":true,"remoteCacheCheck":true}});
         let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
         assert_eq!(policy.fallback.steps(), [Primary, Build]);
-        assert!(!policy.fallback.remote_cache_check);
+        assert!(!policy.fallback.remote_cache_check());
     }
 
     #[test]
@@ -409,9 +426,12 @@ attr = "nixosConfigurations.lambda"
             assert_eq!(policy.inputs.primary, "rolling");
             assert_eq!(policy.inputs.secondary.as_deref(), Some("stable"));
             assert_eq!(policy.build_command, cfg.build_command);
-            assert!(!policy.fallback.prefer_binary_cache);
-            assert!(policy.fallback.remote_cache_check);
-            assert_eq!(policy.fallback.remote_caches, ["https://cache.example.org"]);
+            assert!(!policy.fallback.prefer_binary_cache());
+            assert!(policy.fallback.remote_cache_check());
+            assert_eq!(
+                policy.fallback.remote_caches(),
+                ["https://cache.example.org"]
+            );
             assert_eq!(policy.packages.include, ["qutebrowser"]);
         }
 
@@ -424,9 +444,9 @@ attr = "nixosConfigurations.lambda"
         assert_eq!(policy.inputs.primary, "nixpkgs");
         assert_eq!(policy.inputs.secondary, None);
         assert_eq!(policy.build_command, None);
-        assert!(policy.fallback.prefer_binary_cache);
-        assert!(!policy.fallback.remote_cache_check);
-        assert!(policy.fallback.remote_caches.is_empty());
+        assert!(policy.fallback.prefer_binary_cache());
+        assert!(!policy.fallback.remote_cache_check());
+        assert!(policy.fallback.remote_caches().is_empty());
         assert!(policy.packages.include.is_empty());
         assert_eq!(
             policy.packages.policy["qutebrowser"].allow_local_build,
@@ -506,15 +526,15 @@ attr = "nixosConfigurations.host"
             ])
         );
         assert!(!policy.fallback.enable);
-        assert!(!policy.fallback.prefer_binary_cache);
-        assert!(policy.fallback.prefer_secondary_over_last_known_good);
+        assert!(!policy.fallback.prefer_binary_cache());
+        assert!(matches!(
+            &policy.fallback.strategy,
+            FallbackStrategy::Legacy(legacy) if legacy.prefer_secondary_over_last_known_good
+        ));
         assert!(!policy.fallback.allow_secondary);
         assert!(!policy.fallback.allow_last_known_good);
-        assert!(policy.fallback.remote_cache_check);
-        assert_eq!(
-            policy.fallback.remote_caches,
-            vec!["https://cache.nixos.org".to_string()]
-        );
+        assert!(policy.fallback.remote_cache_check());
+        assert_eq!(policy.fallback.remote_caches(), ["https://cache.nixos.org"]);
         assert_eq!(policy.packages.mode, PackageMode::Auto);
         assert_eq!(policy.packages.exclude, vec!["fish".to_string()]);
         assert_eq!(base.targets["host"].target_type, TargetType::Nixos);

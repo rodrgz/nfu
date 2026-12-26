@@ -1,19 +1,48 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Map, Value};
 
 use crate::resolution::{BuildProbePort, NixFailure, NixFailureKind};
 
-use super::{NixCliAdapter, check_command_output, format_command};
+use super::{NixCliAdapter, check_command_output, contains_ascii_ci, format_command};
 
 pub(crate) const DEFAULT_REMOTE_CACHE: &str = "https://cache.nixos.org";
 
+const MISSING_PATH_PATTERNS: &[&str] = &[
+    "does not exist",
+    "is not valid",
+    "no such path",
+    "404",
+    "not found",
+];
+
 #[derive(Debug, Default)]
 pub(crate) struct RemoteCacheMemo {
-    pub recursive_missing: BTreeMap<(String, String), String>,
-    pub recursive_ok: BTreeSet<(String, String)>,
-    pub path_info: BTreeMap<(String, String), Option<Vec<String>>>,
+    pub(crate) recursive_missing: HashMap<String, HashMap<String, String>>,
+    pub(crate) recursive_ok: HashMap<String, HashSet<String>>,
+    pub(crate) path_info: HashMap<String, HashMap<String, Option<Vec<String>>>>,
+}
+
+impl RemoteCacheMemo {
+    fn is_recursive_ok(&self, url: &str, out_path: &str) -> bool {
+        self.recursive_ok
+            .get(url)
+            .is_some_and(|paths| paths.contains(out_path))
+    }
+
+    fn recursive_missing(&self, url: &str, out_path: &str) -> Option<&str> {
+        self.recursive_missing
+            .get(url)
+            .and_then(|paths| paths.get(out_path))
+            .map(String::as_str)
+    }
+
+    fn has_path_info(&self, url: &str, path: &str) -> bool {
+        self.path_info
+            .get(url)
+            .is_some_and(|paths| paths.contains_key(path))
+    }
 }
 
 pub(crate) fn missing_remote_path(
@@ -22,50 +51,56 @@ pub(crate) fn missing_remote_path(
     installable: &str,
     store_urls: &[String],
 ) -> Result<Option<String>, NixFailure> {
-    let urls: Vec<String> = if store_urls.is_empty() {
-        vec![DEFAULT_REMOTE_CACHE.to_string()]
+    let urls: Vec<&str> = if store_urls.is_empty() {
+        vec![DEFAULT_REMOTE_CACHE]
     } else {
-        store_urls.to_vec()
+        store_urls.iter().map(String::as_str).collect()
     };
 
     let out_path = adapter.eval_raw(cwd, &format!("{installable}.outPath"))?;
 
-    // Fast path: a complete closure in one cache.  A memo hit means this
+    // Fast path: a complete closure in one cache. A memo hit means this
     // package's closure was already proven available in this execution.
-    for url in &urls {
-        if adapter
-            .remote_cache_memo
-            .borrow()
-            .recursive_ok
-            .contains(&(url.clone(), out_path.clone()))
+    if let Some(result) = probe_recursive_fast_path(adapter, cwd, &urls, &out_path)? {
+        return Ok(result);
+    }
+
+    // Split-cache closure BFS: each store path is queried at most once per
+    // cache during this run, even when several packages share dependencies.
+    split_cache_closure_bfs(adapter, cwd, &urls, out_path)
+}
+
+/// Returns `Ok(Some(outcome))` when the fast path decided availability, or
+/// `Ok(None)` when multiple caches need split-closure BFS.
+fn probe_recursive_fast_path(
+    adapter: &NixCliAdapter,
+    cwd: &Path,
+    urls: &[&str],
+    out_path: &str,
+) -> Result<Option<Option<String>>, NixFailure> {
+    for &url in urls {
         {
-            return Ok(None);
+            let memo = adapter.remote_cache_memo.borrow();
+            if memo.is_recursive_ok(url, out_path) {
+                return Ok(Some(None));
+            }
+            if let Some(missing) = memo.recursive_missing(url, out_path) {
+                if urls.len() == 1 {
+                    return Ok(Some(Some(missing.to_owned())));
+                }
+                continue;
+            }
         }
 
-        let key = (url.clone(), out_path.clone());
-        if let Some(missing) = adapter
-            .remote_cache_memo
-            .borrow()
-            .recursive_missing
-            .get(&key)
-        {
-            if urls.len() == 1 {
-                return Ok(Some(missing.clone()));
-            }
-            continue;
-        }
-        let args = [
-            "path-info",
-            "--recursive",
-            "--store",
-            url.as_str(),
-            out_path.as_str(),
-        ];
+        let args = ["path-info", "--recursive", "--store", url, out_path];
         let safe_url = crate::policy::redacted_cache(url);
-        let command = format_command("nix", &args).replace(url, &safe_url);
         let fallback = format!("remote binary cache '{safe_url}' query failed");
-        let out = run_store_query(adapter, cwd, &args, url)?;
-        if let Err(mut error) = check_command_output(&command, &out, Some(&fallback)) {
+        let out = run_store_query(cwd, &args, url)?;
+        if let Err(mut error) = check_command_output(
+            || format_command("nix", &args).replace(url, &safe_url),
+            &out,
+            Some(&fallback),
+        ) {
             error.stderr = error.stderr.replace(url, &safe_url);
             error.summary = error.summary.replace(url, &safe_url);
             if error.kind != NixFailureKind::EvalOrBuildFailure
@@ -81,15 +116,17 @@ pub(crate) fn missing_remote_path(
                     .find_map(|line| line.split_once("/nix/store/"))
                     .map(|(_, name)| name.split([' ', '\'', '"']).next().unwrap_or_default())
                     .filter(|name| !name.is_empty())
-                    .unwrap_or(&out_path)
+                    .unwrap_or(out_path)
                     .to_owned();
                 adapter
                     .remote_cache_memo
                     .borrow_mut()
                     .recursive_missing
-                    .insert(key, missing.clone());
+                    .entry(url.to_owned())
+                    .or_default()
+                    .insert(out_path.to_owned(), missing.clone());
                 if urls.len() == 1 {
-                    return Ok(Some(missing));
+                    return Ok(Some(Some(missing)));
                 }
             }
         } else {
@@ -97,44 +134,60 @@ pub(crate) fn missing_remote_path(
                 .remote_cache_memo
                 .borrow_mut()
                 .recursive_ok
-                .insert((url.clone(), out_path.clone()));
-            return Ok(None);
+                .entry(url.to_owned())
+                .or_default()
+                .insert(out_path.to_owned());
+            return Ok(Some(None));
         }
     }
+    Ok(None)
+}
 
-    // Split-cache closure BFS: each store path is queried at most once per
-    // cache during this run, even when several packages share dependencies.
-    let mut visited: BTreeSet<String> = BTreeSet::new();
+fn split_cache_closure_bfs(
+    adapter: &NixCliAdapter,
+    cwd: &Path,
+    urls: &[&str],
+    out_path: String,
+) -> Result<Option<String>, NixFailure> {
+    let mut visited: HashSet<String> = HashSet::new();
     let mut frontier = vec![out_path];
     while !frontier.is_empty() {
-        let unresolved: Vec<String> = frontier
-            .drain(..)
-            .filter(|path| visited.insert(path.clone()))
-            .collect();
+        let mut unresolved: Vec<String> = Vec::with_capacity(frontier.len());
+        for path in frontier.drain(..) {
+            if visited.insert(path.clone()) {
+                unresolved.push(path);
+            }
+        }
         if unresolved.is_empty() {
             break;
         }
 
-        let mut unresolved = unresolved;
         let mut next_refs = BTreeSet::new();
-        for url in &urls {
+        for &url in urls {
             if unresolved.is_empty() {
                 break;
             }
-            let query_paths = uncached_paths(&adapter.remote_cache_memo.borrow(), url, &unresolved);
+            let query_paths: Vec<String> = {
+                let memo = adapter.remote_cache_memo.borrow();
+                uncached_paths(&memo, url, &unresolved)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            };
             if !query_paths.is_empty() {
                 query_and_memoize_paths(adapter, cwd, url, &query_paths)?;
             }
 
-            let mut found = BTreeSet::new();
-            for path in &unresolved {
-                let key = (url.clone(), path.clone());
-                if let Some(Some(refs)) = adapter.remote_cache_memo.borrow().path_info.get(&key) {
-                    found.insert(path.clone());
+            let memo = adapter.remote_cache_memo.borrow();
+            let by_path = memo.path_info.get(url);
+            unresolved.retain(|path| {
+                if let Some(Some(refs)) = by_path.and_then(|map| map.get(path)) {
                     next_refs.extend(refs.iter().cloned());
+                    false
+                } else {
+                    true
                 }
-            }
-            unresolved.retain(|path| !found.contains(path));
+            });
         }
 
         if let Some(path) = unresolved.into_iter().next() {
@@ -146,20 +199,17 @@ pub(crate) fn missing_remote_path(
 }
 
 fn run_store_query(
-    adapter: &NixCliAdapter,
     cwd: &Path,
     args: &[&str],
     url: &str,
 ) -> Result<crate::shared::process::CommandOutput, NixFailure> {
-    adapter
-        .run_raw_command(cwd, args, false)
-        .map_err(|mut error| {
-            let safe = crate::policy::redacted_cache(url);
-            error.command = error.command.replace(url, &safe);
-            error.summary = error.summary.replace(url, &safe);
-            error.stderr = error.stderr.replace(url, &safe);
-            error
-        })
+    NixCliAdapter::run_raw_command(cwd, args, false).map_err(|mut error| {
+        let safe = crate::policy::redacted_cache(url);
+        error.command = error.command.replace(url, &safe);
+        error.summary = error.summary.replace(url, &safe);
+        error.stderr = error.stderr.replace(url, &safe);
+        error
+    })
 }
 
 fn query_and_memoize_paths(
@@ -170,20 +220,23 @@ fn query_and_memoize_paths(
 ) -> Result<(), NixFailure> {
     let use_json_format = adapter.supports_json_format.get();
     let mut args = build_path_info_args(store_url, paths, use_json_format);
-    let mut out = run_store_query(adapter, cwd, &args, store_url)?;
+    let mut out = run_store_query(cwd, &args, store_url)?;
     if !out.status.success()
         && use_json_format
         && is_unrecognised_json_format_error(&out.stderr_lossy())
     {
         adapter.supports_json_format.set(false);
         args = build_path_info_args(store_url, paths, false);
-        out = run_store_query(adapter, cwd, &args, store_url)?;
+        out = run_store_query(cwd, &args, store_url)?;
     }
 
     let display = crate::policy::redacted_cache(store_url);
-    let command = format_command("nix", &args).replace(store_url, &display);
     let fallback = format!("remote binary cache '{display}' query failed");
-    let parsed = match check_command_output(&command, &out, Some(&fallback)) {
+    let parsed = match check_command_output(
+        || format_command("nix", &args).replace(store_url, &display),
+        &out,
+        Some(&fallback),
+    ) {
         Ok((stdout, _)) => parse_path_info(&stdout).unwrap_or_default(),
         Err(mut error) => {
             error.stderr = error.stderr.replace(store_url, &display);
@@ -200,11 +253,9 @@ fn query_and_memoize_paths(
     };
 
     let mut memo = adapter.remote_cache_memo.borrow_mut();
+    let entries = memo.path_info.entry(store_url.to_owned()).or_default();
     for path in paths {
-        memo.path_info.insert(
-            (store_url.to_string(), path.clone()),
-            parsed.get(path).cloned(),
-        );
+        entries.insert(path.clone(), parsed.get(path).cloned());
     }
     Ok(())
 }
@@ -225,23 +276,16 @@ fn build_path_info_args<'a>(
 }
 
 fn is_unrecognised_json_format_error(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("--json-format")
-        && (lower.contains("unrecognised")
-            || lower.contains("unrecognized")
-            || lower.contains("unknown"))
+    contains_ascii_ci(stderr, "--json-format")
+        && (contains_ascii_ci(stderr, "unrecognised")
+            || contains_ascii_ci(stderr, "unrecognized")
+            || contains_ascii_ci(stderr, "unknown"))
 }
 
 fn is_missing_path_error(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "does not exist",
-        "is not valid",
-        "no such path",
-        "404",
-        "not found",
-    ];
-    PATTERNS.iter().any(|pattern| lower.contains(pattern))
+    MISSING_PATH_PATTERNS
+        .iter()
+        .any(|pattern| contains_ascii_ci(stderr, pattern))
 }
 
 fn parse_path_info(stdout: &str) -> Option<BTreeMap<String, Vec<String>>> {
@@ -291,15 +335,15 @@ fn extract_references(info: &Map<String, Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn uncached_paths(memo: &RemoteCacheMemo, store_url: &str, paths: &[String]) -> Vec<String> {
+fn uncached_paths<'a>(
+    memo: &RemoteCacheMemo,
+    store_url: &str,
+    paths: &'a [String],
+) -> Vec<&'a str> {
     paths
         .iter()
-        .filter(|path| {
-            !memo
-                .path_info
-                .contains_key(&(store_url.to_string(), (*path).clone()))
-        })
-        .cloned()
+        .map(String::as_str)
+        .filter(|path| !memo.has_path_info(store_url, path))
         .collect()
 }
 
@@ -390,22 +434,17 @@ mod tests {
         let paths = vec!["/nix/store/root".to_string(), "/nix/store/base".to_string()];
         assert_eq!(
             uncached_paths(&memo, "https://cache.example", &paths),
-            paths
+            vec!["/nix/store/root", "/nix/store/base"]
         );
-        memo.path_info.insert(
-            (
-                "https://cache.example".to_string(),
-                "/nix/store/root".to_string(),
-            ),
+        let cache = memo
+            .path_info
+            .entry("https://cache.example".to_string())
+            .or_default();
+        cache.insert(
+            "/nix/store/root".to_string(),
             Some(vec!["/nix/store/base".to_string()]),
         );
-        memo.path_info.insert(
-            (
-                "https://cache.example".to_string(),
-                "/nix/store/base".to_string(),
-            ),
-            Some(Vec::new()),
-        );
+        cache.insert("/nix/store/base".to_string(), Some(Vec::new()));
         assert!(uncached_paths(&memo, "https://cache.example", &paths).is_empty());
     }
 }
