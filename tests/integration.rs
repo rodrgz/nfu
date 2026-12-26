@@ -1,3 +1,5 @@
+//! Integration tests for the `nfu` CLI.
+
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ struct TestHarness {
 
 impl TestHarness {
     fn new(name: &str) -> Self {
-        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "nfu-inttest-{}-{}-{}",
             name,
@@ -518,10 +520,7 @@ fn make_flake_lock(nixpkgs_rev: &str, nar_hash: &str, other_rev: &str) -> String
   "root": "root",
   "version": 7
 }}
-"#,
-        nixpkgs_rev = nixpkgs_rev,
-        nar_hash = nar_hash,
-        other_rev = other_rev
+"#
     )
 }
 
@@ -1227,7 +1226,10 @@ fn update_mirrors_uncommitted_tracked_edits_and_newly_staged_files() {
     let toml = fs::read_to_string(&toml_path).unwrap();
     fs::write(
         &toml_path,
-        toml.replace("mode = \"explicit\"\ninclude = [\"qutebrowser\"]", "mode = \"auto\"\nexclude = []"),
+        toml.replace(
+            "mode = \"explicit\"\ninclude = [\"qutebrowser\"]",
+            "mode = \"auto\"\nexclude = []",
+        ),
     )
     .unwrap();
     fs::write(h.repo_dir.join("packages.txt"), "qutebrowser\nfclones\n").unwrap();

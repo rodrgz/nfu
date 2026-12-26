@@ -20,6 +20,7 @@ rustPlatform.buildRustPackage {
       in
       base == "Cargo.toml"
       || base == "Cargo.lock"
+      || rel == "README.md"
       || rel == "src"
       || lib.hasPrefix "src/" rel
       || rel == "lib"

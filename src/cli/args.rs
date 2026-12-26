@@ -10,7 +10,7 @@ use super::format::{BOLD, CYAN};
 const HEADER: Style = BOLD.fg_color(Some(anstyle::Color::Ansi(AnsiColor::Cyan)));
 const LITERAL: Style = BOLD.fg_color(Some(anstyle::Color::Ansi(AnsiColor::Green)));
 
-#[derive(Debug, Clone, ValueEnum)]
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub(super) enum PackageModeArg {
     Auto,
     Explicit,

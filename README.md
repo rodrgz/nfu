@@ -114,4 +114,4 @@ See the [configuration reference](docs/reference.md#configuration) for fallback 
 
 ## License
 
-[MIT](LICENSE)
+[MIT](./LICENSE)

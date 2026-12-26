@@ -16,31 +16,64 @@ use crate::transaction::{
 };
 
 use self::args::{Cli, Commands};
-use self::format::*;
+use self::format::{
+    format_init_human, format_rollback_human, format_run_human, format_status_human, to_pretty_json,
+};
 use self::progress::{IndicatifObserver, QuietObserver};
 
 type Result<T> = std::result::Result<T, CliError>;
 
+/// Errors returned by [`run`] when parsing arguments, serializing JSON, or executing a command.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CliError {
+    /// Command-line arguments failed validation or could not be parsed.
     #[error(transparent)]
     Arguments(#[from] clap::Error),
-    #[error("JSON parse/serialize error: {0}")]
+    /// Serializing a command report as JSON failed.
+    #[error("failed to serialize JSON output: {0}")]
     Json(#[from] serde_json::Error),
+    /// Discovering the repository or executing the requested command failed.
     #[error(transparent)]
-    Execution(Box<dyn std::error::Error>),
+    Execution(Box<dyn std::error::Error + Send + Sync>),
 }
 
+const fn assert_send_sync<T: Send + Sync>() {}
+const _: () = assert_send_sync::<CliError>();
+
 impl CliError {
-    fn execution(error: impl std::error::Error + 'static) -> Self {
+    fn execution(error: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Execution(Box::new(error))
     }
 }
 
-pub fn run(args: &[String]) -> Result<String> {
+/// Parses CLI arguments and executes the requested `nfu` subcommand.
+///
+/// Returns the rendered human-readable output or pretty-printed JSON payload on success,
+/// including rendered help or version text when `--help` or `--version` is requested.
+///
+/// # Errors
+///
+/// Returns [`CliError::Arguments`] when CLI flags or subcommands are invalid,
+/// [`CliError::Execution`] when repository discovery or command execution fails, and
+/// [`CliError::Json`] if JSON report serialization fails.
+///
+/// # Examples
+///
+/// ```
+/// let output = nfu::cli::run(["--version"])?;
+/// assert!(output.contains("nfu "));
+/// # Ok::<(), nfu::cli::CliError>(())
+/// ```
+pub fn run<I, S>(args: I) -> Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     install_signal_handlers();
 
-    if args.first().is_some_and(|arg| arg == "-v") {
+    let collected: Vec<S> = args.into_iter().collect();
+    if collected.first().is_some_and(|arg| arg.as_ref() == "-v") {
         return Err(Cli::command()
             .error(
                 ErrorKind::UnknownArgument,
@@ -48,8 +81,8 @@ pub fn run(args: &[String]) -> Result<String> {
             )
             .into());
     }
-    let argv = std::iter::once("nfu").chain(args.iter().map(String::as_str));
-    let cli = match Cli::try_parse_from(argv) {
+    let command_args = std::iter::once("nfu").chain(collected.iter().map(AsRef::as_ref));
+    let cli = match Cli::try_parse_from(command_args) {
         Ok(parsed) => parsed,
         Err(err)
             if matches!(
@@ -92,7 +125,12 @@ pub fn run(args: &[String]) -> Result<String> {
             progress = IndicatifObserver::new(*verbose);
             &progress
         }
-        _ => &quiet,
+        Commands::Init { .. }
+        | Commands::Status { .. }
+        | Commands::Rollback { .. }
+        | Commands::Plan { json: true, .. }
+        | Commands::Update { json: true, .. }
+        | Commands::Retry { json: true, .. } => &quiet,
     };
     let mut deps = TransactionDeps {
         repo: &repo,
@@ -103,6 +141,13 @@ pub fn run(args: &[String]) -> Result<String> {
         diagnostics: &diagnostics,
     };
 
+    dispatch_command(&mut deps, command)
+}
+
+fn dispatch_command(
+    deps: &mut TransactionDeps<'_, GitCliAdapter>,
+    command: Commands,
+) -> Result<String> {
     match command {
         Commands::Init {
             target,
@@ -189,11 +234,7 @@ pub fn run(args: &[String]) -> Result<String> {
                 Ok(format_status_human(&report, verbose))
             }
         }
-        Commands::Rollback {
-            mode,
-            target,
-            json,
-        } => {
+        Commands::Rollback { mode, target, json } => {
             let opts = RollbackOptions {
                 mode: mode.into_mode(),
                 target,
@@ -231,21 +272,21 @@ mod tests {
         let cli = Cli::try_parse_from(["nfu", "rollback", "--input", "all"]).unwrap();
         match cli.command {
             Some(Commands::Rollback { mode, .. }) => {
-                assert_eq!(mode.into_mode(), RollbackMode::All)
+                assert_eq!(mode.into_mode(), RollbackMode::All);
             }
-            other => panic!("unexpected command: {:?}", other),
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 
     #[test]
     fn clap_help_and_version_render_cleanly() {
-        let ver = run(&["--version".to_string()]).unwrap();
+        let ver = run(["--version"]).unwrap();
         assert!(ver.contains("nfu 0.1.0"));
-        let short_help = run(&[]).unwrap();
+        let short_help = run(std::iter::empty::<&str>()).unwrap();
         assert!(short_help.contains("Environment:"));
         assert!(short_help.contains("FLAKE"));
         assert!(!short_help.contains("Exit codes:"));
-        let long_help = run(&["--help".to_string()]).unwrap();
+        let long_help = run(["--help"]).unwrap();
         assert!(long_help.contains("rollback"));
         assert!(long_help.contains("Environment:"));
         assert!(long_help.contains("Exit codes:"));

@@ -1,3 +1,7 @@
+//! Binary entry point for the `nfu` CLI.
+
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 use std::env;
 use std::process;
 
@@ -5,10 +9,9 @@ use anstyle::{AnsiColor, Effects, Style};
 use nfu::cli::CliError;
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match nfu::cli::run(&args) {
+    match nfu::cli::run(env::args().skip(1)) {
         Ok(output) => {
-            anstream::print!("{}", output);
+            anstream::print!("{output}");
         }
         Err(CliError::Arguments(err)) => {
             err.exit();
