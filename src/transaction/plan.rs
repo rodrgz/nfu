@@ -16,17 +16,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let old_nfu_lock = self.load_nfu_lock(&repo.root().join(&config.lock_file))?;
         let old_overrides = old_nfu_lock.effective_overrides(&target.name);
 
-        let wt = repo.create_worktree(&base_head)?;
-        // Mirror tracked edits into the temporary worktree
-        // so users can preview `nfu plan` even before committing flake/config edits.
-        let dirty_files = repo.dirty_tracked_files()?;
-        repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
-        workspace::check_worktree_lock_paths(&wt, &config.lock_file)?;
+        let wt = self.prepare_working_tree_worktree(&base_head, &config.lock_file, opts.verbose)?;
 
         self.report_progress("Updating flake inputs in isolated worktree...");
-        if opts.verbose {
-            self.verbose(format!("worktree: {}", wt.path().display()));
-        }
         self.nix
             .flake_update(wt.path(), &opts.inputs)
             .map_err(|e| self.map_nix_failure("plan", &target.name, "flake update failed", e))?;
@@ -42,7 +34,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     target,
                     flake_lock: &cand_flake_lock,
                     base_head: &base_head,
-                    ephemeral_baseline: None,
                     dry_run_only: true,
                     verbose: opts.verbose,
                 },
@@ -56,9 +47,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let nfu_lock_changed =
             !NfuLock::semantic_overrides_eq(&old_overrides, &eval.selected_overrides);
 
-        let mut notes = vec![
-            "Dry-run plan only: no candidate lockfiles were promoted and no validated refs were advanced.".to_string(),
-        ];
+        let mut notes =
+            vec!["Dry-run plan only: no lockfiles were written.".to_string()];
         if !eval.planned_local_builds.is_empty() {
             notes.push(format!(
             "Packages permitted to build locally (skipped during dry-run plan, verified during update): {}",
@@ -76,8 +66,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             flake_lock_changed,
             nfu_lock_changed,
             promoted: false,
-            committed_sha: None,
-            validated_ref_updated: false,
             notes,
         })
     }

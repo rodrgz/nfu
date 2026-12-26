@@ -6,7 +6,7 @@ use crate::shared::fs_atomic::{self, FsError};
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
 use crate::shared::run_lock::RunLock;
 use crate::shared::signal;
-use crate::transaction::workspace::{GitError, GitWorkspacePort, validated_ref_name};
+use crate::transaction::workspace::{GitError, GitWorkspacePort};
 
 mod diagnostics;
 mod worktree;
@@ -37,7 +37,6 @@ impl BaseSnapshot {
         repository: &GitCliAdapter,
         lock_file: &str,
     ) -> Result<(), GitError> {
-        repository.ensure_index_clean()?;
         let current = Self::capture(repository, lock_file)?;
         if current.head_sha != self.head_sha {
             return Err(GitError::Message(format!(
@@ -154,27 +153,11 @@ impl GitWorkspacePort for GitCliAdapter {
             .unwrap_or(false)
     }
 
-    fn ensure_index_clean(&self) -> Result<(), GitError> {
-        let output = self.run_git(&["diff", "--cached", "--quiet", "--"])?;
-        if !output.status.success() {
-            return Err(GitError::Message(
-                "staged Git changes exist; commit or unstage them before running nfu".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn is_tracked(&self, relative_path: &str) -> bool {
-        self.run_git(&["ls-files", "--error-unmatch", "--", relative_path])
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-    }
-
     fn is_file_dirty(&self, relative_path: &str) -> Result<bool, GitError> {
-        if !self.is_tracked(relative_path) {
+        if !self.has_commits() {
             return Ok(false);
         }
-        let output = self.run_git(&["diff", "--quiet", "--", relative_path])?;
+        let output = self.run_git(&["diff", "HEAD", "--quiet", "--", relative_path])?;
         Ok(!output.status.success())
     }
 
@@ -193,29 +176,6 @@ impl GitWorkspacePort for GitCliAdapter {
             .collect())
     }
 
-    fn read_ref(&self, reference: &str) -> Option<String> {
-        if !self
-            .run_git(&["check-ref-format", reference])
-            .ok()?
-            .status
-            .success()
-        {
-            return None;
-        }
-        self.run_git(&["show-ref", "--verify", "--hash", reference])
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .filter(|sha| !sha.is_empty())
-    }
-
-    fn update_validated_ref(&self, target: &str, commit_sha: &str) -> Result<(), GitError> {
-        let reference = validated_ref_name(target);
-        self.run_git_checked(&["check-ref-format", &reference])?;
-        self.run_git_checked(&["update-ref", &reference, commit_sha])?;
-        Ok(())
-    }
-
     fn show_file_at(
         &self,
         revision: &str,
@@ -230,69 +190,22 @@ impl GitWorkspacePort for GitCliAdapter {
         }
     }
 
-    fn commit_subject(&self, revision: &str) -> Result<String, GitError> {
-        Ok(self
-            .run_git_checked(&["log", "-1", "--format=%s", revision])?
-            .trim()
-            .to_owned())
-    }
-
-    fn commit_changed_files(&self, revision: &str) -> Result<Vec<String>, GitError> {
-        let output = self.run_git_checked(&[
-            "diff-tree",
-            "--root",
-            "--no-commit-id",
-            "--name-only",
-            "-z",
-            "-r",
-            revision,
-        ])?;
-        Ok(output.split_terminator('\0').map(str::to_owned).collect())
+    fn last_commit_touching(&self, paths: &[&str]) -> Result<Option<String>, GitError> {
+        let mut args = vec!["log", "-n", "1", "--format=%H", "--"];
+        args.extend_from_slice(paths);
+        let output = self.run_git_checked(&args)?;
+        let sha = output.trim();
+        if sha.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(sha.to_owned()))
+        }
     }
 
     fn rev_exists(&self, revision: &str) -> bool {
         self.run_git(&["rev-parse", "--verify", revision])
             .map(|output| output.status.success())
             .unwrap_or(false)
-    }
-
-    fn recent_commits_with_distinct_lock(&self, limit: usize) -> Result<Vec<String>, GitError> {
-        let output = self.run_git_checked(&["rev-list", "--max-count=30", "HEAD"])?;
-        let mut results = Vec::new();
-        let mut last_hash: Option<blake3::Hash> = None;
-        for revision in output
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-        {
-            if let Some(lock_content) = self.show_file_at(revision, "flake.lock")? {
-                let hash = blake3::hash(lock_content.as_bytes());
-                if last_hash != Some(hash) {
-                    results.push(revision.to_owned());
-                    last_hash = Some(hash);
-                    if results.len() >= limit {
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(results)
-    }
-
-    fn stage_and_commit(&self, paths: &[&str], message: &str) -> Result<String, GitError> {
-        let mut add_args = vec!["add", "--"];
-        add_args.extend_from_slice(paths);
-        self.run_git_checked(&add_args)?;
-
-        let mut diff_args = vec!["diff", "--cached", "--quiet", "--"];
-        diff_args.extend_from_slice(paths);
-        let diff_output = self.run_git(&diff_args)?;
-        if diff_output.status.success() {
-            return Err(GitError::Message("no staged changes to commit".to_owned()));
-        }
-
-        self.run_git_checked(&["commit", "-m", message])?;
-        self.head_sha()
     }
 
     fn create_worktree(&self, commit_ref: &str) -> Result<WorktreeGuard, GitError> {

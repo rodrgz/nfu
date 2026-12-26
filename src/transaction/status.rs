@@ -11,7 +11,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         nfu_lock
             .validate_paths(&target.name)
             .map_err(|e| TransactionError::Failure(format!("{}: {e}", lock_path.display())))?;
-        let validated_commit = self.validated_commit(&target.name)?;
         let last_successful_build = self
             .history
             .latest_for_target(&target.name)?
@@ -26,7 +25,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         Ok(StatusReport {
             lock_present: repo.file_exists(&lock_path),
             target: target.name.clone(),
-            validated_commit,
             last_successful_build,
             active_overrides,
             active_count,

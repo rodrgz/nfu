@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -73,16 +72,11 @@ pub(crate) trait GitWorkspacePort {
     fn acquire_run_lock(&self) -> Result<Self::RunLock>;
     fn head_sha(&self) -> Result<String>;
     fn has_commits(&self) -> bool;
-    fn ensure_index_clean(&self) -> Result<()>;
-    fn is_tracked(&self, path: &str) -> bool;
     fn is_file_dirty(&self, path: &str) -> Result<bool>;
     fn dirty_tracked_files(&self) -> Result<Vec<PathBuf>>;
     fn capture_snapshot(&self, lock_file: &str) -> Result<Self::Snapshot>;
     fn snapshot_head<'a>(&self, snapshot: &'a Self::Snapshot) -> &'a str;
     fn verify_snapshot(&self, snapshot: &Self::Snapshot, lock_file: &str) -> Result<()>;
-    fn read_ref(&self, reference: &str) -> Option<String>;
-    fn update_validated_ref(&self, target: &str, commit: &str) -> Result<()>;
-    fn stage_and_commit(&self, paths: &[&str], message: &str) -> Result<String>;
     fn create_worktree(&self, commit: &str) -> Result<Self::Worktree>;
     fn overlay_local_tracked_changes(
         &self,
@@ -90,72 +84,6 @@ pub(crate) trait GitWorkspacePort {
         paths: &[PathBuf],
     ) -> Result<()>;
     fn show_file_at(&self, commit: &str, path: &str) -> Result<Option<String>>;
-    fn commit_subject(&self, commit: &str) -> Result<String>;
-    fn commit_changed_files(&self, commit: &str) -> Result<Vec<String>>;
+    fn last_commit_touching(&self, paths: &[&str]) -> Result<Option<String>>;
     fn rev_exists(&self, rev: &str) -> bool;
-    fn recent_commits_with_distinct_lock(&self, limit: usize) -> Result<Vec<String>>;
-}
-
-pub(crate) fn validated_ref_name(target: &str) -> String {
-    // An underscore in an old ref might have replaced a different character.
-    if !target.is_empty()
-        && target
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-.@".contains(&b))
-        && !target.starts_with('.')
-        && !target.ends_with('.')
-        && !target.ends_with(".lock")
-        && !target.contains("..")
-    {
-        return format!("refs/nfu/validated/{target}");
-    }
-    // '%' never occurred in legacy refs. Encode every byte, including '%'.
-    let mut reference = String::from("refs/nfu/validated/%");
-    for byte in target.bytes() {
-        write!(reference, "{byte:02x}").expect("writing to String");
-    }
-    reference
-}
-
-pub(super) fn legacy_ref_name(target: &str) -> String {
-    let sanitized: String = target
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '@') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("refs/nfu/validated/{sanitized}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::validated_ref_name;
-    #[test]
-    fn ref_names_keep_simple_targets_and_escape_ambiguous_names() {
-        assert_eq!(validated_ref_name("lambda"), "refs/nfu/validated/lambda");
-        let names = [
-            "a/b",
-            "a_b",
-            "a..b",
-            "a.lock",
-            "a%b",
-            "a b",
-            "host@home",
-            "λ",
-        ];
-        let unique = names
-            .map(validated_ref_name)
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(unique.len(), names.len());
-        assert!(
-            unique
-                .iter()
-                .all(|r| !r.contains("..") && !r.ends_with(".lock"))
-        );
-    }
 }

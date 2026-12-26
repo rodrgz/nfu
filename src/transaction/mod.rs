@@ -61,10 +61,6 @@ pub(crate) struct TransactionDeps<'a, G> {
     pub diagnostics: &'a dyn DiagnosticStorePort,
 }
 
-pub(crate) const UPDATE_INPUTS_COMMIT_MSG: &str = "chore(flake): update inputs";
-pub(crate) const UPDATE_OVERRIDES_COMMIT_MSG: &str = "chore(flake): update nfu overrides";
-pub(crate) const REVERT_ALL_COMMIT_MSG: &str = "revert(flake): restore all input updates";
-
 #[derive(Debug, Clone)]
 pub(crate) struct InitOptions {
     pub(crate) target: Option<String>,
@@ -84,14 +80,12 @@ pub(crate) struct PlanOptions {
 pub(crate) struct UpdateOptions {
     pub(crate) target: Option<String>,
     pub(crate) inputs: Vec<String>,
-    pub(crate) no_commit: bool,
     pub(crate) verbose: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct RetryOptions {
     pub(crate) target: Option<String>,
-    pub(crate) no_commit: bool,
     pub(crate) verbose: bool,
 }
 
@@ -104,14 +98,12 @@ pub(crate) struct StatusOptions {
 pub(crate) enum RollbackMode {
     All,
     Input(String),
-    ToValidated,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct RollbackOptions {
     pub(crate) mode: RollbackMode,
     pub(crate) target: Option<String>,
-    pub(crate) no_commit: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,8 +125,6 @@ pub(crate) struct RunReport {
     pub(crate) flake_lock_changed: bool,
     pub(crate) nfu_lock_changed: bool,
     pub(crate) promoted: bool,
-    pub(crate) committed_sha: Option<String>,
-    pub(crate) validated_ref_updated: bool,
     pub(crate) notes: Vec<String>,
 }
 
@@ -143,7 +133,6 @@ pub(crate) struct RunReport {
 pub(crate) struct StatusReport {
     pub(crate) lock_present: bool,
     pub(crate) target: String,
-    pub(crate) validated_commit: Option<String>,
     pub(crate) last_successful_build: Option<String>,
     #[serde(rename = "overrides")]
     pub(crate) active_overrides: BTreeMap<String, OverrideEntry>,
@@ -165,7 +154,7 @@ pub(crate) struct InitReport {
     pub(crate) detected_attr: String,
     pub(crate) primary_input: String,
     pub(crate) secondary_input: Option<String>,
-    pub(crate) baseline_validated_sha: Option<String>,
+    pub(crate) baseline_validated: bool,
     #[serde(skip)]
     pub(crate) snippet: String,
 }
@@ -175,8 +164,6 @@ pub(crate) struct InitReport {
 pub(crate) struct RollbackReport {
     pub(crate) mode: String,
     pub(crate) message: String,
-    pub(crate) committed_sha: Option<String>,
-    pub(crate) recovery_commands: Vec<String>,
 }
 
 struct Candidate<'a> {
@@ -184,30 +171,35 @@ struct Candidate<'a> {
     target: &'a TargetConfig,
     flake_lock: &'a FlakeLock,
     base_head: &'a str,
-    ephemeral_baseline: Option<&'a ApprovedBuildRecord>,
     dry_run_only: bool,
     verbose: bool,
 }
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
-    // Legacy refs can belong to multiple targets. Trust them only if the
-    // latest approval for this exact target records the same commit.
-    fn validated_commit(&self, target: &str) -> Result<Option<String>> {
-        let reference = workspace::validated_ref_name(target);
-        if let Some(commit) = self.repo.read_ref(&reference) {
-            return Ok(Some(commit));
+    fn prepare_working_tree_worktree(
+        &self,
+        base_head: &str,
+        lock_file: &str,
+        verbose: bool,
+    ) -> Result<G::Worktree> {
+        let wt = self.repo.create_worktree(base_head)?;
+        if verbose {
+            self.verbose(format!("worktree: {}", wt.path().display()));
         }
-        let legacy = workspace::legacy_ref_name(target);
-        if legacy != reference
-            && let Some(commit) = self.repo.read_ref(&legacy)
-            && self
-                .history
-                .latest_for_target(target)?
-                .is_some_and(|record| record.commit == commit)
-        {
-            return Ok(Some(commit));
+        let dirty_files = self.repo.dirty_tracked_files()?;
+        self.repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
+        workspace::check_worktree_lock_paths(&wt, lock_file)?;
+        for relative in ["flake.lock", lock_file] {
+            let repo_path = self.repo.root().join(relative);
+            if let Some(content) = self.repo.read_file(&repo_path)? {
+                let wt_path = wt.path().join(relative);
+                if self.repo.read_file(&wt_path)?.as_deref() != Some(content.as_str()) {
+                    self.repo.write_file(&wt_path, &content)?;
+                }
+                wt.ensure_tracked_in_worktree(relative)?;
+            }
         }
-        Ok(None)
+        Ok(wt)
     }
 
     fn load_config(&self) -> Result<RepoConfig> {
@@ -291,18 +283,21 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         };
         let discover_baseline = |policy: &crate::policy::EffectivePolicy| {
             let baseline = self
-                .repo
-                .create_worktree(candidate.base_head)
+                .prepare_working_tree_worktree(
+                    candidate.base_head,
+                    &candidate.config.lock_file,
+                    false,
+                )
                 .map_err(|err| {
-                    let kind = if err.is_interrupted() {
-                        EvalFailureKind::Interrupted
-                    } else {
-                        EvalFailureKind::Other
+                    let kind = match &err {
+                        TransactionError::Interrupted => EvalFailureKind::Interrupted,
+                        TransactionError::Workspace(git_err) if git_err.is_interrupted() => {
+                            EvalFailureKind::Interrupted
+                        }
+                        _ => EvalFailureKind::Other,
                     };
                     EvalDiag::from_error(err, kind)
                 })?;
-            workspace::check_worktree_lock_paths(&baseline, &candidate.config.lock_file)
-                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
             let base_policy = match resolve_effective_policy(
                 self.nix,
                 baseline.path(),
@@ -318,31 +313,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             discover_packages(self.nix, baseline.path(), candidate.target, &base_policy)
                 .map_err(baseline_discovery_error)
         };
-        if candidate.ephemeral_baseline.is_none()
-            && self
-                .validated_commit(&candidate.target.name)
-                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?
-                .is_some()
-            && self
-                .history
-                .latest_for_target(&candidate.target.name)
-                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?
-                .is_none()
-        {
-            self.report_progress(format!(
-                "[{}] Validated Git ref {} exists, but .git/nfu/history.jsonl has no package history for this target. Continuing with configured fallbacks.",
-                candidate.target.name,
-                workspace::validated_ref_name(&candidate.target.name)
-            ));
-        }
-        let history = promote::BaselineOverlayHistory {
-            base: self.history,
-            ephemeral: candidate.ephemeral_baseline,
-        };
         evaluate_candidate_in_worktree(EvaluationContext {
             nix: self.nix,
             releases: self.releases,
-            history: &history,
+            history: self.history,
             observer: self.observer,
             worktree: worktree.path(),
             config: candidate.config,
@@ -499,21 +473,4 @@ pub(super) fn validate_update_inputs(inputs: &[String]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(super) fn shell_quote(arg: &str) -> String {
-    let is_safe = !arg.is_empty()
-        && !arg.starts_with('#')
-        && arg.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'.' | b'_' | b'/' | b'-' | b'@' | b':' | b'+' | b'=' | b'#'
-                )
-        });
-    if is_safe {
-        arg.to_string()
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
-    }
 }

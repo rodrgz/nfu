@@ -13,9 +13,9 @@ The search checks up to ten earlier publications of the same official channel. I
 
 ## Guarantees
 
-- **Manual activation.** You decide when to switch to the new configuration.
-- **Isolated validation.** `nfu` runs checks and builds in a temporary Git worktree. Network errors and local module syntax errors stop the update before it replaces your locks.
-- **Paired lockfiles.** Before writing, `nfu` rechecks HEAD, the Git index, and both locks. If the second write fails, it tries to restore the first file and reports any recovery failure.
+- **Manual activation and commits.** `nfu` writes validated `flake.lock` and `nfu.lock` in your working tree without committing or activating. You review `git diff`, commit, and switch when ready.
+- **Isolated validation.** `nfu` mirrors your tracked and staged edits into a temporary Git worktree, matching how Nix evaluates a Git flake. Network errors and local module syntax errors stop the update before it replaces your locks.
+- **Paired lockfiles.** Before writing, `nfu` rechecks HEAD and both locks for concurrent edits. If the second write fails, it tries to restore the first file and reports any recovery failure.
 - **Per-package history.** A successful secondary build preserves the last working primary revision for that package and target.
 - **Reproducible builds.** Commit `flake.lock` and `nfu.lock` together. Anyone who clones your flake can build it with standard Nix commands without installing the CLI.
 
@@ -83,15 +83,13 @@ git commit -m "feat(flake): integrate nfu"
 nix run github:rodrgz/nfu -- plan
 ```
 
-Review the input changes and package fallbacks. `plan` includes local edits to tracked files and leaves both locks untouched. `update` validates committed sources with the candidate locks. Commit any edits you want it to validate first.
-
-**By default, `update` commits changed lockfiles in a clean repository.** Use `--no-commit` to review the files yourself. It still writes the locks.
+Review the input changes and package fallbacks. `plan`, `update`, and `retry` all include local edits to tracked and staged files (just like Nix). `plan` leaves both locks untouched; `update` validates the candidate locks and writes them in the working tree without committing.
 
 ```bash
 nix run github:rodrgz/nfu -- update
 ```
 
-After a successful build, activate the configuration when you're ready.
+Review `git diff`, commit when ready, and activate the configuration.
 
 ```bash
 sudo nixos-rebuild switch --flake .#myhost
@@ -105,12 +103,12 @@ Use `nix run github:rodrgz/nfu -- COMMAND` or [install the CLI with a Nix module
 | --- | --- |
 | `nfu init` | Create `nfu.toml` and `nfu.lock` and print integration instructions. |
 | `nfu plan` | Preview input changes and fallbacks. |
-| `nfu update` | Update inputs, check and build the target, then write the locks. |
-| `nfu retry` | Validate the current `flake.lock` and tracked edits without updating inputs. |
-| `nfu status` | Show the last validated build, active overrides, and recent failure details. |
-| `nfu rollback` | Restore both locks by default, or select one input with `--input NAME`. |
+| `nfu update` | Update inputs, check and build the target, then write the locks in the working tree. |
+| `nfu retry` | Validate the current `flake.lock` and tracked/staged edits without updating inputs. |
+| `nfu status` | Show the last successful build, active overrides, and recent failure details. |
+| `nfu rollback` | Restore both locks in the working tree by default, or select one input with `--input NAME`. |
 
-**Review `git diff` before running `rollback`.** It discards unstaged lockfile edits first. Use `nfu rollback --to-validated` to print recovery commands without changing your working tree.
+**Review `git diff` before running `rollback`.** It discards uncommitted lockfile edits against `HEAD` first, or restores the state prior to the last lock-modifying commit when both locks are clean. It never creates a commit.
 
 See the [configuration reference](docs/reference.md#configuration) for fallback order, multiple hosts, and package policies. See [flags and automation](docs/reference.md#flags-and-automation) and [recovery](docs/reference.md#recovery) for Git behavior and scripting.
 

@@ -145,14 +145,12 @@ pub fn run(args: &[String]) -> Result<String> {
         Commands::Update {
             target,
             inputs,
-            no_commit,
             verbose,
             json,
         } => {
             let opts = UpdateOptions {
                 target,
                 inputs,
-                no_commit,
                 verbose: verbose && !json,
             };
             let report = deps.update(&opts).map_err(CliError::execution)?;
@@ -164,13 +162,11 @@ pub fn run(args: &[String]) -> Result<String> {
         }
         Commands::Retry {
             target,
-            no_commit,
             verbose,
             json,
         } => {
             let opts = RetryOptions {
                 target,
-                no_commit,
                 verbose: verbose && !json,
             };
             let report = deps.retry(&opts).map_err(CliError::execution)?;
@@ -196,13 +192,11 @@ pub fn run(args: &[String]) -> Result<String> {
         Commands::Rollback {
             mode,
             target,
-            no_commit,
             json,
         } => {
             let opts = RollbackOptions {
                 mode: mode.into_mode(),
                 target,
-                no_commit,
             };
             let report = deps.rollback(&opts).map_err(CliError::execution)?;
             if json {
@@ -220,12 +214,16 @@ mod tests {
     use crate::transaction::RollbackMode;
 
     #[test]
-    fn clap_rejects_conflicting_rollback_modes() {
-        let res = Cli::try_parse_from(["nfu", "rollback", "--all", "--to-validated"]);
-        assert!(res.is_err());
-        let res_no_commit =
-            Cli::try_parse_from(["nfu", "rollback", "--to-validated", "--no-commit"]);
-        assert!(res_no_commit.is_err());
+    fn clap_rejects_removed_and_conflicting_flags() {
+        for argv in [
+            vec!["nfu", "rollback", "--all", "--input", "nixpkgs"],
+            vec!["nfu", "rollback", "--to-validated"],
+            vec!["nfu", "rollback", "--no-commit"],
+            vec!["nfu", "update", "--no-commit"],
+            vec!["nfu", "retry", "--no-commit"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
     }
 
     #[test]
@@ -243,7 +241,13 @@ mod tests {
     fn clap_help_and_version_render_cleanly() {
         let ver = run(&["--version".to_string()]).unwrap();
         assert!(ver.contains("nfu 0.1.0"));
-        let help = run(&["--help".to_string()]).unwrap();
-        assert!(help.contains("rollback"));
+        let short_help = run(&[]).unwrap();
+        assert!(short_help.contains("Environment:"));
+        assert!(short_help.contains("FLAKE"));
+        assert!(!short_help.contains("Exit codes:"));
+        let long_help = run(&["--help".to_string()]).unwrap();
+        assert!(long_help.contains("rollback"));
+        assert!(long_help.contains("Environment:"));
+        assert!(long_help.contains("Exit codes:"));
     }
 }

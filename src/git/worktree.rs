@@ -73,6 +73,10 @@ impl WorktreeGuard {
             }
             fs::rename(&staged, &destination)
                 .map_err(|e| map_fs_error(FsError::new("replace worktree entry", &destination, e)))?;
+            let relative_str = relative.to_str().ok_or_else(|| {
+                GitError::Message(format!("non-UTF-8 tracked path: {}", relative.display()))
+            })?;
+            self.ensure_tracked_in_worktree(relative_str)?;
         }
         Ok(())
     }

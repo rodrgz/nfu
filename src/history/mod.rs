@@ -45,7 +45,8 @@ pub struct ApprovedBuildRecord {
     pub schema_version: i64,
     pub validated_at: String,
     pub target: String,
-    pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub primary_input: String,
     pub primary_locked: LockedSource,
     pub packages: std::collections::BTreeMap<String, PackageHistoryEntry>,
@@ -54,7 +55,7 @@ pub struct ApprovedBuildRecord {
 #[derive(Debug, Clone)]
 pub struct LastKnownGood {
     pub locked: LockedSource,
-    pub approved_commit: String,
+    pub approved_commit: Option<String>,
 }
 
 impl ApprovedBuildRecord {
@@ -68,7 +69,11 @@ impl ApprovedBuildRecord {
         };
         Some(LastKnownGood {
             locked: locked.clone(),
-            approved_commit: self.commit.clone(),
+            approved_commit: self
+                .commit
+                .as_deref()
+                .filter(|sha| !sha.is_empty())
+                .map(str::to_owned),
         })
     }
 }

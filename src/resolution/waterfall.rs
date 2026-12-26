@@ -689,7 +689,7 @@ fn candidate_for_step(
             (
                 Some(OverrideSource::LastKnownGood {
                     locked: record.locked,
-                    approved_commit: Some(record.approved_commit),
+                    approved_commit: record.approved_commit,
                 }),
                 label,
             )

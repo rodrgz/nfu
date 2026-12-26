@@ -49,16 +49,11 @@ struct MemoryWorkspace {
     fail_nfu_write: bool,
     fail_flake_restore: bool,
     snapshot_intact: bool,
-    commits: Cell<usize>,
-    validated: Cell<bool>,
     head: String,
     dirty_files: Vec<PathBuf>,
-    commit_subject: String,
-    commit_changed: Vec<String>,
+    last_lock_commit: Option<String>,
     has_parent: bool,
     commit_files: BTreeMap<(String, String), String>,
-    validated_commit: RefCell<Option<String>>,
-    recent_commits: Vec<String>,
     worktree_counter: Cell<usize>,
 }
 
@@ -142,16 +137,8 @@ impl GitWorkspacePort for MemoryWorkspace {
         true
     }
 
-    fn ensure_index_clean(&self) -> GitResult<()> {
-        Ok(())
-    }
-
     fn dirty_tracked_files(&self) -> GitResult<Vec<PathBuf>> {
         Ok(self.dirty_files.clone())
-    }
-
-    fn read_ref(&self, _: &str) -> Option<String> {
-        self.validated_commit.borrow().clone()
     }
 
     fn is_file_dirty(&self, path: &str) -> GitResult<bool> {
@@ -159,10 +146,6 @@ impl GitWorkspacePort for MemoryWorkspace {
             .dirty_files
             .iter()
             .any(|dirty| dirty == std::path::Path::new(path)))
-    }
-
-    fn is_tracked(&self, _: &str) -> bool {
-        true
     }
 
     fn capture_snapshot(&self, _: &str) -> GitResult<Self::Snapshot> {
@@ -179,17 +162,6 @@ impl GitWorkspacePort for MemoryWorkspace {
         } else {
             Err(workspace_error("snapshot changed during validation"))
         }
-    }
-
-    fn stage_and_commit(&self, _: &[&str], _: &str) -> GitResult<String> {
-        self.commits.set(self.commits.get() + 1);
-        Ok("candidate".to_string())
-    }
-
-    fn update_validated_ref(&self, _: &str, commit: &str) -> GitResult<()> {
-        self.validated.set(true);
-        *self.validated_commit.borrow_mut() = Some(commit.to_string());
-        Ok(())
     }
 
     fn create_worktree(&self, commit: &str) -> GitResult<Self::Worktree> {
@@ -229,47 +201,53 @@ impl GitWorkspacePort for MemoryWorkspace {
             .cloned())
     }
 
-    fn commit_subject(&self, _: &str) -> GitResult<String> {
-        Ok(self.commit_subject.clone())
-    }
-
-    fn commit_changed_files(&self, _: &str) -> GitResult<Vec<String>> {
-        Ok(self.commit_changed.clone())
+    fn last_commit_touching(&self, _: &[&str]) -> GitResult<Option<String>> {
+        Ok(self.last_lock_commit.clone())
     }
 
     fn rev_exists(&self, rev: &str) -> bool {
-        rev == "HEAD^" && self.has_parent
-    }
-
-    fn recent_commits_with_distinct_lock(&self, _: usize) -> GitResult<Vec<String>> {
-        Ok(self.recent_commits.clone())
+        rev.ends_with('^') && self.has_parent
     }
 }
 
 #[derive(Default)]
-struct EmptyHistory {
+struct MemoryHistory {
     records: Vec<ApprovedBuildRecord>,
 }
 
-impl HistoryReadPort for EmptyHistory {
+impl HistoryReadPort for MemoryHistory {
     fn last_working_primary(
         &self,
-        _: &str,
-        _: &str,
-        _: &str,
+        target: &str,
+        primary: &str,
+        package: &str,
     ) -> std::result::Result<Option<LastKnownGood>, HistoryError> {
+        for rec in self.records.iter().rev() {
+            if rec.target == target
+                && rec.primary_input == primary
+                && let Some(entry) = rec.packages.get(package)
+                && let Some(approved) = rec.approved_primary(entry)
+            {
+                return Ok(Some(approved));
+            }
+        }
         Ok(None)
     }
 
     fn latest_for_target(
         &self,
-        _: &str,
+        target: &str,
     ) -> std::result::Result<Option<ApprovedBuildRecord>, HistoryError> {
-        Ok(None)
+        Ok(self
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.target == target)
+            .cloned())
     }
 }
 
-impl HistoryLedgerPort for EmptyHistory {
+impl HistoryLedgerPort for MemoryHistory {
     fn append(&mut self, record: &ApprovedBuildRecord) -> std::result::Result<(), HistoryError> {
         self.records.push(record.clone());
         Ok(())
@@ -516,18 +494,18 @@ fn rollback_workspace(fail_nfu_write: bool, fail_flake_restore: bool) -> MemoryW
         fail_nfu_write,
         fail_flake_restore,
         head: "head2222".to_string(),
-        commit_subject: UPDATE_INPUTS_COMMIT_MSG.to_string(),
-        commit_changed: vec!["flake.lock".to_string(), "nfu.lock".to_string()],
+        last_lock_commit: Some("head2222".to_string()),
         has_parent: true,
         commit_files: BTreeMap::from([
-            (("HEAD^".to_string(), "flake.lock".to_string()), base_flake()),
-            (("HEAD^".to_string(), "nfu.lock".to_string()), base_nfu),
+            (("HEAD".to_string(), "flake.lock".to_string()), FLAKE_LOCK.to_string()),
+            (("head2222^".to_string(), "flake.lock".to_string()), base_flake()),
+            (("head2222^".to_string(), "nfu.lock".to_string()), base_nfu),
         ]),
         ..Default::default()
     }
 }
 
-fn run_workspace(head: &str, flake_lock: &str, validated: Option<&str>) -> MemoryWorkspace {
+fn run_workspace(head: &str, flake_lock: &str) -> MemoryWorkspace {
     let empty_nfu = NfuLock::empty().to_pretty_string();
     MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
@@ -544,33 +522,31 @@ fn run_workspace(head: &str, flake_lock: &str, validated: Option<&str>) -> Memor
             ),
             ((head.to_string(), "nfu.lock".to_string()), empty_nfu),
         ]),
-        validated_commit: RefCell::new(validated.map(str::to_string)),
         ..Default::default()
     }
 }
 
-fn retry_workspace() -> MemoryWorkspace {
-    let empty_nfu = NfuLock::empty().to_pretty_string();
-    let mut repo = run_workspace("head2222", FLAKE_LOCK, None);
-    repo.recent_commits = vec!["head2222".to_string(), "prior1111".to_string()];
-    repo.commit_files.insert(
-        ("prior1111".to_string(), "flake.lock".to_string()),
-        base_flake(),
-    );
-    repo.commit_files.insert(
-        ("prior1111".to_string(), "nfu.lock".to_string()),
-        empty_nfu,
-    );
-    repo
+fn seeded_history(target: &str) -> MemoryHistory {
+    let mut history = MemoryHistory::default();
+    let base: FlakeLock = base_flake().parse().unwrap();
+    history.records.push(ApprovedBuildRecord {
+        schema_version: 1,
+        validated_at: "2026-12-26T00:00:00Z".to_string(),
+        target: target.to_string(),
+        commit: None,
+        primary_input: "nixpkgs".to_string(),
+        primary_locked: base.root_input_locked("nixpkgs").unwrap(),
+        packages: BTreeMap::new(),
+    });
+    history
 }
 
 fn run_rollback(repo: &MemoryWorkspace, mode: RollbackMode) -> Result<RollbackReport> {
-    let mut history = EmptyHistory::default();
+    let mut history = MemoryHistory::default();
     let diagnostics = MemoryDiagnostics::default();
     deps(repo, &TestNix::default(), &mut history, &diagnostics).rollback(&RollbackOptions {
         mode,
         target: None,
-        no_commit: false,
     })
 }
 
@@ -604,9 +580,6 @@ fn promote_with_history(
         candidate_lock: &candidate,
         eval: &eval,
         input_diffs: Vec::new(),
-        no_commit: false,
-        has_unrelated_dirty: false,
-        baseline_ref_updated: false,
         action: "update",
         notes: Vec::new(),
     })
@@ -618,8 +591,6 @@ fn missing_primary_aborts_before_writing_flake_lock() {
     let missing_primary = FLAKE_LOCK.replace("nixpkgs", "outro");
     assert!(promote(&repo, &missing_primary).is_err());
     assert!(repo.writes.borrow().is_empty());
-    assert_eq!(repo.commits.get(), 0);
-    assert!(!repo.validated.get());
 }
 
 #[test]
@@ -633,8 +604,6 @@ fn nfu_lock_write_failure_restores_flake_lock() {
         *repo.writes.borrow(),
         ["/base/flake.lock", "/base/nfu.lock", "/base/flake.lock"]
     );
-    assert_eq!(repo.commits.get(), 0);
-    assert!(!repo.validated.get());
 }
 
 #[test]
@@ -643,19 +612,42 @@ fn snapshot_change_aborts_promotion() {
     let error = promote(&repo, FLAKE_LOCK).unwrap_err();
     assert!(error.to_string().contains("snapshot changed"));
     assert!(repo.writes.borrow().is_empty());
-    assert_eq!(repo.commits.get(), 0);
-    assert!(!repo.validated.get());
 }
 
 #[test]
-fn history_failure_prevents_advancing_validated_ref() {
+fn history_failure_propagates_without_clearing_diagnostics() {
     let repo = workspace(true, false);
+    let diagnostics = MemoryDiagnostics::default();
+    diagnostics.write("existing failure\n").unwrap();
+    let config = config(false);
+    let target = config.select_target(None).unwrap();
+    let candidate = FLAKE_LOCK.parse().unwrap();
+    let snapshot = "base".to_string();
+    let eval = CandidateEvalResult {
+        policy: config.fallback_policy(),
+        packages: Vec::new(),
+        selected_overrides: BTreeMap::new(),
+        planned_local_builds: Vec::new(),
+    };
     let mut history = TestHistory::default();
     history.fail_append = true;
-    let err = promote_with_history(&repo, FLAKE_LOCK, &mut history).unwrap_err();
+    let err = deps(&repo, &TestNix::default(), &mut history, &diagnostics)
+        .promote_validated_result(Promotion {
+            config: &config,
+            target,
+            snapshot: &snapshot,
+            old_nfu_lock: &NfuLock::empty(),
+            old_overrides: &BTreeMap::new(),
+            candidate_bytes: FLAKE_LOCK,
+            candidate_lock: &candidate,
+            eval: &eval,
+            input_diffs: Vec::new(),
+            action: "update",
+            notes: Vec::new(),
+        })
+        .unwrap_err();
     assert!(matches!(err, TransactionError::History(_)));
-    assert_eq!(repo.commits.get(), 1);
-    assert!(!repo.validated.get());
+    assert!(diagnostics.existing_path().is_some());
 }
 
 #[test]
@@ -670,7 +662,6 @@ fn rollback_all_restores_flake_lock_when_nfu_write_fails() {
         *repo.writes.borrow(),
         ["/base/flake.lock", "/base/nfu.lock", "/base/flake.lock"]
     );
-    assert_eq!(repo.commits.get(), 0);
 }
 
 #[test]
@@ -685,7 +676,6 @@ fn rollback_all_preserves_both_errors_when_restore_also_fails() {
         *repo.writes.borrow(),
         ["/base/flake.lock", "/base/nfu.lock", "/base/flake.lock"]
     );
-    assert_eq!(repo.commits.get(), 0);
 }
 
 #[test]
@@ -700,12 +690,11 @@ fn rollback_input_nixpkgs_restores_flake_lock_when_nfu_write_fails() {
         *repo.writes.borrow(),
         ["/base/flake.lock", "/base/nfu.lock", "/base/flake.lock"]
     );
-    assert_eq!(repo.commits.get(), 0);
 }
 
 #[test]
-fn update_no_commit_uses_in_memory_baseline_without_persisting_ref_or_history() {
-    let repo = run_workspace("base1111", &base_flake(), None);
+fn update_persists_baseline_history_and_resolves_last_known_good_without_committing() {
+    let repo = run_workspace("base1111", &base_flake());
     let nix = MockNix {
         files: Some(&repo.files),
         updated_flake_lock: Some(FLAKE_LOCK.to_string()),
@@ -716,77 +705,59 @@ fn update_no_commit_uses_in_memory_baseline_without_persisting_ref_or_history() 
         ]),
         ..Default::default()
     };
-    let mut history = EmptyHistory::default();
+    let mut history = MemoryHistory::default();
     let diagnostics = MemoryDiagnostics::default();
 
     let report = deps(&repo, &nix, &mut history, &diagnostics)
         .update(&UpdateOptions {
             target: None,
             inputs: Vec::new(),
-            no_commit: true,
             verbose: false,
         })
         .unwrap();
 
-    assert!(!report.validated_ref_updated);
-    assert!(report.committed_sha.is_none());
     assert!(report.promoted);
-    assert!(!repo.validated.get());
-    assert!(repo.validated_commit.borrow().is_none());
-    assert_eq!(repo.commits.get(), 0);
-    assert!(history.records.is_empty());
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.contains("--no-commit: validated ref and history were left unchanged"))
-    );
+    assert_eq!(history.records.len(), 2);
+    assert!(history.records.iter().all(|r| r.commit.is_none()));
     assert!(matches!(
         &report.active_overrides["firefox"].source,
         OverrideSource::LastKnownGood {
             locked,
             approved_commit
-        } if locked.rev() == Some("base") && approved_commit.as_deref() == Some("base1111")
+        } if locked.rev() == Some("base") && approved_commit.is_none()
     ));
     assert!(nix.dry_runs.borrow().is_empty());
 }
 
 #[test]
-fn retry_no_commit_recovery_guidance_leaves_ref_and_history_unchanged() {
-    let repo = retry_workspace();
+fn retry_failure_leaves_working_tree_intact_and_saves_diagnostic() {
+    let repo = run_workspace("head2222", FLAKE_LOCK);
     let nix = MockNix {
         dry_runs: queue([Ok(DryRunPlan::default())]),
-        flake_checks: queue([Err(nix_failure(NixFailureKind::EvalOrBuildFailure)), Ok(())]),
-        builds: queue([Ok(())]),
+        flake_checks: queue([Err(nix_failure(NixFailureKind::EvalOrBuildFailure))]),
         ..Default::default()
     };
-    let mut history = EmptyHistory::default();
+    let mut history = MemoryHistory::default();
     let diagnostics = MemoryDiagnostics::default();
 
     let error = deps(&repo, &nix, &mut history, &diagnostics)
         .retry(&RetryOptions {
             target: None,
-            no_commit: true,
             verbose: false,
         })
         .unwrap_err();
 
     assert!(matches!(error, TransactionError::Failure(_)));
-    assert!(
-        error.to_string().contains(
-            "Verified recovery baseline found at prior1111 (--no-commit: validated ref left unchanged)"
-        )
-    );
-    assert!(!repo.validated.get());
-    assert!(repo.validated_commit.borrow().is_none());
+    assert!(error.to_string().contains("Working directory"));
+    assert!(diagnostics.existing_path().is_some());
     assert!(history.records.is_empty());
 }
 
 #[test]
 fn interrupted_plan_returns_interrupted_without_touching_failure_log() {
     let diagnostics = MemoryDiagnostics::default();
-    let repo = run_workspace("base1111", &base_flake(), Some("base1111"));
-    let mut history = EmptyHistory::default();
+    let repo = run_workspace("base1111", &base_flake());
+    let mut history = seeded_history("lambda");
 
     for nix in [
         MockNix {
@@ -816,8 +787,8 @@ fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
     let sentinel = "previous failure log\n";
     diagnostics.write(sentinel).unwrap();
 
-    let repo = run_workspace("base1111", &base_flake(), Some("base1111"));
-    let mut history = EmptyHistory::default();
+    let repo = run_workspace("base1111", &base_flake());
+    let mut history = seeded_history("lambda");
 
     for nix in [
         MockNix {
@@ -838,7 +809,6 @@ fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
             .update(&UpdateOptions {
                 target: None,
                 inputs: Vec::new(),
-                no_commit: false,
                 verbose: false,
             })
             .unwrap_err();
@@ -853,11 +823,10 @@ fn interrupted_retry_returns_interrupted_without_overwriting_failure_log() {
     let sentinel = "previous failure log\n";
     diagnostics.write(sentinel).unwrap();
 
-    let repo = retry_workspace();
-    let mut history = EmptyHistory::default();
+    let repo = run_workspace("head2222", FLAKE_LOCK);
+    let mut history = seeded_history("lambda");
     let opts = RetryOptions {
         target: None,
-        no_commit: false,
         verbose: false,
     };
 
@@ -878,36 +847,6 @@ fn interrupted_retry_returns_interrupted_without_overwriting_failure_log() {
         assert!(matches!(err, TransactionError::Interrupted));
         assert_eq!(diagnostics.contents().as_deref(), Some(sentinel));
     }
-
-    // Interruption during recovery guidance also propagates TransactionError::Interrupted.
-    let nix_recovery = MockNix {
-        dry_runs: queue([Ok(DryRunPlan::default())]),
-        flake_checks: queue([
-            Err(nix_failure(NixFailureKind::EvalOrBuildFailure)),
-            Err(nix_failure(NixFailureKind::Interrupted)),
-        ]),
-        ..Default::default()
-    };
-    let err = deps(&repo, &nix_recovery, &mut history, &diagnostics)
-        .retry(&opts)
-        .unwrap_err();
-    assert!(matches!(err, TransactionError::Interrupted));
-}
-
-#[test]
-fn shell_quote_preserves_simple_args_and_quotes_special_characters() {
-    assert_eq!(
-        shell_quote("/tmp/nfu-recovery-2012db85#nixosConfigurations.lambda.config.system.build.toplevel"),
-        "/tmp/nfu-recovery-2012db85#nixosConfigurations.lambda.config.system.build.toplevel"
-    );
-    assert_eq!(
-        shell_quote("/tmp/nfu-recovery-0f6e9d9b#homeConfigurations.\"erik@lambda\".activationPackage"),
-        "'/tmp/nfu-recovery-0f6e9d9b#homeConfigurations.\"erik@lambda\".activationPackage'"
-    );
-    assert_eq!(
-        shell_quote("locks/my file's.lock"),
-        "'locks/my file'\\''s.lock'"
-    );
 }
 
 #[test]
@@ -941,12 +880,12 @@ fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_
         ])),
         snapshot_intact: true,
         head: "head2222".to_string(),
-        commit_subject: UPDATE_INPUTS_COMMIT_MSG.to_string(),
-        commit_changed: vec!["flake.lock".to_string(), "nfu.lock".to_string()],
+        last_lock_commit: Some("head2222".to_string()),
         has_parent: true,
         commit_files: BTreeMap::from([
+            (("HEAD".to_string(), "flake.lock".to_string()), FLAKE_LOCK.to_string()),
             (
-                ("HEAD^".to_string(), "flake.lock".to_string()),
+                ("head2222^".to_string(), "flake.lock".to_string()),
                 FLAKE_LOCK
                     .replace(
                         "\"nixpkgs\": \"nixpkgs\"",
@@ -957,12 +896,12 @@ fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_
                         "\"nixpkgs-stable\": {\"locked\": {\"type\": \"github\", \"owner\": \"NixOS\", \"repo\": \"nixpkgs\", \"rev\": \"stable-old\", \"narHash\": \"sha256-old=\"}}, \"nixpkgs\": {",
                     ),
             ),
-            (("HEAD^".to_string(), "nfu.lock".to_string()), base_nfu.to_string()),
+            (("head2222^".to_string(), "nfu.lock".to_string()), base_nfu.to_string()),
         ]),
         ..Default::default()
     };
     let report = run_rollback(&repo, RollbackMode::Input("nixpkgs-stable".to_string())).unwrap();
-    assert_eq!(report.mode, "committed");
+    assert_eq!(report.mode, "previous-lock");
     assert_eq!(repo.files.borrow()["/base/nfu.lock"], base_nfu);
 }
 
@@ -995,9 +934,6 @@ fn successful_promotion_clears_stale_diagnostic_log() {
             candidate_lock: &candidate,
             eval: &eval,
             input_diffs: Vec::new(),
-            no_commit: true,
-            has_unrelated_dirty: false,
-            baseline_ref_updated: false,
             action: "retry",
             notes: Vec::new(),
         })

@@ -60,9 +60,9 @@ Explicit module values take priority over TOML, followed by defaults. A module l
 
 ### Validation and recovery
 
-`plan` probes the candidate in a temporary worktree and reports permitted local builds without recording approval. `update` and `retry` run configured checks and build the full target with all selected overrides before promotion. A failed combined build ends the attempt. Inspect the command and complete diagnostic in `.git/nfu/last-failure.log`. Activation is manual.
+`plan` probes the candidate in a temporary worktree and reports permitted local builds without recording approval. `update` and `retry` run configured checks and build the full target with all selected overrides before writing both locks in the working tree. A failed combined build ends the attempt. Inspect the command and complete diagnostic in `.git/nfu/last-failure.log`. Committing and activation are manual.
 
-`refs/nfu/validated/<target>` records the approved commit. The per-package ledger in `.git/nfu/history.jsonl` records the source actually used, including an earlier primary release. A secondary success preserves the preceding primary approval. Validation covers the target build, which can use cached binaries. It requires neither activation nor launching the application. With no validated ref, the CLI first tries HEAD. Missing history still allows archive search. `--no-commit` writes locks without advancing approval. Use `rollback --all` to restore the previous lock pair or `rollback --to-validated` to print recovery commands.
+The per-package ledger in `.git/nfu/history.jsonl` records each validated build and the source actually used, including an earlier primary release. A secondary success preserves the preceding primary approval. Validation covers the target build, which can use cached binaries. It requires neither activation nor launching the application. When no history exists yet for the target, `update` first validates the current configuration to seed `last_known_good`. Missing history still allows archive search. Use `rollback --all` (or `rollback --input NAME`) to restore locks in the working tree without committing.
 
 ### Overlays and multiple hosts
 
@@ -178,25 +178,22 @@ See the [command summary](../README.md#commands) for everyday use.
 - Use `--target NAME` to select a host. Supply a target when more than one is configured.
 - All six commands support `--json`. Successful commands write JSON to stdout. Errors go to stderr. Exit codes are `0` for success, `1` for execution errors and `2` for usage errors.
 - Use `-h` or `--help` on any command and `-V` or `--version` at the top level. `plan`, `update`, `retry` and `status` support `-v` or `--verbose`.
-- `plan` and `update` accept repeated `--input NAME` flags. Omit them to update all inputs. Empty, flag-like (`-...`) or unmatched input names fail before writing either lock. For example, `nfu plan --input nixpkgs --input nixpkgs-stable` previews two inputs. `plan` mirrors tracked edits. A failure can write `.git/nfu/last-failure.log`; a subsequent successful `update` or `retry` clears it.
-- `update` and `retry` require a clean index. `update` also requires clean locks and validates committed sources. `retry` includes local tracked edits. Edits outside the two locks suppress automatic commits and validated ref updates.
-- `update --no-commit`, `retry --no-commit` and `rollback --no-commit` can write both locks. They skip the commit and validated ref update.
+- `plan`, `update`, and `retry` all mirror tracked and staged local edits into the isolated worktree (matching how Nix evaluates a Git flake). `update` and `retry` write validated locks directly to the working tree and record `.git/nfu/history.jsonl` without creating commits or Git refs.
+- `plan` and `update` accept repeated `--input NAME` flags. Omit them to update all inputs. Empty, flag-like (`-...`) or unmatched input names fail before writing either lock. For example, `nfu plan --input nixpkgs --input nixpkgs-stable` previews two inputs. Consecutive `nfu update --input ...` runs preserve previous uncommitted lock edits. A failure can write `.git/nfu/last-failure.log`; a subsequent successful `update` or `retry` clears it.
 - `status --json` returns `lockPresent: false` when the configured lock is missing. A valid empty lock has `lockPresent: true` and `activeCount: 0`. Entries with `source = "input"` must specify a non-empty `input`. Use `plan` to evaluate the flake and its inputs.
 
 ### First update
 
-Without a validated build for the target, `update` first builds HEAD. If this build fails, the update can continue without a last known good revision. A network failure stops the update. With `--no-commit`, the initial baseline stays in memory for this run.
+When `.git/nfu/history.jsonl` has no record yet for the target, `update` first validates the current pre-update configuration and records it as the initial `last_known_good` baseline. If this baseline build fails, the update continues with a warning and no `last_known_good` baseline for that run. A network failure stops the update.
 
 ### Local state
 
-`nfu` uses `.git/nfu/run.lock` to prevent concurrent writes. It stores validation history in `.git/nfu/history.jsonl` and failure diagnostics in `.git/nfu/last-failure.log`. Each target has a Git ref under `refs/nfu/validated/`.
+`nfu` uses `.git/nfu/run.lock` to prevent concurrent writes. It stores validation history in `.git/nfu/history.jsonl` and failure diagnostics in `.git/nfu/last-failure.log`. It never creates Git commits, stages files in the repository index, or writes Git refs.
 
 ## Recovery
 
-**`rollback` defaults to `--all`.** With unstaged lock edits (including a deleted tracked `flake.lock` or `nfu.lock`) it restores both locks from HEAD and stops. Review `git diff` before running it. Otherwise it requires an eligible update commit at HEAD and can create a revert commit. Repeating the command can therefore select a different baseline.
+**`rollback` defaults to `--all` and never commits.** When either `flake.lock` or `nfu.lock` differs from `HEAD` (including staged edits or a deleted tracked lockfile), `rollback` restores the lock(s) from `HEAD` in the working tree. Review `git diff` before running it.
 
-`--input all` is an alias for `--all`; `--input NAME` also restores `nfu.lock` when reverting the primary/secondary input or any input referenced by overrides. `--to-validated` prints shell-quoted recovery commands, leaves the working tree untouched, and cannot be combined with `--no-commit`.
+When both locks match `HEAD`, `rollback --all` finds the most recent commit that modified `flake.lock` or `nfu.lock` (regardless of commit message) and restores both locks to its parent (`<commit>^`) in the working tree.
 
-### Validated refs after upgrading
-
-Simple targets such as `myhost` keep their Git ref. Targets with ambiguous characters, including underscores, use a `%` prefix followed by the hexadecimal UTF-8 bytes of the name. The CLI accepts an old ambiguous ref only when its SHA matches the latest history record for the exact target. If recovery cannot establish a match, review the locks on a clean checkout and run `nfu retry --target NAME` to validate the target again. Use `nfu rollback --target NAME --to-validated` to inspect the recovery commands.
+`--input all` is an alias for `--all`; `--input NAME` restores a single input (and its transitive dependencies) from `HEAD` when locks are dirty, or from the parent of the most recent commit that modified `flake.lock` when locks are clean. It also restores `nfu.lock` when reverting the primary/secondary input or any input referenced by overrides.

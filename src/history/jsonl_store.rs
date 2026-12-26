@@ -218,7 +218,7 @@ mod tests {
             schema_version: 1,
             validated_at: "2026-12-25T00:00:00Z".to_string(),
             target: "lambda".to_string(),
-            commit: "deadbeef".to_string(),
+            commit: Some("deadbeef".to_string()),
             primary_input: "nixpkgs".to_string(),
             primary_locked: locked(),
             packages,
@@ -237,11 +237,11 @@ mod tests {
         release.packages.get_mut("qutebrowser").unwrap().locked = Some(locked());
         store.append(&release).unwrap();
         let mut reused = release.clone();
-        reused.commit = "reused".into();
+        reused.commit = Some("reused".into());
         reused.packages.get_mut("qutebrowser").unwrap().source = PackageSource::LastKnownGood;
         store.append(&reused).unwrap();
         let mut secondary = record(PackageSource::Input, "qutebrowser");
-        secondary.commit = "later".into();
+        secondary.commit = Some("later".into());
         secondary.packages.get_mut("qutebrowser").unwrap().input = Some("nixpkgs-stable".into());
         store.append(&secondary).unwrap();
 
@@ -326,24 +326,25 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut store = JsonlHistoryStore::new(temp.path());
         let mut primary = record(PackageSource::Primary, "hello");
-        primary.commit = "primary-commit".to_string();
+        primary.commit = Some("primary-commit".to_string());
         store.append(&primary).expect("append primary");
         let mut fallback = record(PackageSource::Input, "hello");
-        fallback.commit = "fallback-commit".to_string();
+        fallback.commit = Some("fallback-commit".to_string());
         store.append(&fallback).expect("append fallback");
 
         let lkg = store
             .last_working_primary("lambda", "nixpkgs", "hello")
             .expect("indexed lookup")
             .expect("primary record");
-        assert_eq!(lkg.approved_commit, "primary-commit");
+        assert_eq!(lkg.approved_commit.as_deref(), Some("primary-commit"));
         assert_eq!(
             store
                 .latest_for_target("lambda")
                 .expect("latest lookup")
                 .expect("latest record")
-                .commit,
-            "fallback-commit"
+                .commit
+                .as_deref(),
+            Some("fallback-commit")
         );
     }
 
@@ -357,6 +358,25 @@ mod tests {
             parsed.packages["hello"].source,
             PackageSource::LastKnownGood
         );
+    }
+
+    #[test]
+    fn commitless_and_legacy_records_resolve_last_working_primary() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut store = JsonlHistoryStore::new(temp.path());
+        let mut commitless = record(PackageSource::Primary, "hello");
+        commitless.commit = None;
+        let serialized = serde_json::to_string(&commitless).expect("serialize");
+        assert!(!serialized.contains("\"commit\""));
+        store.append(&commitless).expect("append commitless");
+
+        let reloaded = JsonlHistoryStore::new(temp.path());
+        let lkg = reloaded
+            .last_working_primary("lambda", "nixpkgs", "hello")
+            .expect("lookup")
+            .expect("entry");
+        assert_eq!(lkg.locked, locked());
+        assert_eq!(lkg.approved_commit, None);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::history::{HistoryReadPort, LastKnownGood, PackageHistoryEntry, PackageSource};
+use crate::history::{PackageHistoryEntry, PackageSource};
 use crate::lockfile::{LockedSource, OverrideSource, diff_transitions};
 use crate::policy::ManagedPackage;
 use crate::resolution::run_full_validation;
@@ -62,47 +62,6 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
     })
 }
 
-pub(super) struct BaselineOverlayHistory<'a> {
-    pub base: &'a dyn HistoryReadPort,
-    pub ephemeral: Option<&'a ApprovedBuildRecord>,
-}
-
-impl HistoryReadPort for BaselineOverlayHistory<'_> {
-    fn last_working_primary(
-        &self,
-        target: &str,
-        primary: &str,
-        package: &str,
-    ) -> std::result::Result<Option<LastKnownGood>, HistoryError> {
-        if let Some(rec) = self.ephemeral
-            && rec.target == target
-            && rec.primary_input == primary
-            && let Some(entry) = rec.packages.get(package)
-            && let Some(approved) = rec.approved_primary(entry)
-        {
-            return Ok(Some(approved));
-        }
-        self.base.last_working_primary(target, primary, package)
-    }
-
-    fn primary_history_diagnostic(&self, target: &str, primary: &str, package: &str) -> String {
-        self.base
-            .primary_history_diagnostic(target, primary, package)
-    }
-
-    fn latest_for_target(
-        &self,
-        target: &str,
-    ) -> std::result::Result<Option<ApprovedBuildRecord>, HistoryError> {
-        if let Some(rec) = self.ephemeral
-            && rec.target == target
-        {
-            return Ok(Some(rec.clone()));
-        }
-        self.base.latest_for_target(target)
-    }
-}
-
 pub(super) struct Promotion<'a, S> {
     pub config: &'a RepoConfig,
     pub target: &'a TargetConfig,
@@ -113,9 +72,6 @@ pub(super) struct Promotion<'a, S> {
     pub candidate_lock: &'a FlakeLock,
     pub eval: &'a CandidateEvalResult,
     pub input_diffs: Vec<InputDiff>,
-    pub no_commit: bool,
-    pub has_unrelated_dirty: bool,
-    pub baseline_ref_updated: bool,
     pub action: &'a str,
     pub notes: Vec<String>,
 }
@@ -144,16 +100,15 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         commit: &str,
         verbose: bool,
     ) -> std::result::Result<ApprovedBuildRecord, BaselineError> {
-        let repo = self.repo;
-        let wt = repo.create_worktree(commit).map_err(|err| {
-            if err.is_interrupted() {
-                BaselineError::Fatal(TransactionError::Interrupted)
-            } else {
-                BaselineError::Failed(err.to_string())
-            }
-        })?;
-        workspace::check_worktree_lock_paths(&wt, &config.lock_file)
-            .map_err(|e| BaselineError::Failed(e.to_string()))?;
+        let wt = self
+            .prepare_working_tree_worktree(commit, &config.lock_file, false)
+            .map_err(|err| match err {
+                TransactionError::Interrupted => BaselineError::Fatal(TransactionError::Interrupted),
+                TransactionError::Workspace(git_err) if git_err.is_interrupted() => {
+                    BaselineError::Fatal(TransactionError::Interrupted)
+                }
+                other => BaselineError::Failed(other.to_string()),
+            })?;
         let flake_lock = self
             .load_flake_lock(&wt.path().join("flake.lock"))
             .map_err(|e| BaselineError::Failed(e.to_string()))?;
@@ -205,7 +160,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         .map_err(BaselineError::nix)?;
         Ok(build_history_record(
             &target.name,
-            commit,
+            None,
             &policy.inputs.primary,
             primary_locked,
             &flake_lock,
@@ -214,29 +169,16 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         ))
     }
 
-    pub(super) fn persist_baseline(
-        &mut self,
-        target_name: &str,
-        record: &ApprovedBuildRecord,
-    ) -> Result<()> {
-        self.history.append(record)?;
-        self.repo
-            .update_validated_ref(target_name, &record.commit)?;
-        Ok(())
-    }
-
     pub(super) fn promote_validated_result(
         &mut self,
         mut promotion: Promotion<'_, G::Snapshot>,
     ) -> Result<RunReport> {
         check_interrupted().map_err(|_| TransactionError::Interrupted)?;
         let repo = self.repo;
-        let base_head = repo.snapshot_head(promotion.snapshot);
         workspace::check_repo_lock_paths(repo, &promotion.config.lock_file)?;
         let flake_path = repo.root().join("flake.lock");
         let current_flake = self.read_required(&flake_path)?;
         let flake_lock_changed = current_flake != promotion.candidate_bytes;
-        let commit_flake_lock = flake_lock_changed || repo.is_file_dirty("flake.lock")?;
         let overrides_changed = !NfuLock::semantic_overrides_eq(
             promotion.old_overrides,
             &promotion.eval.selected_overrides,
@@ -245,7 +187,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let nfu_lock_path = repo.root().join(&promotion.config.lock_file);
         let current_nfu_lock = repo.read_file(&nfu_lock_path)?;
         let mut new_nfu_lock = promotion.old_nfu_lock.clone();
-        let should_write_nfu_lock = commit_flake_lock
+        let should_write_nfu_lock = flake_lock_changed
             || overrides_changed
             || current_nfu_lock.is_none()
             || (promotion.config.is_multi_target()
@@ -260,35 +202,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let new_nfu_bytes = new_nfu_lock.to_pretty_string();
         let nfu_lock_changed =
             should_write_nfu_lock && current_nfu_lock.as_deref() != Some(new_nfu_bytes.as_str());
-        let commit_nfu_lock = nfu_lock_changed
-            || !repo.is_tracked(&promotion.config.lock_file)
-            || repo.is_file_dirty(&promotion.config.lock_file)?;
 
-        let mut files_to_commit = Vec::new();
-        if commit_flake_lock {
-            files_to_commit.push("flake.lock");
-        }
-        if commit_nfu_lock {
-            files_to_commit.push(promotion.config.lock_file.as_str());
-        }
-
-        let should_commit =
-            !promotion.no_commit && !promotion.has_unrelated_dirty && !files_to_commit.is_empty();
-        let should_update_ref = !promotion.no_commit
-            && !promotion.has_unrelated_dirty
-            && (should_commit
-                || self.validated_commit(&promotion.target.name)?.as_deref() != Some(base_head)
-                || self
-                    .history
-                    .latest_for_target(&promotion.target.name)?
-                    .is_none());
-        let primary_locked = should_update_ref
-            .then(|| {
-                promotion
-                    .candidate_lock
-                    .root_input_locked(&promotion.eval.policy.inputs.primary)
-            })
-            .transpose()?;
+        let primary_locked = promotion
+            .candidate_lock
+            .root_input_locked(&promotion.eval.policy.inputs.primary)?;
 
         // Check the snapshot after reads and Git queries, just before the first mutation.
         let outcome = write_lock_pair(
@@ -299,41 +216,28 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             nfu_lock_changed.then_some(new_nfu_bytes.as_str()),
         )?;
 
-        let committed_sha = if should_commit {
-            let message = if commit_flake_lock {
-                UPDATE_INPUTS_COMMIT_MSG
-            } else {
-                UPDATE_OVERRIDES_COMMIT_MSG
-            };
-            Some(repo.stage_and_commit(&files_to_commit, message)?)
-        } else {
-            None
-        };
-        if let Some(primary_locked) = primary_locked {
-            let commit = committed_sha.as_deref().unwrap_or(base_head);
-            self.history.append(&build_history_record(
-                &promotion.target.name,
-                commit,
-                &promotion.eval.policy.inputs.primary,
-                primary_locked,
-                promotion.candidate_lock,
-                &promotion.eval.packages,
-                &promotion.eval.selected_overrides,
-            ))?;
-            repo.update_validated_ref(&promotion.target.name, commit)?;
-        }
+        self.history.append(&build_history_record(
+            &promotion.target.name,
+            None,
+            &promotion.eval.policy.inputs.primary,
+            primary_locked,
+            promotion.candidate_lock,
+            &promotion.eval.packages,
+            &promotion.eval.selected_overrides,
+        ))?;
         self.diagnostics.clear();
 
         append_empty_packages_warning(promotion.eval, &mut promotion.notes);
-        if promotion.no_commit {
-            promotion.notes.push(format!(
-                "--no-commit: validated ref ({}) was left unchanged.",
-                workspace::validated_ref_name(&promotion.target.name)
-            ));
-        } else if !promotion.has_unrelated_dirty && !should_commit {
+        let promoted = outcome.flake_written || outcome.nfu_written;
+        if promoted {
+            promotion.notes.push(
+                "Updated lockfiles in working tree; review with git diff and commit when ready."
+                    .to_string(),
+            );
+        } else {
             promotion
                 .notes
-                .push("No lock or override changes to commit.".to_string());
+                .push("No lock or override changes to write.".to_string());
         }
 
         Ok(RunReport {
@@ -345,11 +249,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 &promotion.eval.selected_overrides,
             ),
             active_overrides: promotion.eval.selected_overrides.clone(),
-            flake_lock_changed: commit_flake_lock,
-            nfu_lock_changed: commit_nfu_lock,
-            promoted: outcome.flake_written || outcome.nfu_written || committed_sha.is_some(),
-            committed_sha,
-            validated_ref_updated: should_update_ref || promotion.baseline_ref_updated,
+            flake_lock_changed,
+            nfu_lock_changed,
+            promoted,
             notes: promotion.notes,
         })
     }
@@ -357,7 +259,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
 fn build_history_record(
     target: &str,
-    commit: &str,
+    commit: Option<String>,
     primary_input: &str,
     primary_locked: LockedSource,
     flake_lock: &FlakeLock,
@@ -401,7 +303,7 @@ fn build_history_record(
         schema_version: 1,
         validated_at: now_utc_iso8601(),
         target: target.to_string(),
-        commit: commit.to_string(),
+        commit,
         primary_input: primary_input.to_string(),
         primary_locked,
         packages: pkg_map,

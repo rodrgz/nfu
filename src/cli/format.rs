@@ -29,13 +29,9 @@ pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
             "Override lock missing. Check lock_file in nfu.toml or restore the file from Git.\n",
         );
     }
-    let last_build = match (&r.last_successful_build, &r.validated_commit) {
-        (Some(ts), Some(sha)) => {
-            let date = ts.split('T').next().unwrap_or(ts);
-            format!("{date} ({DIM}{}{DIM:#})", &sha[..sha.len().min(8)])
-        }
-        (None, Some(sha)) => format!("commit {DIM}{}{DIM:#}", &sha[..sha.len().min(8)]),
-        _ => format!("{DIM}none recorded{DIM:#}"),
+    let last_build = match &r.last_successful_build {
+        Some(ts) => ts.split('T').next().unwrap_or(ts).to_string(),
+        None => format!("{DIM}none recorded{DIM:#}"),
     };
     let _ = writeln!(out, "{BOLD}Last successful build:{BOLD:#} {last_build}");
 
@@ -140,14 +136,6 @@ pub(super) fn format_run_human(r: &RunReport) -> String {
         }
     }
 
-    if let Some(sha) = &r.committed_sha {
-        let _ = writeln!(
-            out,
-            "{BOLD}Committed:{BOLD:#} {GREEN}{}{GREEN:#} (validated ref updated: {})",
-            &sha[..sha.len().min(8)],
-            r.validated_ref_updated
-        );
-    }
     for note in &r.notes {
         let _ = writeln!(out, "{YELLOW}Note:{YELLOW:#} {note}");
     }
@@ -185,8 +173,8 @@ pub(super) fn format_init_human(r: &InitReport) -> String {
     if let Some(warning) = &r.discovery_warning {
         let _ = writeln!(out, "Warning: {warning}");
     }
-    if let Some(sha) = &r.baseline_validated_sha {
-        let _ = writeln!(out, "  baseline validated: {GREEN}{sha}{GREEN:#}");
+    if r.baseline_validated {
+        let _ = writeln!(out, "  baseline validated: {GREEN}yes{GREEN:#}");
     }
     out.push('\n');
     out.push_str(&r.snippet);
@@ -195,11 +183,7 @@ pub(super) fn format_init_human(r: &InitReport) -> String {
 }
 
 pub(super) fn format_rollback_human(r: &RollbackReport) -> String {
-    let mut out = format!("{}\n", r.message);
-    for cmd in &r.recovery_commands {
-        let _ = writeln!(out, "  {CYAN}{cmd}{CYAN:#}");
-    }
-    out
+    format!("{}\n", r.message)
 }
 
 #[cfg(test)]
@@ -227,7 +211,6 @@ mod tests {
         let report = StatusReport {
             lock_present: true,
             target: "lambda".to_string(),
-            validated_commit: Some("deadbeef".to_string()),
             last_successful_build: Some("2026-12-26T00:00:00Z".to_string()),
             active_count: overrides.len(),
             active_overrides: overrides,
@@ -250,7 +233,6 @@ mod tests {
                 "lockPresent",
                 "overrides",
                 "target",
-                "validatedCommit",
             ]
         );
         assert_eq!(value["activeCount"], 1);

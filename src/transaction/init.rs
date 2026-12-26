@@ -105,7 +105,7 @@ order = {order}
             false
         };
 
-        let mut baseline_validated_sha = None;
+        let mut baseline_validated = false;
         if opts.validate_baseline
             && repo.has_commits()
             && repo.file_exists(&repo.root().join("flake.lock"))
@@ -115,8 +115,8 @@ order = {order}
             let head = repo.head_sha()?;
             match self.confirm_baseline_build(&cfg, target_cfg, &head, false) {
                 Ok(record) => {
-                    self.persist_baseline(&target_cfg.name, &record)?;
-                    baseline_validated_sha = Some(head);
+                    self.history.append(&record)?;
+                    baseline_validated = true;
                 }
                 Err(BaselineError::Fatal(err)) => return Err(err),
                 Err(BaselineError::Network(msg)) | Err(BaselineError::Failed(msg)) => {
@@ -170,7 +170,7 @@ nfu = inputs.nfu.lib.mkOverlay {{
             detected_attr,
             primary_input,
             secondary_input,
-            baseline_validated_sha,
+            baseline_validated,
             snippet,
         })
     }

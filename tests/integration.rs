@@ -167,9 +167,24 @@ case "$sub" in
           [ ! -e deleted ] && [ ! -L deleted ] || exit 42
           [ -L changed ] && [ "$(readlink changed)" = missing ] || exit 43
         fi
+        if [ -f "$STATE_DIR/inspect-staged" ]; then
+          git ls-files --error-unmatch -- staged-module.nix >/dev/null 2>&1 || exit 44
+          [ "$(cat staged-module.nix)" = "staged-content" ] || exit 45
+        fi
         if [ "$(read_flag block-update)" = "1" ]; then
           printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
           exec sleep 60
+        fi
+        if [ -f "$STATE_DIR/partial-update" ] && [ "$#" -gt 0 ]; then
+          shift # --
+          for inp in "$@"; do
+            if [ "$inp" = "nixpkgs" ]; then
+              sed -i 's/"rev": "rev-init"/"rev": "rev-1"/g; s/"narHash": "sha256-init="/"narHash": "sha256-1="/g' flake.lock
+            elif [ "$inp" = "other" ]; then
+              sed -i 's/"rev": "other-init"/"rev": "other-2"/g; s/"narHash": "sha256-other-init="/"narHash": "sha256-other-2="/g' flake.lock
+            fi
+          done
+          exit 0
         fi
         next_lock="$STATE_DIR/next-flake.lock"
         if [ -f "$next_lock" ]; then
@@ -246,7 +261,11 @@ case "$sub" in
     fi
     if echo "$all_args" | grep -q "nixosConfigurations.lambda" && echo "$all_args" | grep -q "mkTagOverlay"; then
       rev="$(cur_rev)"
-      printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev"
+      if [ -f packages.txt ] && grep -q "fclones" packages.txt; then
+        printf '[{{"attr":"fclones","checkAttr":"fclones","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/44444444444444444444444444444444-fclones-%s.drv","version":"0.35.0"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev" "$rev"
+      else
+        printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev"
+      fi
       exit 0
     fi
     ;;
@@ -314,17 +333,25 @@ case "$sub" in
         echo "  /nix/store/11111111111111111111111111111111-qutebrowser-$rev.drv" >&2
         exit 0
       fi
-      # Check scenario table by rev + src when qutebrowser is requested
-      if echo "$all_args" | grep -q "qutebrowser"; then
+      # Check scenario table by rev + src when qutebrowser or fclones is requested
+      if echo "$all_args" | grep -q "fclones"; then
+        rule_key="$rev:fclones:$src"
+        rule="$(read_flag "rule-$rule_key" "ok")"
+      elif echo "$all_args" | grep -q "qutebrowser"; then
         rule_key="$rev:$src"
         rule="$(read_flag "rule-$rule_key" "ok")"
       else
         rule="ok"
       fi
       if [ "$rule" = "cache-miss" ]; then
-        echo "these 2 derivations will be built:" >&2
-        echo "  /nix/store/22222222222222222222222222222222-python3.13-pykeepass-4.2.0.drv" >&2
-        echo "  /nix/store/11111111111111111111111111111111-qutebrowser-$rev.drv" >&2
+        if echo "$all_args" | grep -q "fclones"; then
+          echo "these 1 derivations will be built:" >&2
+          echo "  /nix/store/44444444444444444444444444444444-fclones-$rev.drv" >&2
+        else
+          echo "these 2 derivations will be built:" >&2
+          echo "  /nix/store/22222222222222222222222222222222-python3.13-pykeepass-4.2.0.drv" >&2
+          echo "  /nix/store/11111111111111111111111111111111-qutebrowser-$rev.drv" >&2
+        fi
         exit 0
       elif [ "$rule" = "eval-fail" ]; then
         echo "error: package qutebrowser is marked as broken" >&2
@@ -426,17 +453,8 @@ exit 1
         fs::read_to_string(self.repo_dir.join("flake.lock")).unwrap()
     }
 
-    fn validated_ref(&self) -> Option<String> {
-        let out = Command::new("git")
-            .current_dir(&self.repo_dir)
-            .args(["rev-parse", "--verify", "refs/nfu/validated/lambda"])
-            .output()
-            .unwrap();
-        if out.status.success() {
-            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            None
-        }
+    fn has_any_nfu_ref(&self) -> bool {
+        !self.git(&["for-each-ref", "refs/nfu"]).trim().is_empty()
     }
 }
 
@@ -510,11 +528,12 @@ fn make_flake_lock(nixpkgs_rev: &str, nar_hash: &str, other_rev: &str) -> String
 #[test]
 fn lifecycle_a_b_c_d_e_and_result_preservation() {
     let h = TestHarness::new("lifecycle");
+    let initial_head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
     // Create a result symlink in repo root to verify --no-link preserves it.
     let result_link = h.repo_dir.join("result");
     symlink("/nix/store/original-result-target", &result_link).unwrap();
 
-    // Attempt A: primary passes -> Lock A, no overrides, baseline confirmed + commit A validated.
+    // Attempt A: primary passes -> Lock A written in working tree (no commit, no Git ref), history recorded.
     h.set_next_flake_lock("rev-A", "sha256-hash-A=", "other-A");
     let out_a = h.run_nfu(&["update"]);
     assert!(
@@ -524,8 +543,9 @@ fn lifecycle_a_b_c_d_e_and_result_preservation() {
     );
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-A\""));
     assert!(!h.read_nfu_lock().contains("qutebrowser"));
-    let commit_a = h.git(&["rev-parse", "HEAD"]).trim().to_string();
-    assert_eq!(h.validated_ref().as_deref(), Some(commit_a.as_str()));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), initial_head);
+    assert!(!h.has_any_nfu_ref());
+    assert!(h.repo_dir.join(".git/nfu/history.jsonl").exists());
 
     // Attempt B: primary and last-known-good cache-miss, stable passes -> Lock B + stable override.
     h.set_next_flake_lock("rev-B", "sha256-hash-B=", "other-B");
@@ -544,6 +564,7 @@ fn lifecycle_a_b_c_d_e_and_result_preservation() {
     assert!(status_b_out.contains("qutebrowser"));
     assert!(status_b_out.contains("stable"));
     assert!(status_b_out.contains("1 active override"));
+    assert!(!status_b_out.contains("none recorded"));
 
     // Attempt C: primary cache-miss, both fallbacks available, last-known-good rev-A (NOT rev-B!) passes.
     h.set_next_flake_lock("rev-C", "sha256-hash-C=", "other-C");
@@ -561,9 +582,9 @@ fn lifecycle_a_b_c_d_e_and_result_preservation() {
     assert!(lock_c.contains("\"source\": \"last-known-good\""));
     assert!(lock_c.contains("\"rev\": \"rev-A\""));
     assert!(lock_c.contains("\"narHash\": \"sha256-hash-A=\""));
-    let commit_c = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    assert!(!lock_c.contains("approvedCommit"));
 
-    // Attempt D: all 3 origins fail -> error, diagnostic preserved, repo remains at C!
+    // Attempt D: all 3 origins fail -> error, diagnostic preserved, locks remain at C!
     h.set_next_flake_lock("rev-D", "sha256-hash-D=", "other-D");
     h.set_state("rule-rev-D:primary", "cache-miss");
     h.set_state("rule-rev-D:stable", "cache-miss");
@@ -571,8 +592,8 @@ fn lifecycle_a_b_c_d_e_and_result_preservation() {
     let out_d = h.run_nfu(&["update"]);
     assert!(!out_d.status.success(), "Attempt D should fail");
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-C\""));
-    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), commit_c);
-    assert_eq!(h.validated_ref().as_deref(), Some(commit_c.as_str()));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), initial_head);
+    assert!(!h.has_any_nfu_ref());
     assert!(h.repo_dir.join(".git/nfu/last-failure.log").exists());
 
     // Attempt E: primary works again -> Lock E, override removed automatically!
@@ -587,6 +608,8 @@ fn lifecycle_a_b_c_d_e_and_result_preservation() {
     assert!(stdout_e.contains("[removed] qutebrowser"));
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-E\""));
     assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), initial_head);
+    assert!(!h.has_any_nfu_ref());
 
     // Verify `result` symlink was never replaced or removed.
     assert_eq!(
@@ -657,6 +680,7 @@ fn custom_inputs_can_swap_roles_without_reusing_the_previous_primary_history() {
 #[test]
 fn unchanged_lock_removes_override_when_cache_catches_up() {
     let h = TestHarness::new("unchanged-lock");
+    let head_before = h.git(&["rev-parse", "HEAD"]);
     h.set_next_flake_lock("rev-B", "sha256-hash-B=", "other-B");
     h.set_state("rule-rev-B:primary", "cache-miss");
     let out1 = h.run_nfu(&["update"]);
@@ -672,8 +696,7 @@ fn unchanged_lock_removes_override_when_cache_catches_up() {
         String::from_utf8_lossy(&out2.stderr)
     );
     assert!(!h.read_nfu_lock().contains("qutebrowser"));
-    let subject = h.git(&["log", "-1", "--format=%s"]).trim().to_string();
-    assert_eq!(subject, "chore(flake): update nfu overrides");
+    assert_eq!(h.git(&["rev-parse", "HEAD"]), head_before);
 }
 
 #[test]
@@ -698,13 +721,15 @@ fn plan_is_strictly_read_only() {
     assert_eq!(h.git(&["rev-parse", "HEAD"]), head_before);
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
     assert!(!h.read_nfu_lock().contains("qutebrowser"));
-    assert!(h.validated_ref().is_none());
+    assert!(!h.has_any_nfu_ref());
+    assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
 }
 
 #[test]
-fn retry_handles_external_lock_and_discovers_recovery_without_history() {
+fn retry_handles_external_lock_and_preserves_working_tree_on_failure() {
     let h = TestHarness::new("retry");
-    // Simulate external `nix flake update` that broke both primary and stable, with no validated ref yet.
+    let head_before = h.git(&["rev-parse", "HEAD"]);
+    // Simulate external `nix flake update` that broke both primary and stable.
     fs::write(
         h.repo_dir.join("flake.lock"),
         make_flake_lock("rev-broken", "sha256-broken=", "other-broken"),
@@ -721,19 +746,17 @@ fn retry_handles_external_lock_and_discovers_recovery_without_history() {
         "retry should fail when all origins fail"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Verified recovery baseline found"));
-    assert!(stderr.contains("git worktree add --detach"));
-    // Edited lock and local files remain completely intact.
+    assert!(stderr.contains("Working directory"));
+    // Edited lock and local files remain completely intact, diagnostic saved, no refs created.
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-broken\""));
     assert_eq!(
         fs::read_to_string(h.repo_dir.join("notes.txt")).unwrap(),
         "local-work\n"
     );
-    // And HEAD (rev-init) was tested and recorded as validated!
-    let head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
-    assert_eq!(h.validated_ref().as_deref(), Some(head.as_str()));
+    assert!(h.repo_dir.join(".git/nfu/last-failure.log").exists());
+    assert!(!h.has_any_nfu_ref());
 
-    // Now stable starts working for rev-broken -> retry promotes stable override without fetching.
+    // Now stable starts working for rev-broken -> retry writes stable override without committing.
     h.clear_state("rule-rev-broken:stable");
     let out2 = h.run_nfu(&["retry"]);
     assert!(
@@ -742,6 +765,9 @@ fn retry_handles_external_lock_and_discovers_recovery_without_history() {
         String::from_utf8_lossy(&out2.stderr)
     );
     assert!(h.read_nfu_lock().contains("\"input\": \"nixpkgs-stable\""));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]), head_before);
+    assert!(h.repo_dir.join(".git/nfu/history.jsonl").exists());
+    assert!(!h.repo_dir.join(".git/nfu/last-failure.log").exists());
 }
 
 #[test]
@@ -771,8 +797,9 @@ fn network_error_and_local_module_error_abort_without_fallback() {
 #[test]
 fn verbose_build_in_pipe_preserves_network_diagnostic_and_aborts_fallback() {
     let h = TestHarness::new("verbose-network");
-    let head = h.git(&["rev-parse", "HEAD"]);
-    h.git(&["update-ref", "refs/nfu/validated/lambda", head.trim()]);
+    // Seed initial history so update does not run bootstrap baseline first.
+    let seed = h.run_nfu(&["retry"]);
+    assert!(seed.status.success());
     h.set_next_flake_lock("rev-N", "sha256-hash-N=", "other-N");
     h.set_state("rule-rev-N:primary", "cache-miss");
     h.set_state("build-rev-N:primary", "network");
@@ -783,7 +810,6 @@ fn verbose_build_in_pipe_preserves_network_diagnostic_and_aborts_fallback() {
         config.replace("prefer_binary_cache = true", "prefer_binary_cache = false"),
     )
     .unwrap();
-    h.git(&["commit", "-am", "test: permit local builds"]);
 
     let before = h.read_flake_lock();
     let out = h.run_nfu(&["update", "-v"]);
@@ -875,54 +901,75 @@ fn sigint_and_sigterm_cleanup_the_isolated_worktree() {
 }
 
 #[test]
-fn no_commit_and_rollback_handle_both_locks_and_single_input() {
+fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     let h = TestHarness::new("rollback");
-    // 1. --no-commit does not commit and does not advance validated ref.
+    let head0 = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    // 1. Update writes locks to working tree (no commit) and records history.
     h.set_next_flake_lock("rev-NC", "sha256-hash-NC=", "other-NC");
     h.set_state("rule-rev-NC:primary", "cache-miss");
-    let out_nc = h.run_nfu(&["update", "--no-commit"]);
+    let out_u1 = h.run_nfu(&["update"]);
     assert!(
-        out_nc.status.success(),
-        "update --no-commit failed: {}",
-        String::from_utf8_lossy(&out_nc.stderr)
+        out_u1.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&out_u1.stderr)
     );
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head0);
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
     assert!(h.read_nfu_lock().contains("last-known-good"));
-    // Rollback uncommitted changes restores both files together.
+    // Rollback uncommitted changes restores both files together from HEAD.
     let out_rb_u = h.run_nfu(&["rollback", "--all"]);
     assert!(out_rb_u.status.success());
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
     assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head0);
 
-    // 2. Committed update -> rollback --input other keeps nixpkgs + nfu.lock while reverting other + child_other.
-    let out_c = h.run_nfu(&["update"]);
-    assert!(out_c.status.success());
+    // 2. User commits locks with any message (even mixed with other files) ->
+    // rollback --input other reverts other + child_other in working tree, keeping nixpkgs + nfu.lock.
+    let out_u2 = h.run_nfu(&["update"]);
+    assert!(out_u2.status.success());
+    fs::write(h.repo_dir.join("notes.txt"), "mixed commit\n").unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "feat: custom user commit with locks"]);
+    let head1 = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+
     let out_rb_one = h.run_nfu(&["rollback", "--input", "other"]);
     assert!(
         out_rb_one.status.success(),
         "rollback --input other failed: {}",
         String::from_utf8_lossy(&out_rb_one.stderr)
     );
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head1);
     let lock_after_one = h.read_flake_lock();
     assert!(lock_after_one.contains("\"rev\": \"rev-NC\""));
     assert!(lock_after_one.contains("\"rev\": \"other-init\""));
     assert!(lock_after_one.contains("\"rev\": \"child-other-init\""));
     assert!(h.read_nfu_lock().contains("last-known-good"));
+    h.git(&["commit", "-am", "chore: keep partial rollback"]);
 
-    // 3. Committed update -> rollback --all reverts both flake.lock and nfu.lock in one commit.
+    // 3. After another lock update + a later unrelated commit, rollback --all finds the last
+    // lock-modifying commit and restores both locks to its parent in the working tree.
     h.set_next_flake_lock("rev-R2", "sha256-hash-R2=", "other-R2");
     let out_r2 = h.run_nfu(&["update"]);
     assert!(out_r2.status.success());
     assert!(!h.read_nfu_lock().contains("qutebrowser"));
-    let out_rb_all = h.run_nfu(&["rollback", "--all"]);
-    assert!(out_rb_all.status.success());
+    h.git(&["commit", "-am", "chore: bump to rev-R2"]);
+    fs::write(h.repo_dir.join("notes.txt"), "later unrelated edit\n").unwrap();
+    h.git(&["commit", "-am", "docs: unrelated commit after lock update"]);
+    let head3 = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    let out_rb_all = h.run_nfu(&["rollback", "--all", "--json"]);
+    assert!(
+        out_rb_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_rb_all.stderr)
+    );
+    let rb_json: serde_json::Value = serde_json::from_slice(&out_rb_all.stdout).unwrap();
+    assert_eq!(rb_json["mode"], "previous-lock");
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head3);
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
     assert!(h.read_nfu_lock().contains("last-known-good"));
-
-    // 4. rollback --to-validated reports safe recovery commands.
-    let out_tv = h.run_nfu(&["rollback", "--to-validated"]);
-    assert!(out_tv.status.success());
-    assert!(String::from_utf8_lossy(&out_tv.stdout).contains("git worktree add --detach"));
+    assert!(!h.has_any_nfu_ref());
 }
 
 #[test]
@@ -1080,9 +1127,9 @@ include = ["qutebrowser"]
 #[test]
 fn toctou_aborts_if_base_repo_changes_during_validation() {
     let h = TestHarness::new("toctou");
-    // Seed a validated ref first so bootstrap doesn't trigger the hook prematurely.
-    let head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
-    h.git(&["update-ref", "refs/nfu/validated/lambda", &head]);
+    // Seed initial history so bootstrap doesn't trigger the hook prematurely.
+    let seed = h.run_nfu(&["retry"]);
+    assert!(seed.status.success());
 
     // Replace fake nix with one that mutates the main repo's flake.lock mid-build to simulate concurrent edits.
     let nix_path = h.bin_dir.join("nix");
@@ -1101,7 +1148,7 @@ fn toctou_aborts_if_base_repo_changes_during_validation() {
     assert!(stderr.contains("changed concurrently"));
     // Concurrent edit in main repo was NOT overwritten!
     assert!(h.read_flake_lock().contains("concurrent-edit"));
-    assert_eq!(h.validated_ref().as_deref(), Some(head.as_str()));
+    assert!(!h.has_any_nfu_ref());
 }
 
 #[test]
@@ -1145,10 +1192,8 @@ fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
     let pre_flake = h.read_flake_lock();
     let pre_nfu = fs::read_to_string(&locks_file).unwrap();
     let pre_head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
-    let pre_validated = h.validated_ref();
     assert!(pre_flake.contains("\"rev\": \"rev-RB\""));
     assert!(pre_nfu.contains("last-known-good"));
-    assert_eq!(pre_validated.as_deref(), Some(pre_head.as_str()));
 
     let _restore_guard = RestoreDirMode(locks_dir.clone());
     fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
@@ -1162,60 +1207,94 @@ fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
     assert_eq!(h.read_flake_lock(), pre_flake);
     assert_eq!(fs::read_to_string(&locks_file).unwrap(), pre_nfu);
     assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), pre_head);
-    assert_eq!(h.validated_ref(), pre_validated);
+    assert!(!h.has_any_nfu_ref());
 }
 
 #[test]
-fn no_commit_update_and_retry_do_not_create_validated_ref_or_history() {
-    let h = TestHarness::new("no-commit-no-ref");
-    let history_path = h.repo_dir.join(".git/nfu/history.jsonl");
-    assert!(h.validated_ref().is_none());
-    assert!(!history_path.exists());
+fn update_mirrors_uncommitted_tracked_edits_and_newly_staged_files() {
+    let h = TestHarness::new("update-working-tree");
+    let head_before = h.git(&["rev-parse", "HEAD"]).trim().to_string();
 
-    h.set_next_flake_lock("rev-NC", "sha256-hash-NC=", "other-NC");
-    let out_upd = h.run_nfu(&["update", "--no-commit", "--json"]);
-    assert!(
-        out_upd.status.success(),
-        "update --no-commit --json failed: {}",
-        String::from_utf8_lossy(&out_upd.stderr)
-    );
-    let report: serde_json::Value =
-        serde_json::from_slice(&out_upd.stdout).expect("valid update JSON");
-    assert_eq!(
-        report["validatedRefUpdated"],
-        serde_json::Value::Bool(false)
-    );
-    assert!(h.validated_ref().is_none());
-    assert!(!history_path.exists());
+    // Create and commit a tracked package list without fclones.
+    fs::write(h.repo_dir.join("packages.txt"), "qutebrowser\n").unwrap();
+    h.git(&["add", "packages.txt"]);
+    h.git(&["commit", "-m", "chore: track packages list"]);
+    let head_after_base = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    assert_ne!(head_before, head_after_base);
 
-    let out_rb = h.run_nfu(&["rollback", "--all"]);
-    assert!(
-        out_rb.status.success(),
-        "rollback --all failed: {}",
-        String::from_utf8_lossy(&out_rb.stderr)
-    );
-
+    // 1. Modify tracked nfu.toml (switch to auto) and packages.txt (add fclones) WITHOUT committing.
+    let toml_path = h.repo_dir.join("nfu.toml");
+    let toml = fs::read_to_string(&toml_path).unwrap();
     fs::write(
-        h.repo_dir.join("flake.lock"),
-        make_flake_lock("rev-broken", "sha256-broken=", "other-broken"),
+        &toml_path,
+        toml.replace("mode = \"explicit\"\ninclude = [\"qutebrowser\"]", "mode = \"auto\"\nexclude = []"),
     )
     .unwrap();
-    h.set_state("rule-rev-broken:primary", "cache-miss");
-    h.set_state("rule-rev-broken:stable", "cache-miss");
+    fs::write(h.repo_dir.join("packages.txt"), "qutebrowser\nfclones\n").unwrap();
 
-    let out_retry = h.run_nfu(&["retry", "--no-commit"]);
+    // 2. Stage a brand-new file (`git add staged-module.nix`) — index is dirty!
+    fs::write(h.repo_dir.join("staged-module.nix"), "staged-content").unwrap();
+    h.git(&["add", "staged-module.nix"]);
+    h.set_state("inspect-staged", "1");
+
+    // 3. Make fclones cache-miss on candidate rev-W so nfu must discover it and pin fallback.
+    h.set_next_flake_lock("rev-W", "sha256-hash-W=", "other-W");
+    h.set_state("rule-rev-W:fclones:primary", "cache-miss");
+
+    let out = h.run_nfu(&["update", "--json"]);
     assert!(
-        !out_retry.status.success(),
-        "retry --no-commit should fail when primary and stable miss cache"
+        out.status.success(),
+        "update with uncommitted/staged edits failed: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    let stderr = String::from_utf8_lossy(&out_retry.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid update JSON");
+    assert_eq!(report["promoted"], true);
+    assert!(report.get("committedSha").is_none());
+    assert!(report.get("validatedRefUpdated").is_none());
     assert!(
-        stderr.contains("Verified recovery baseline found"),
-        "{stderr}"
+        report["activeOverrides"]["fclones"].is_object(),
+        "expected fclones discovered from uncommitted edit, got: {report}"
     );
-    assert!(stderr.contains("--no-commit"), "{stderr}");
-    assert!(h.validated_ref().is_none());
-    assert!(!history_path.exists());
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-W\""));
+    assert!(h.read_nfu_lock().contains("\"fclones\""));
+    // No commit created, no Git ref written, staged file still staged, history recorded.
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head_after_base);
+    assert!(!h.has_any_nfu_ref());
+    assert!(h.repo_dir.join(".git/nfu/history.jsonl").exists());
+    assert!(
+        h.git(&["diff", "--cached", "--name-only"])
+            .contains("staged-module.nix")
+    );
+}
+
+#[test]
+fn sequential_input_updates_before_commit_preserve_previous_edits() {
+    let h = TestHarness::new("sequential-inputs");
+    let head_before = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    h.set_state("partial-update", "1");
+
+    let out1 = h.run_nfu(&["update", "--input", "nixpkgs"]);
+    assert!(
+        out1.status.success(),
+        "first input update failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let lock1 = h.read_flake_lock();
+    assert!(lock1.contains("\"rev\": \"rev-1\""));
+    assert!(lock1.contains("\"rev\": \"other-init\""));
+
+    // Second update runs immediately while flake.lock is already modified locally.
+    let out2 = h.run_nfu(&["update", "--input", "other"]);
+    assert!(
+        out2.status.success(),
+        "second input update failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let lock2 = h.read_flake_lock();
+    assert!(lock2.contains("\"rev\": \"rev-1\""));
+    assert!(lock2.contains("\"rev\": \"other-2\""));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head_before);
+    assert!(!h.has_any_nfu_ref());
 }
 
 #[test]
@@ -1339,7 +1418,7 @@ fn lock_paths_must_stay_inside_the_checkout() {
         "outside/outside.lock",
     ] {
         fs::write(&toml, config.replace("nfu.lock", path)).unwrap();
-        let out = h.run_nfu(&["retry", "--no-commit", "--json"]);
+        let out = h.run_nfu(&["retry", "--json"]);
         assert_eq!(out.status.code(), Some(1), "{path}");
         assert!(out.stdout.is_empty());
         let error = String::from_utf8_lossy(&out.stderr);
@@ -1353,30 +1432,6 @@ fn lock_paths_must_stay_inside_the_checkout() {
     let out = h.run_nfu(&["status", "--json"]);
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["lockPresent"], false);
-}
-
-#[test]
-fn ambiguous_legacy_ref_requires_matching_target_history() {
-    let h = TestHarness::new("legacy-ref");
-    let toml = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&toml).unwrap();
-    fs::write(&toml, config.replace("targets.lambda", "targets.\"a/b\"")).unwrap();
-    h.git(&["commit", "-am", "test: configure target"]);
-    let out = h.run_nfu(&["retry"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let reference = h.git(&["for-each-ref", "--format=%(refname)", "refs/nfu/validated"]);
-    let sha = h.git(&["rev-parse", reference.trim()]);
-    h.git(&["update-ref", "refs/nfu/validated/a_b", sha.trim()]);
-    h.git(&["update-ref", "-d", reference.trim()]);
-    assert!(h.run_nfu(&["rollback", "--to-validated"]).status.success());
-    fs::write(&toml, config.replace("targets.lambda", "targets.a_b")).unwrap();
-    let out = h.run_nfu(&["rollback", "--to-validated"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("nfu retry"));
 }
 
 #[test]
@@ -1453,21 +1508,34 @@ fn lock_symlink_in_head_is_rejected_even_with_a_regular_local_lock() {
 fn cli_help_and_json_keep_usage_errors_separate() {
     let h = TestHarness::new("cli-help");
     for (args, hint) in [
-        (vec!["--help"], "$FLAKE"),
+        (vec![], "Environment:"),
+        (vec!["-h"], "FLAKE"),
+        (vec!["--help"], "Exit codes:"),
         (vec!["rollback", "--help"], "discards"),
-        (vec!["update", "--help"], "Repeat --input"),
+        (vec!["update", "--help"], "repeatable"),
     ] {
         let out = h.run_nfu(&args);
-        assert!(out.status.success());
-        assert!(String::from_utf8_lossy(&out.stdout).contains(hint));
+        assert!(out.status.success(), "{args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(hint), "expected {hint:?} in:\n{stdout}");
     }
+    let short_help = String::from_utf8_lossy(&h.run_nfu(&[]).stdout).into_owned();
+    assert!(!short_help.contains("Exit codes:"), "{short_help}");
+
     let out = h.run_nfu(&["-v"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("-V"));
-    let out = h.run_nfu(&["rollback", "--to-validated", "--no-commit"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    for removed in [
+        vec!["update", "--no-commit"],
+        vec!["retry", "--no-commit"],
+        vec!["rollback", "--to-validated"],
+        vec!["rollback", "--no-commit"],
+    ] {
+        let out = h.run_nfu(&removed);
+        assert_eq!(out.status.code(), Some(2), "{removed:?}");
+        assert!(out.stdout.is_empty());
+    }
 }
 
 #[test]
@@ -1526,7 +1594,7 @@ fn plan_and_update_reject_flag_like_and_nonexistent_inputs() {
 }
 
 #[test]
-fn init_discovers_opaque_home_configurations_and_quotes_recovery_commands() {
+fn init_discovers_opaque_home_configurations_and_honors_umask() {
     let h = TestHarness::new("opaque-home-init");
     h.set_state("show-opaque-home", "1");
 
@@ -1548,6 +1616,7 @@ fn init_discovers_opaque_home_configurations_and_quotes_recovery_commands() {
     assert_eq!(report["target"], "erik@lambda");
     assert_eq!(report["type"], "home-manager");
     assert_eq!(report["attr"], "homeConfigurations.\"erik@lambda\"");
+    assert_eq!(report["baselineValidated"], false);
     assert!(report["discoveryWarning"].is_null());
 
     // Verify permissions on newly created files honor umask (not stuck at 0600).
@@ -1570,23 +1639,6 @@ fn init_discovers_opaque_home_configurations_and_quotes_recovery_commands() {
         mode_toml & 0o044,
         0,
         "expected readable mode, got {mode_toml:o}"
-    );
-
-    // Verify rollback --to-validated shell-quotes quoted Nix attributes.
-    let head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
-    h.git(&["update-ref", "refs/nfu/validated/erik@lambda", &head]);
-    let rb = h.run_nfu(&["rollback", "--to-validated", "--json"]);
-    assert!(
-        rb.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rb.stderr)
-    );
-    let rb_json: serde_json::Value = serde_json::from_slice(&rb.stdout).unwrap();
-    let build_cmd = rb_json["recoveryCommands"][1].as_str().unwrap();
-    assert!(
-        build_cmd.contains("'/tmp/nfu-recovery-")
-            && build_cmd.contains("#homeConfigurations.\"erik@lambda\".activationPackage'"),
-        "expected shell-quoted installable, got: {build_cmd}"
     );
 }
 
@@ -1666,6 +1718,7 @@ fn successful_update_clears_stale_failure_diagnostic_and_rollback_recovers_delet
     assert!(!h.repo_dir.join(".git/nfu/last-failure.log").exists());
 
     // Deleting tracked flake.lock can be recovered with `nfu rollback`.
+    h.git(&["commit", "-am", "chore: commit updated locks"]);
     let expected = h.read_flake_lock();
     fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
     let rb = h.run_nfu(&["rollback"]);
@@ -1735,7 +1788,7 @@ fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
         String::from_utf8_lossy(&preview.stderr)
     );
     assert_eq!(before, h.read_flake_lock());
-    assert!(h.validated_ref().is_none());
+    assert!(!h.has_any_nfu_ref());
     let diagnostics = String::from_utf8_lossy(&preview.stderr);
     assert!(
         diagnostics.contains("python3.14-pykeepass"),
@@ -1821,7 +1874,7 @@ fn combined_build_failure_reports_original_test_and_keeps_approval() {
         "{}",
         String::from_utf8_lossy(&initial.stderr)
     );
-    let baseline = (h.read_flake_lock(), h.read_nfu_lock(), h.validated_ref());
+    let baseline = (h.read_flake_lock(), h.read_nfu_lock());
     let ledger = h.repo_dir.join(".git/nfu/history.jsonl");
     let before = fs::read(&ledger).unwrap();
     h.set_state("otp-test", "1");
@@ -1839,11 +1892,9 @@ fn combined_build_failure_reports_original_test_and_keeps_approval() {
     }
     let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
     assert!(log.contains("Command:") && log.contains("test_decode_secret"));
-    assert_eq!(
-        baseline,
-        (h.read_flake_lock(), h.read_nfu_lock(), h.validated_ref())
-    );
+    assert_eq!(baseline, (h.read_flake_lock(), h.read_nfu_lock()));
     assert_eq!(before, fs::read(&ledger).unwrap());
+    assert!(!h.has_any_nfu_ref());
 }
 
 #[test]
@@ -1869,10 +1920,10 @@ fn healthy_candidate_clears_release_without_querying_the_index() {
 }
 
 #[test]
-fn release_no_commit_writes_the_pin_without_recording_approval() {
+fn release_update_records_history_without_committing_or_creating_refs() {
     let h = archive_fixture();
     let before = h.git(&["rev-parse", "HEAD"]);
-    let result = h.run_nfu(&["update", "--no-commit"]);
+    let result = h.run_nfu(&["update"]);
     assert!(
         result.status.success(),
         "{}",
@@ -1880,6 +1931,6 @@ fn release_no_commit_writes_the_pin_without_recording_approval() {
     );
     assert!(h.read_nfu_lock().contains("release"));
     assert_eq!(h.git(&["rev-parse", "HEAD"]), before);
-    assert!(h.validated_ref().is_none());
-    assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
+    assert!(!h.has_any_nfu_ref());
+    assert!(h.repo_dir.join(".git/nfu/history.jsonl").exists());
 }

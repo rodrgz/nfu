@@ -214,7 +214,7 @@ impl HistoryReadPort for TestHistory {
                 "rev": "known-good", "narHash": "sha256-good="
             }))
             .unwrap(),
-            approved_commit: "baseline".to_string(),
+            approved_commit: Some("baseline".to_string()),
         }))
     }
 
