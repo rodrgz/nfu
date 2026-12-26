@@ -55,12 +55,10 @@ impl<'de> Deserialize<'de> for LockedSource {
                     }
                 }
             }
-            Some("tarball") => {
-                if !fields.contains_key("url") {
-                    return Err(serde::de::Error::custom(
-                        "locked tarball source must include non-empty 'url'",
-                    ));
-                }
+            Some("tarball") if !fields.contains_key("url") => {
+                return Err(serde::de::Error::custom(
+                    "locked tarball source must include non-empty 'url'",
+                ));
             }
             _ => {}
         }
