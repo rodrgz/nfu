@@ -58,7 +58,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             self.verbose(format!("worktree: {}", wt.path().display()));
         }
         repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
-        workspace::check_lock_paths(wt.path(), &config.lock_file)?;
+        workspace::check_worktree_lock_paths(&wt, &config.lock_file)?;
         // Always ensure current flake.lock is copied even if untracked or unchanged.
         repo.write_file(&wt.path().join("flake.lock"), &cand_flake_lock_bytes)?;
 

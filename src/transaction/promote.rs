@@ -18,7 +18,7 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
     nfu_content: Option<&str>,
 ) -> Result<LockPairOutcome> {
     check_interrupted().map_err(|_| TransactionError::Interrupted)?;
-    workspace::check_lock_paths(repo.root(), lock_file)?;
+    workspace::check_repo_lock_paths(repo, lock_file)?;
     let flake_path = repo.root().join("flake.lock");
     let nfu_path = repo.root().join(lock_file);
 
@@ -152,7 +152,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 BaselineError::Failed(err.to_string())
             }
         })?;
-        workspace::check_lock_paths(wt.path(), &config.lock_file)
+        workspace::check_worktree_lock_paths(&wt, &config.lock_file)
             .map_err(|e| BaselineError::Failed(e.to_string()))?;
         let flake_lock = self
             .load_flake_lock(&wt.path().join("flake.lock"))
@@ -232,7 +232,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         check_interrupted().map_err(|_| TransactionError::Interrupted)?;
         let repo = self.repo;
         let base_head = repo.snapshot_head(promotion.snapshot);
-        workspace::check_lock_paths(repo.root(), &promotion.config.lock_file)?;
+        workspace::check_repo_lock_paths(repo, &promotion.config.lock_file)?;
         let flake_path = repo.root().join("flake.lock");
         let current_flake = self.read_required(&flake_path)?;
         let flake_lock_changed = current_flake != promotion.candidate_bytes;

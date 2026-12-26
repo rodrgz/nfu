@@ -9,7 +9,7 @@ use crate::resolution::{DryRunPlan, ReleaseArchivePort};
 use crate::resolution::tests::{FLAKE_LOCK, TestHistory, TestNix, TestObserver, config};
 
 use super::promote::Promotion;
-use super::workspace::GitError;
+use super::workspace::{DiagnosticStorePort, GitError};
 use super::*;
 
 const TEST_DRV: &str = "/nix/store/11111111111111111111111111111111-firefox.drv";
@@ -72,6 +72,10 @@ impl WorktreeHandle for MemoryWorktree {
     fn ensure_tracked_in_worktree(&self, _: &str) -> std::result::Result<(), GitError> {
         Ok(())
     }
+
+    fn check_safe_path(&self, _: &Path) -> std::result::Result<(), GitError> {
+        Ok(())
+    }
 }
 
 type GitResult<T> = std::result::Result<T, GitError>;
@@ -95,6 +99,10 @@ impl GitWorkspacePort for MemoryWorkspace {
 
     fn file_exists(&self, path: &Path) -> bool {
         self.files.borrow().contains_key(path.to_str().unwrap())
+    }
+
+    fn check_safe_path(&self, _: &Path) -> GitResult<()> {
+        Ok(())
     }
 
     fn write_file(&self, path: &Path, value: &str) -> GitResult<()> {
@@ -433,11 +441,40 @@ impl ReleaseArchivePort for NoopReleaseArchive {
     }
 }
 
+#[derive(Default)]
+struct MemoryDiagnostics {
+    content: RefCell<Option<String>>,
+}
+
+impl MemoryDiagnostics {
+    fn contents(&self) -> Option<String> {
+        self.content.borrow().clone()
+    }
+}
+
+impl DiagnosticStorePort for MemoryDiagnostics {
+    fn existing_path(&self) -> Option<PathBuf> {
+        self.content
+            .borrow()
+            .as_ref()
+            .map(|_| PathBuf::from("/git/nfu/last-failure.log"))
+    }
+
+    fn write(&self, content: &str) -> std::result::Result<PathBuf, String> {
+        *self.content.borrow_mut() = Some(content.to_owned());
+        Ok(PathBuf::from("/git/nfu/last-failure.log"))
+    }
+
+    fn clear(&self) {
+        *self.content.borrow_mut() = None;
+    }
+}
+
 fn deps<'a>(
     repo: &'a MemoryWorkspace,
     nix: &'a dyn NixToolchainPort,
     history: &'a mut dyn HistoryLedgerPort,
-    diagnostics: &'a DiagnosticLog,
+    diagnostics: &'a dyn DiagnosticStorePort,
 ) -> TransactionDeps<'a, MemoryWorkspace> {
     TransactionDeps {
         repo,
@@ -523,7 +560,7 @@ fn retry_workspace() -> MemoryWorkspace {
 
 fn run_rollback(repo: &MemoryWorkspace, mode: RollbackMode) -> Result<RollbackReport> {
     let mut history = EmptyHistory::default();
-    let diagnostics = DiagnosticLog::new(Path::new("/git"));
+    let diagnostics = MemoryDiagnostics::default();
     deps(repo, &TestNix::default(), &mut history, &diagnostics).rollback(&RollbackOptions {
         mode,
         target: None,
@@ -544,7 +581,7 @@ fn promote_with_history(
     let target = config.select_target(None).unwrap();
     let candidate = candidate_bytes.parse().unwrap();
     let snapshot = "base".to_string();
-    let diagnostics = DiagnosticLog::new(Path::new("/git"));
+    let diagnostics = MemoryDiagnostics::default();
     let eval = CandidateEvalResult {
         policy: config.fallback_policy(),
         packages: Vec::new(),
@@ -674,8 +711,7 @@ fn update_no_commit_uses_in_memory_baseline_without_persisting_ref_or_history() 
         ..Default::default()
     };
     let mut history = EmptyHistory::default();
-    let temp = tempfile::tempdir().unwrap();
-    let diagnostics = DiagnosticLog::new(temp.path());
+    let diagnostics = MemoryDiagnostics::default();
 
     let report = deps(&repo, &nix, &mut history, &diagnostics)
         .update(&UpdateOptions {
@@ -719,8 +755,7 @@ fn retry_no_commit_recovery_guidance_leaves_ref_and_history_unchanged() {
         ..Default::default()
     };
     let mut history = EmptyHistory::default();
-    let temp = tempfile::tempdir().unwrap();
-    let diagnostics = DiagnosticLog::new(temp.path());
+    let diagnostics = MemoryDiagnostics::default();
 
     let error = deps(&repo, &nix, &mut history, &diagnostics)
         .retry(&RetryOptions {
@@ -743,8 +778,7 @@ fn retry_no_commit_recovery_guidance_leaves_ref_and_history_unchanged() {
 
 #[test]
 fn interrupted_plan_returns_interrupted_without_touching_failure_log() {
-    let temp = tempfile::tempdir().unwrap();
-    let diagnostics = DiagnosticLog::new(temp.path());
+    let diagnostics = MemoryDiagnostics::default();
     let repo = run_workspace("base1111", &base_flake(), Some("base1111"));
     let mut history = EmptyHistory::default();
 
@@ -766,14 +800,13 @@ fn interrupted_plan_returns_interrupted_without_touching_failure_log() {
             })
             .unwrap_err();
         assert!(matches!(err, TransactionError::Interrupted));
-        assert!(!diagnostics.path().exists());
+        assert!(diagnostics.existing_path().is_none());
     }
 }
 
 #[test]
 fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
-    let temp = tempfile::tempdir().unwrap();
-    let diagnostics = DiagnosticLog::new(temp.path());
+    let diagnostics = MemoryDiagnostics::default();
     let sentinel = "previous failure log\n";
     diagnostics.write(sentinel).unwrap();
 
@@ -804,14 +837,13 @@ fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
             })
             .unwrap_err();
         assert!(matches!(err, TransactionError::Interrupted));
-        assert_eq!(std::fs::read_to_string(diagnostics.path()).unwrap(), sentinel);
+        assert_eq!(diagnostics.contents().as_deref(), Some(sentinel));
     }
 }
 
 #[test]
 fn interrupted_retry_returns_interrupted_without_overwriting_failure_log() {
-    let temp = tempfile::tempdir().unwrap();
-    let diagnostics = DiagnosticLog::new(temp.path());
+    let diagnostics = MemoryDiagnostics::default();
     let sentinel = "previous failure log\n";
     diagnostics.write(sentinel).unwrap();
 
@@ -838,7 +870,7 @@ fn interrupted_retry_returns_interrupted_without_overwriting_failure_log() {
             .retry(&opts)
             .unwrap_err();
         assert!(matches!(err, TransactionError::Interrupted));
-        assert_eq!(std::fs::read_to_string(diagnostics.path()).unwrap(), sentinel);
+        assert_eq!(diagnostics.contents().as_deref(), Some(sentinel));
     }
 
     // Interruption during recovery guidance also propagates TransactionError::Interrupted.
@@ -930,10 +962,9 @@ fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_
 
 #[test]
 fn successful_promotion_clears_stale_diagnostic_log() {
-    let temp = tempfile::tempdir().unwrap();
-    let diagnostics = DiagnosticLog::new(temp.path());
+    let diagnostics = MemoryDiagnostics::default();
     diagnostics.write("old failure\n").unwrap();
-    assert!(diagnostics.path().exists());
+    assert!(diagnostics.existing_path().is_some());
 
     let repo = workspace(true, false);
     let config = config(false);
@@ -965,5 +996,5 @@ fn successful_promotion_clears_stale_diagnostic_log() {
             notes: Vec::new(),
         })
         .unwrap();
-    assert!(!diagnostics.path().exists());
+    assert!(diagnostics.existing_path().is_none());
 }

@@ -5,11 +5,10 @@ mod progress;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 
-use crate::git::GitCliAdapter;
+use crate::git::{DiagnosticLog, GitCliAdapter};
 use crate::history::JsonlHistoryStore;
 use crate::nix::{NixCliAdapter, S3ReleaseArchiveAdapter};
 use crate::resolution::RunObserverPort;
-use crate::shared::diagnostics::DiagnosticLog;
 use crate::shared::signal::install_signal_handlers;
 use crate::transaction::{
     InitOptions, PlanOptions, RetryOptions, RollbackOptions, StatusOptions, TransactionDeps,

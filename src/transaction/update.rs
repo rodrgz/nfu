@@ -104,7 +104,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let old_overrides = old_nfu_lock.effective_overrides(&target.name);
 
         let wt = repo.create_worktree(base_head)?;
-        workspace::check_lock_paths(wt.path(), &config.lock_file)?;
+        workspace::check_worktree_lock_paths(&wt, &config.lock_file)?;
         if opts.verbose {
             self.verbose(format!("worktree: {}", wt.path().display()));
         }

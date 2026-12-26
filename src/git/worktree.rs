@@ -93,6 +93,10 @@ impl WorktreeHandle for WorktreeGuard {
         }
         Ok(())
     }
+
+    fn check_safe_path(&self, relative_path: &Path) -> Result<(), GitError> {
+        crate::shared::fs_atomic::check_path(&self.path, relative_path).map_err(map_fs_error)
+    }
 }
 
 impl Drop for WorktreeGuard {

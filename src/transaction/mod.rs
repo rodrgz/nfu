@@ -21,11 +21,10 @@ use crate::resolution::{
     NixToolchainPort, ReleaseArchivePort, RunEvent, RunObserverPort, discover_packages,
     evaluate_candidate_in_worktree, resolve_effective_policy,
 };
-use crate::shared::diagnostics::DiagnosticLog;
 use crate::shared::signal::check_interrupted;
 use crate::shared::time::now_utc_iso8601;
 
-use self::workspace::{GitWorkspacePort, WorktreeHandle};
+use self::workspace::{DiagnosticStorePort, GitWorkspacePort, WorktreeHandle};
 
 type Result<T> = std::result::Result<T, TransactionError>;
 
@@ -57,7 +56,7 @@ pub(crate) struct TransactionDeps<'a, G> {
     pub releases: &'a dyn ReleaseArchivePort,
     pub history: &'a mut dyn HistoryLedgerPort,
     pub observer: &'a dyn RunObserverPort,
-    pub diagnostics: &'a DiagnosticLog,
+    pub diagnostics: &'a dyn DiagnosticStorePort,
 }
 
 pub(crate) const UPDATE_INPUTS_COMMIT_MSG: &str = "chore(flake): update inputs";
@@ -201,12 +200,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .history
             .latest_for_target(&target.name)?
             .map(|r| r.validated_at);
-        let failure_path = self.diagnostics.path();
-        let last_failure_log = if failure_path.exists() {
-            Some(failure_path.to_string_lossy().to_string())
-        } else {
-            None
-        };
+        let last_failure_log = self
+            .diagnostics
+            .existing_path()
+            .map(|path| path.to_string_lossy().to_string());
 
         Ok(StatusReport {
             lock_present: repo.file_exists(&lock_path),
@@ -240,8 +237,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
     fn load_config(&self) -> Result<RepoConfig> {
         let path = self.repo.root().join("nfu.toml");
-        crate::shared::fs_atomic::check_path(self.repo.root(), Path::new("nfu.toml"))
-            .map_err(|err| workspace::GitError::Filesystem(err.to_string()))?;
+        self.repo.check_safe_path(Path::new("nfu.toml"))?;
         let raw = self.repo.read_file(&path)?.ok_or_else(|| {
             TransactionError::Failure(format!(
                 "nfu.toml missing in '{}'. Run nfu init there or change to the intended Git flake. The current Git flake takes precedence over $FLAKE.",
@@ -250,7 +246,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         })?;
         let config = RepoConfig::parse_toml(&raw)
             .map_err(|e| TransactionError::Failure(format!("{}: {e}", path.display())))?;
-        workspace::check_lock_paths(self.repo.root(), &config.lock_file)?;
+        workspace::check_repo_lock_paths(self.repo, &config.lock_file)?;
         Ok(config)
     }
 
@@ -294,7 +290,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         worktree: &G::Worktree,
         candidate: Candidate<'_>,
     ) -> std::result::Result<CandidateEvalResult, EvalDiag> {
-        workspace::check_lock_paths(worktree.path(), &candidate.config.lock_file)
+        workspace::check_worktree_lock_paths(worktree, &candidate.config.lock_file)
             .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
         let worktree_lock_path = worktree.path().join(&candidate.config.lock_file);
         let worktree_lock = self
@@ -303,7 +299,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let write_lock = |lock: &NfuLock| {
             lock.validate_paths(&candidate.target.name)
                 .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
-            workspace::check_lock_paths(worktree.path(), &candidate.config.lock_file)
+            workspace::check_worktree_lock_paths(worktree, &candidate.config.lock_file)
                 .and_then(|()| {
                     self.repo
                         .write_file(&worktree_lock_path, &lock.to_pretty_string())
@@ -330,7 +326,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     };
                     EvalDiag::from_error(err, kind)
                 })?;
-            workspace::check_lock_paths(baseline.path(), &candidate.config.lock_file)
+            workspace::check_worktree_lock_paths(&baseline, &candidate.config.lock_file)
                 .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
             let base_policy = match resolve_effective_policy(
                 self.nix,

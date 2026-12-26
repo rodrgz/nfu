@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use super::fs_atomic::{self, FsError};
+use crate::shared::fs_atomic;
+use crate::transaction::workspace::DiagnosticStorePort;
 
-/// Stores the most recent failure diagnostic.
+/// Stores the most recent failure diagnostic under `.git/nfu/last-failure.log`.
 pub struct DiagnosticLog {
     meta_dir: PathBuf,
 }
@@ -17,14 +18,21 @@ impl DiagnosticLog {
     pub fn path(&self) -> PathBuf {
         self.meta_dir.join("last-failure.log")
     }
+}
 
-    pub(crate) fn write(&self, content: &str) -> Result<PathBuf, FsError> {
+impl DiagnosticStorePort for DiagnosticLog {
+    fn existing_path(&self) -> Option<PathBuf> {
         let path = self.path();
-        fs_atomic::atomic_write_file(&path, content)?;
+        path.exists().then_some(path)
+    }
+
+    fn write(&self, content: &str) -> Result<PathBuf, String> {
+        let path = self.path();
+        fs_atomic::atomic_write_file(&path, content).map_err(|err| err.to_string())?;
         Ok(path)
     }
 
-    pub(crate) fn clear(&self) {
+    fn clear(&self) {
         let _ = std::fs::remove_file(self.path());
     }
 }
@@ -43,12 +51,13 @@ mod tests {
         let path = log.write("actual stderr\n").expect("write diagnostic");
 
         assert_eq!(path, temp.path().join("nfu/last-failure.log"));
+        assert_eq!(log.existing_path().as_deref(), Some(path.as_path()));
         assert_eq!(
             fs::read_to_string(path).expect("read diagnostic"),
             "actual stderr\n"
         );
         log.clear();
-        assert!(!log.path().exists());
+        assert!(log.existing_path().is_none());
         log.clear();
     }
 }

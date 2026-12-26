@@ -31,10 +31,25 @@ impl GitError {
 
 type Result<T> = std::result::Result<T, GitError>;
 
-pub(super) fn check_lock_paths(root: &Path, lock_file: &str) -> Result<()> {
+pub(crate) trait DiagnosticStorePort {
+    fn existing_path(&self) -> Option<PathBuf>;
+    fn write(&self, content: &str) -> std::result::Result<PathBuf, String>;
+    fn clear(&self);
+}
+
+pub(super) fn check_repo_lock_paths(repo: &impl GitWorkspacePort, lock_file: &str) -> Result<()> {
     for file in ["flake.lock", lock_file] {
-        crate::shared::fs_atomic::check_path(root, Path::new(file))
-            .map_err(|err| GitError::Filesystem(err.to_string()))?;
+        repo.check_safe_path(Path::new(file))?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_worktree_lock_paths(
+    worktree: &impl WorktreeHandle,
+    lock_file: &str,
+) -> Result<()> {
+    for file in ["flake.lock", lock_file] {
+        worktree.check_safe_path(Path::new(file))?;
     }
     Ok(())
 }
@@ -42,6 +57,7 @@ pub(super) fn check_lock_paths(root: &Path, lock_file: &str) -> Result<()> {
 pub(crate) trait WorktreeHandle {
     fn path(&self) -> &Path;
     fn ensure_tracked_in_worktree(&self, path: &str) -> Result<()>;
+    fn check_safe_path(&self, relative_path: &Path) -> Result<()>;
 }
 
 pub(crate) trait GitWorkspacePort {
@@ -53,6 +69,7 @@ pub(crate) trait GitWorkspacePort {
     fn read_file(&self, path: &Path) -> Result<Option<String>>;
     fn write_file(&self, path: &Path, content: &str) -> Result<()>;
     fn file_exists(&self, path: &Path) -> bool;
+    fn check_safe_path(&self, relative_path: &Path) -> Result<()>;
     fn acquire_run_lock(&self) -> Result<Self::RunLock>;
     fn head_sha(&self) -> Result<String>;
     fn has_commits(&self) -> bool;

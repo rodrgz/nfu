@@ -8,8 +8,10 @@ use crate::shared::run_lock::RunLock;
 use crate::shared::signal;
 use crate::transaction::workspace::{GitError, GitWorkspacePort, validated_ref_name};
 
+mod diagnostics;
 mod worktree;
 
+pub use diagnostics::DiagnosticLog;
 pub use worktree::WorktreeGuard;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +350,10 @@ impl GitWorkspacePort for GitCliAdapter {
 
     fn file_exists(&self, path: &Path) -> bool {
         self.resolve_path(path).is_file()
+    }
+
+    fn check_safe_path(&self, relative_path: &Path) -> Result<(), GitError> {
+        fs_atomic::check_path(&self.root, relative_path).map_err(map_fs_error)
     }
 
     fn overlay_local_tracked_changes(
