@@ -63,6 +63,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 target,
                 flake_lock: &cand_flake_lock,
                 base_head,
+                ephemeral_baseline: None,
                 dry_run_only: false,
                 verbose: opts.verbose,
             },
@@ -73,10 +74,18 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             Err(diag) => {
                 self.clear();
                 drop(wt);
+                if diag.kind == EvalFailureKind::Interrupted {
+                    return Err(TransactionError::Interrupted);
+                }
                 let mut msg =
                     self.record_failure_msg("retry", &target.name, &diag.headline, &diag.log);
                 if diag.kind == EvalFailureKind::Other {
-                    msg.push_str(&self.retry_recovery_guidance(&config, target, opts.verbose));
+                    msg.push_str(&self.retry_recovery_guidance(
+                        &config,
+                        target,
+                        opts.no_commit,
+                        opts.verbose,
+                    )?);
                 }
                 return Err(TransactionError::Failure(msg));
             }
@@ -92,6 +101,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         ) {
             self.clear();
             drop(wt);
+            if e.kind == NixFailureKind::Interrupted {
+                return Err(TransactionError::Interrupted);
+            }
             let mut msg = self.record_failure_msg(
                 "retry",
                 &target.name,
@@ -99,7 +111,12 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 &e.format_diagnostic(),
             );
             if !e.aborts_resolution() {
-                msg.push_str(&self.retry_recovery_guidance(&config, target, opts.verbose));
+                msg.push_str(&self.retry_recovery_guidance(
+                    &config,
+                    target,
+                    opts.no_commit,
+                    opts.verbose,
+                )?);
             }
             return Err(TransactionError::Failure(msg));
         }
@@ -117,6 +134,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             input_diffs,
             no_commit: opts.no_commit,
             has_unrelated_dirty,
+            baseline_ref_updated: false,
             action: "retry",
             notes,
         })
@@ -126,8 +144,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         &mut self,
         config: &RepoConfig,
         target: &TargetConfig,
+        no_commit: bool,
         verbose: bool,
-    ) -> String {
+    ) -> Result<String> {
         let repo = self.repo;
         let mut out = String::new();
         out.push_str("\n\nWorking directory (flake.lock and all local edits) was left intact.\n");
@@ -138,10 +157,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         if let Some(sha) = repo.get_validated_commit(&target.name) {
             let short = short_sha(&sha);
             out.push_str(&format!(
-            "Last validated commit for '{}': {}\nBuild it in a separate worktree without modifying your working directory:\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",
-            target.name, sha, short, sha, short, build_suffix
-        ));
-            return out;
+                "Last validated commit for '{}': {}\nBuild it in a separate worktree without modifying your working directory:\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",
+                target.name, sha, short, sha, short, build_suffix
+            ));
+            return Ok(out);
         }
 
         // No validated ref exists yet: test prior commits in isolated worktrees before offering recovery.
@@ -157,21 +176,45 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             if !lock_dirty && head_sha.as_deref() == Some(sha.as_str()) {
                 continue;
             }
-            match self.validate_commit_as_baseline(config, target, &sha, verbose) {
-                Ok(()) => {
+            match self.confirm_baseline_build(config, target, &sha, verbose) {
+                Ok(record) => {
                     let short = short_sha(&sha);
-                    out.push_str(&format!(
-                "Verified recovery baseline found at {} (recorded in {}):\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",
-                sha,
-                workspace::validated_ref_name(&target.name),
-                short,
-                sha,
-                short,
-                build_suffix
-            ));
-                    return out;
+                    if no_commit {
+                        out.push_str(&format!(
+                            "Verified recovery baseline found at {} (--no-commit: validated ref left unchanged):\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",
+                            sha, short, sha, short, build_suffix
+                        ));
+                    } else {
+                        match self.persist_baseline(&target.name, &record) {
+                            Ok(()) => out.push_str(&format!(
+                                "Verified recovery baseline found at {} (recorded in {}):\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",
+                                sha,
+                                workspace::validated_ref_name(&target.name),
+                                short,
+                                sha,
+                                short,
+                                build_suffix
+                            )),
+                            Err(TransactionError::Interrupted) => {
+                                return Err(TransactionError::Interrupted);
+                            }
+                            Err(TransactionError::Workspace(err)) if err.is_interrupted() => {
+                                return Err(TransactionError::Interrupted);
+                            }
+                            Err(_) => return Ok(out),
+                        }
+                    }
+                    return Ok(out);
                 }
-                Err(BaselineError::Fatal(_)) => return out,
+                Err(BaselineError::Fatal(TransactionError::Interrupted)) => {
+                    return Err(TransactionError::Interrupted);
+                }
+                Err(BaselineError::Fatal(TransactionError::Workspace(err)))
+                    if err.is_interrupted() =>
+                {
+                    return Err(TransactionError::Interrupted);
+                }
+                Err(BaselineError::Fatal(_)) => return Ok(out),
                 Err(_) => {}
             }
         }
@@ -179,6 +222,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         out.push_str(
             "No prior commit within the last 5 distinct locks passed validation automatically.\n",
         );
-        out
+        Ok(out)
     }
 }

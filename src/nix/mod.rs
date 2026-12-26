@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -16,9 +16,19 @@ use dry_run::{is_trivial_local_drv, parse_dry_run_output};
 use process::{CommandOutput, run_command_streaming_or_captured};
 use remote_cache::RemoteCacheMemo;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NixCliAdapter {
     pub(crate) remote_cache_memo: RefCell<RemoteCacheMemo>,
+    pub(crate) supports_json_format: Cell<bool>,
+}
+
+impl Default for NixCliAdapter {
+    fn default() -> Self {
+        Self {
+            remote_cache_memo: RefCell::default(),
+            supports_json_format: Cell::new(true),
+        }
+    }
 }
 
 impl NixCliAdapter {

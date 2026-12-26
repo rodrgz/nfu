@@ -38,7 +38,9 @@ impl NixCliAdapter {
         let apply = format!(
             r#"target:
 let
-  discovery = import (builtins.toFile "nfu-discovery.nix" {discovery});
+  discovery = (
+{discovery}
+  );
   primaryInputName = {primary};
   specialArgs = target._module.specialArgs or {{}};
   flakeInputs = specialArgs.inputs or {{}};
@@ -50,7 +52,7 @@ in discovery.discoverFromTarget {{
   exclude = [ {exclude} ];
   policy = {{ {policy} }};
 }}"#,
-            discovery = nix_string(DISCOVERY_NIX),
+            discovery = DISCOVERY_NIX,
             primary = nix_string(primary_input),
             include = include,
             exclude = exclude,
@@ -90,13 +92,15 @@ in discovery.discoverFromTarget {{
         let apply = format!(
             r#"pkgs:
 let
-  discovery = import (builtins.toFile "nfu-discovery.nix" {discovery});
+  discovery = (
+{discovery}
+  );
 in discovery.discoverExplicit {{
   inherit pkgs;
   include = [ {include} ];
   policy = {{ {policy} }};
 }}"#,
-            discovery = nix_string(DISCOVERY_NIX),
+            discovery = DISCOVERY_NIX,
             include = nix_strings(&packages_cfg.include),
             policy = policy_map(packages_cfg),
         );

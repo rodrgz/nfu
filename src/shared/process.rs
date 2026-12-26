@@ -112,9 +112,10 @@ pub fn run_command_with_mode(
     let (stdout, stderr) = match readers {
         Some((stdout_reader, stderr_reader)) => {
             // A descendant can hold a pipe open after the direct child exits.
+            // `child` was already reaped by `wait_for_exit`, so do not signal
+            // its PID/PGID again on interruption.
             while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
                 if signal::is_interrupted() {
-                    terminate_child(&mut child, private_process_group);
                     return Err(ProcessError::Interrupted {
                         program: program.to_owned(),
                     });
@@ -176,7 +177,11 @@ fn read_stream<R: Read>(mut reader: R, mut tee: bool, stdout: bool) -> Result<Ve
     let mut chunk = [0_u8; 8 * 1024];
 
     loop {
-        let count = reader.read(&mut chunk)?;
+        let count = match reader.read(&mut chunk) {
+            Ok(count) => count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if count == 0 {
             break;
         }
@@ -228,7 +233,14 @@ fn wait_for_exit(
             });
         }
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => {
+                if signal::is_interrupted() {
+                    return Err(ProcessError::Interrupted {
+                        program: program.to_owned(),
+                    });
+                }
+                return Ok(status);
+            }
             Ok(None) => {
                 thread::sleep(Duration::from_millis(25));
             }
@@ -261,13 +273,14 @@ fn configure_process_group(_command: &mut Command, _private_process_group: bool)
 
 #[cfg(unix)]
 fn terminate_child(child: &mut Child, private_process_group: bool) {
-    if private_process_group {
-        if let Ok(pid) = i32::try_from(child.id()) {
-            // The negative PID targets the private process group. The
-            // individual kill below covers a process that left the group.
-            unsafe {
-                let _ = libc::kill(-pid, libc::SIGKILL);
-            }
+    if private_process_group
+        && let Ok(pid) = libc::pid_t::try_from(child.id())
+        && pid > 1
+    {
+        // The negative PID targets the private process group. The
+        // individual kill below covers a process that left the group.
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
         }
     }
     let _ = child.kill();
@@ -280,6 +293,8 @@ fn terminate_child(child: &mut Child, _private_process_group: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
 
     fn shell_args(script: &str) -> Vec<String> {
@@ -316,5 +331,70 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"out");
         assert_eq!(output.stderr, b"err");
+    }
+
+    #[test]
+    fn read_stream_retries_on_eintr() {
+        struct InterruptingReader {
+            steps: VecDeque<Result<&'static [u8], io::ErrorKind>>,
+        }
+
+        impl Read for InterruptingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(bytes)) => {
+                        let len = bytes.len().min(buf.len());
+                        buf[..len].copy_from_slice(&bytes[..len]);
+                        Ok(len)
+                    }
+                    Some(Err(kind)) => Err(io::Error::new(kind, "interrupted")),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let reader = InterruptingReader {
+            steps: VecDeque::from([
+                Err(io::ErrorKind::Interrupted),
+                Ok(b"hello ".as_slice()),
+                Err(io::ErrorKind::Interrupted),
+                Err(io::ErrorKind::Interrupted),
+                Ok(b"world".as_slice()),
+            ]),
+        };
+
+        let captured = read_stream(reader, false, true).expect("captured bytes");
+        assert_eq!(captured, b"hello world");
+    }
+
+    #[test]
+    fn captures_large_concurrent_stdout_and_stderr_without_deadlock() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        // Write 140 KiB (> 128 KiB, well above Linux's 64 KiB pipe buffer) to
+        // both stdout and stderr interleaved to verify concurrent draining.
+        let script = r#"
+            o='oooo'; o="$o$o$o$o"; o="$o$o$o$o"; o="$o$o$o$o"; o="$o$o$o$o"
+            e='eeee'; e="$e$e$e$e"; e="$e$e$e$e"; e="$e$e$e$e"; e="$e$e$e$e"
+            i=0
+            while [ "$i" -lt 140 ]; do
+                printf '%s' "$o"
+                printf '%s' "$e" >&2
+                i=$((i + 1))
+            done
+        "#;
+        let output = run_command_with_mode(
+            temp.path(),
+            "sh",
+            &shell_args(script),
+            OutputMode::Captured,
+        )
+        .expect("command output");
+
+        let expected_len = 140 * 1024;
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), expected_len);
+        assert_eq!(output.stderr.len(), expected_len);
+        assert!(output.stdout.iter().all(|&b| b == b'o'));
+        assert!(output.stderr.iter().all(|&b| b == b'e'));
     }
 }

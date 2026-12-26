@@ -14,11 +14,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::history::{HistoryError, HistoryLedgerPort};
+use crate::history::{ApprovedBuildRecord, HistoryError, HistoryLedgerPort};
 use crate::lockfile::{FlakeLock, LockfileError, NfuLock, OverrideEntry, OverrideTransition};
 use crate::policy::{PackageMode, PolicyError, RepoConfig, TargetConfig, TargetType};
 use crate::resolution::{
-    CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, NixFailure,
+    CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, NixFailure, NixFailureKind,
     NixToolchainPort, RunEvent, RunObserverPort, discover_packages, evaluate_candidate_in_worktree,
     resolve_effective_policy,
 };
@@ -178,6 +178,7 @@ struct Candidate<'a> {
     target: &'a TargetConfig,
     flake_lock: &'a FlakeLock,
     base_head: &'a str,
+    ephemeral_baseline: Option<&'a ApprovedBuildRecord>,
     dry_run_only: bool,
     verbose: bool,
 }
@@ -234,6 +235,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             target,
             flake_lock,
             base_head,
+            ephemeral_baseline,
             dry_run_only,
             verbose,
         } = candidate;
@@ -274,9 +276,13 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             discover_packages(self.nix, baseline.path(), target, &base_policy)
                 .map_err(baseline_discovery_error)
         };
+        let history = promote::BaselineOverlayHistory {
+            base: self.history,
+            ephemeral: ephemeral_baseline,
+        };
         evaluate_candidate_in_worktree(EvaluationContext {
             nix: self.nix,
-            history: self.history,
+            history: &history,
             observer: self.observer,
             worktree: worktree.path(),
             config,
@@ -335,6 +341,33 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         details: &str,
     ) -> TransactionError {
         TransactionError::Failure(self.record_failure_msg(action, target, headline, details))
+    }
+
+    fn map_nix_failure(
+        &self,
+        action: &str,
+        target: &str,
+        prefix: &str,
+        err: NixFailure,
+    ) -> TransactionError {
+        self.clear();
+        if err.kind == NixFailureKind::Interrupted {
+            return TransactionError::Interrupted;
+        }
+        self.record_failure(
+            action,
+            target,
+            &format!("{prefix}: {}", err.summary),
+            &err.format_diagnostic(),
+        )
+    }
+
+    fn map_eval_diag(&self, action: &str, target: &str, diag: EvalDiag) -> TransactionError {
+        self.clear();
+        if diag.kind == EvalFailureKind::Interrupted {
+            return TransactionError::Interrupted;
+        }
+        self.record_failure(action, target, &diag.headline, &diag.log)
     }
 }
 

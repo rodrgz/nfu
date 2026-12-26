@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::resolution::{NixFailure, NixFailureKind};
 
@@ -118,28 +118,34 @@ impl NixCliAdapter {
         store_url: &str,
         paths: &[String],
     ) -> Result<(), NixFailure> {
-        let mut args = vec![
-            "path-info".to_string(),
-            "--json".to_string(),
-            "--json-format".to_string(),
-            "1".to_string(),
-            "--store".to_string(),
-            store_url.to_string(),
-        ];
-        args.extend(paths.iter().cloned());
-        let out = self.run_raw_command(cwd, &args, false)?;
+        let use_json_format = self.supports_json_format.get();
+        let mut args = build_path_info_args(store_url, paths, use_json_format);
+        let mut out = self.run_raw_command(cwd, &args, false)?;
+        if !out.status.success()
+            && use_json_format
+            && is_unrecognised_json_format_error(&out.stderr)
+        {
+            self.supports_json_format.set(false);
+            args = build_path_info_args(store_url, paths, false);
+            out = self.run_raw_command(cwd, &args, false)?;
+        }
+
+        let parsed = parse_path_info(&out.stdout);
         if let Err(error) = check_remote_output(&args, &out, store_url) {
             if error.kind == NixFailureKind::NetworkInconclusive {
                 return Err(error);
             }
+            if parsed.is_none() && !is_missing_path_error(&out.stderr) {
+                return Err(error);
+            }
         }
 
-        let parsed = parse_path_info(&out.stdout);
+        let parsed = parsed.unwrap_or_default();
         let mut memo = self.remote_cache_memo.borrow_mut();
         for path in paths {
             memo.path_info.insert(
                 (store_url.to_string(), path.clone()),
-                parsed.get(path).cloned().unwrap_or(None),
+                parsed.get(path).cloned(),
             );
         }
         Ok(())
@@ -178,31 +184,83 @@ fn check_remote_output(
     Ok(())
 }
 
-fn parse_path_info(stdout: &str) -> BTreeMap<String, Option<Vec<String>>> {
-    let mut result = BTreeMap::new();
-    let Ok(value) = serde_json::from_str::<Value>(stdout.trim()) else {
-        return result;
-    };
-
-    if let Some(object) = value.as_object() {
-        for (path, info) in object {
-            if let Some(info) = info.as_object() {
-                let refs = info
-                    .get("references")
-                    .and_then(Value::as_array)
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                result.insert(path.clone(), Some(refs));
-            }
-        }
+fn build_path_info_args(store_url: &str, paths: &[String], use_json_format: bool) -> Vec<String> {
+    let mut args = vec!["path-info".to_string(), "--json".to_string()];
+    if use_json_format {
+        args.push("--json-format".to_string());
+        args.push("1".to_string());
     }
-    result
+    args.push("--store".to_string());
+    args.push(store_url.to_string());
+    args.extend(paths.iter().cloned());
+    args
+}
+
+fn is_unrecognised_json_format_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("--json-format")
+        && (lower.contains("unrecognised")
+            || lower.contains("unrecognized")
+            || lower.contains("unknown"))
+}
+
+fn is_missing_path_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "does not exist",
+        "is not valid",
+        "no such path",
+        "404",
+        "not found",
+    ];
+    PATTERNS.iter().any(|pattern| lower.contains(pattern))
+}
+
+fn parse_path_info(stdout: &str) -> Option<BTreeMap<String, Vec<String>>> {
+    let value = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+    let mut result = BTreeMap::new();
+
+    match value {
+        Value::Object(object) => {
+            for (path, info) in object {
+                if let Some(info) = info.as_object() {
+                    if info.get("valid").and_then(Value::as_bool) == Some(false) {
+                        continue;
+                    }
+                    result.insert(path, extract_references(info));
+                }
+            }
+            Some(result)
+        }
+        Value::Array(items) => {
+            for item in items {
+                let Some(info) = item.as_object() else {
+                    continue;
+                };
+                if info.get("valid").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                if let Some(path) = info.get("path").and_then(Value::as_str) {
+                    result.insert(path.to_string(), extract_references(info));
+                }
+            }
+            Some(result)
+        }
+        _ => None,
+    }
+}
+
+fn extract_references(info: &Map<String, Value>) -> Vec<String> {
+    info.get("references")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn uncached_paths(memo: &RemoteCacheMemo, store_url: &str, paths: &[String]) -> Vec<String> {
@@ -222,15 +280,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_current_object_path_info_format() {
-        let parsed = parse_path_info(
+    fn parses_object_and_legacy_array_path_info_formats() {
+        let object_parsed = parse_path_info(
             r#"{"/nix/store/root":{"references":["/nix/store/base"]},"/nix/store/missing":null}"#,
-        );
+        )
+        .expect("object path-info JSON");
         assert_eq!(
-            parsed.get("/nix/store/root"),
-            Some(&Some(vec!["/nix/store/base".to_string()]))
+            object_parsed.get("/nix/store/root"),
+            Some(&vec!["/nix/store/base".to_string()])
         );
-        assert!(!parsed.contains_key("/nix/store/missing"));
+        assert!(!object_parsed.contains_key("/nix/store/missing"));
+
+        let array_parsed = parse_path_info(
+            r#"[{"path":"/nix/store/root","references":["/nix/store/base"]},{"path":"/nix/store/leaf","valid":true,"references":[]},{"path":"/nix/store/missing","valid":false}]"#,
+        )
+        .expect("legacy array path-info JSON");
+        assert_eq!(
+            array_parsed.get("/nix/store/root"),
+            Some(&vec!["/nix/store/base".to_string()])
+        );
+        assert_eq!(array_parsed.get("/nix/store/leaf"), Some(&Vec::new()));
+        assert!(!array_parsed.contains_key("/nix/store/missing"));
+
+        assert!(parse_path_info("not json").is_none());
+        assert!(parse_path_info("").is_none());
+    }
+
+    #[test]
+    fn detects_unrecognised_json_format_flag() {
+        assert!(is_unrecognised_json_format_error(
+            "error: unrecognised flag '--json-format'"
+        ));
+        assert!(is_unrecognised_json_format_error(
+            "error: unrecognized flag '--json-format'"
+        ));
+        assert!(is_unrecognised_json_format_error(
+            "error: unknown option '--json-format'"
+        ));
+        assert!(!is_unrecognised_json_format_error(
+            "error: unrecognised flag '--other'"
+        ));
+        assert!(!is_unrecognised_json_format_error(
+            "error: path '/nix/store/missing' is not valid"
+        ));
+
+        let paths = vec!["/nix/store/root".to_string()];
+        let with_flag = build_path_info_args("https://cache.example", &paths, true);
+        assert!(with_flag.contains(&"--json-format".to_string()));
+        let without_flag = build_path_info_args("https://cache.example", &paths, false);
+        assert!(!without_flag.contains(&"--json-format".to_string()));
+        assert!(NixCliAdapter::new().supports_json_format.get());
+    }
+
+    #[test]
+    fn distinguishes_missing_path_stderr_from_fatal_error() {
+        assert!(is_missing_path_error(
+            "error: path '/nix/store/abc-foo' is not valid"
+        ));
+        assert!(is_missing_path_error(
+            "error: store path '/nix/store/abc-foo' does not exist"
+        ));
+        assert!(is_missing_path_error(
+            "error: no such path '/nix/store/abc-foo'"
+        ));
+        assert!(is_missing_path_error(
+            "error: HTTP error 404 fetching narinfo"
+        ));
+        assert!(is_missing_path_error("error: narinfo not found"));
+
+        assert!(!is_missing_path_error(
+            "error: unrecognised flag '--bogus'"
+        ));
+        assert!(!is_missing_path_error(
+            "error: cannot open connection to remote store 'https://cache.invalid'"
+        ));
+        assert!(!is_missing_path_error(
+            "error: invalid URI 'not-a-uri'"
+        ));
+        assert!(!is_missing_path_error(""));
     }
 
     #[test]

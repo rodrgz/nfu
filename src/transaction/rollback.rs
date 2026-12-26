@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use super::promote::write_lock_pair;
 use super::*;
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
@@ -44,6 +45,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         self.ensure_flake_lock_present()?;
         repo.ensure_index_clean()?;
 
+        let snapshot = repo.capture_snapshot(&config.lock_file)?;
         let (baseline_is_uncommitted, baseline_ref) =
             latest_update_baseline(repo, &config.lock_file)?;
         let baseline_flake_raw =
@@ -55,54 +57,45 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .show_file_at(&baseline_ref, &config.lock_file)?
             .unwrap_or_else(|| NfuLock::empty().to_pretty_string());
 
-        let mut changed_paths: Vec<String> = Vec::new();
+        let (next_flake, next_nfu, commit_msg): (Option<String>, Option<String>, String) =
+            match &opts.mode {
+                RollbackMode::All => (
+                    Some(baseline_flake_raw),
+                    Some(baseline_nfu_raw),
+                    REVERT_ALL_COMMIT_MSG.to_string(),
+                ),
+                RollbackMode::Input(input_name) => {
+                    let cur_lock = self.load_flake_lock(&repo.root().join("flake.lock"))?;
+                    let base_lock = FlakeLock::from_str(&baseline_flake_raw)?;
+                    let restored = cur_lock.restore_input_from(&base_lock, input_name)?;
+                    let restored_str = restored.to_pretty_string();
+                    // If reverting the primary or stable nixpkgs input, also restore nfu.lock for consistency.
+                    let affects_overrides = input_name == &config.inputs.primary
+                        || config.inputs.stable.as_deref() == Some(input_name.as_str());
+                    (
+                        Some(restored_str),
+                        affects_overrides.then_some(baseline_nfu_raw),
+                        format!("revert(flake): restore {}", input_name),
+                    )
+                }
+                RollbackMode::ToValidated => unreachable!(),
+            };
 
-        let commit_msg = match &opts.mode {
-            RollbackMode::All => {
-                let cur_flake = repo
-                    .read_file(&repo.root().join("flake.lock"))?
-                    .unwrap_or_default();
-                if cur_flake != baseline_flake_raw {
-                    repo.write_file(&repo.root().join("flake.lock"), &baseline_flake_raw)?;
-                    changed_paths.push("flake.lock".to_string());
-                }
-                let cur_nfu = repo
-                    .read_file(&repo.root().join(&config.lock_file))?
-                    .unwrap_or_default();
-                if cur_nfu != baseline_nfu_raw {
-                    repo.write_file(&repo.root().join(&config.lock_file), &baseline_nfu_raw)?;
-                    changed_paths.push(config.lock_file.clone());
-                }
-                REVERT_ALL_COMMIT_MSG.to_string()
-            }
-            RollbackMode::Input(input_name) => {
-                let cur_lock = self.load_flake_lock(&repo.root().join("flake.lock"))?;
-                let base_lock = FlakeLock::from_str(&baseline_flake_raw)?;
-                let restored = cur_lock.restore_input_from(&base_lock, input_name)?;
-                let restored_str = restored.to_pretty_string();
-                let cur_raw = repo
-                    .read_file(&repo.root().join("flake.lock"))?
-                    .unwrap_or_default();
-                if cur_raw != restored_str {
-                    repo.write_file(&repo.root().join("flake.lock"), &restored_str)?;
-                    changed_paths.push("flake.lock".to_string());
-                }
-                // If reverting the primary or stable nixpkgs input, also restore nfu.lock for consistency.
-                let affects_overrides = input_name == &config.inputs.primary
-                    || config.inputs.stable.as_deref() == Some(input_name.as_str());
-                if affects_overrides {
-                    let cur_nfu = repo
-                        .read_file(&repo.root().join(&config.lock_file))?
-                        .unwrap_or_default();
-                    if cur_nfu != baseline_nfu_raw {
-                        repo.write_file(&repo.root().join(&config.lock_file), &baseline_nfu_raw)?;
-                        changed_paths.push(config.lock_file.clone());
-                    }
-                }
-                format!("revert(flake): restore {}", input_name)
-            }
-            RollbackMode::ToValidated => unreachable!(),
-        };
+        let outcome = write_lock_pair(
+            repo,
+            Some(&snapshot),
+            &config.lock_file,
+            next_flake.as_deref(),
+            next_nfu.as_deref(),
+        )?;
+
+        let mut changed_paths: Vec<String> = Vec::new();
+        if outcome.flake_written {
+            changed_paths.push("flake.lock".to_string());
+        }
+        if outcome.nfu_written {
+            changed_paths.push(config.lock_file.clone());
+        }
 
         if changed_paths.is_empty() {
             return Ok(RollbackReport {

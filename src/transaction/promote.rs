@@ -1,9 +1,108 @@
-use crate::history::{ApprovedBuildRecord, PackageHistoryEntry, PackageSource};
+use crate::history::{LastKnownGood, PackageHistoryEntry, PackageSource};
 use crate::lockfile::{LockedSource, OverrideSource, diff_transitions};
 use crate::policy::ManagedPackage;
-use crate::resolution::{NixFailureKind, run_full_validation};
+use crate::resolution::run_full_validation;
 
 use super::*;
+
+pub(super) struct LockPairOutcome {
+    pub flake_written: bool,
+    pub nfu_written: bool,
+}
+
+pub(super) fn write_lock_pair<G: GitWorkspacePort>(
+    repo: &G,
+    snapshot: Option<&G::Snapshot>,
+    lock_file: &str,
+    flake_content: Option<&str>,
+    nfu_content: Option<&str>,
+) -> Result<LockPairOutcome> {
+    check_interrupted().map_err(|_| TransactionError::Interrupted)?;
+    let flake_path = repo.root().join("flake.lock");
+    let nfu_path = repo.root().join(lock_file);
+
+    let cur_flake = match flake_content {
+        Some(_) => repo.read_file(&flake_path)?,
+        None => None,
+    };
+    let cur_nfu = match nfu_content {
+        Some(_) => repo.read_file(&nfu_path)?,
+        None => None,
+    };
+
+    let flake_changed = flake_content.is_some_and(|next| cur_flake.as_deref() != Some(next));
+    let nfu_changed = nfu_content.is_some_and(|next| cur_nfu.as_deref() != Some(next));
+
+    if let Some(snap) = snapshot {
+        repo.verify_snapshot(snap, lock_file)?;
+    }
+
+    if let Some(next_flake) = flake_content.filter(|_| flake_changed) {
+        repo.write_file(&flake_path, next_flake)?;
+    }
+    if let Some(next_nfu) = nfu_content.filter(|_| nfu_changed)
+        && let Err(write_error) = repo.write_file(&nfu_path, next_nfu)
+    {
+        if flake_changed
+            && let Some(prev_flake) = cur_flake.as_deref()
+            && let Err(restore_error) = repo.write_file(&flake_path, prev_flake)
+        {
+            return Err(TransactionError::RestoreFlakeLock {
+                write_error,
+                restore_error,
+            });
+        }
+        return Err(write_error.into());
+    }
+
+    Ok(LockPairOutcome {
+        flake_written: flake_changed,
+        nfu_written: nfu_changed,
+    })
+}
+
+pub(super) struct BaselineOverlayHistory<'a> {
+    pub base: &'a dyn HistoryLedgerPort,
+    pub ephemeral: Option<&'a ApprovedBuildRecord>,
+}
+
+impl HistoryLedgerPort for BaselineOverlayHistory<'_> {
+    fn append(&mut self, _: &ApprovedBuildRecord) -> std::result::Result<(), HistoryError> {
+        unreachable!("resolution never appends to history")
+    }
+
+    fn last_working_primary(
+        &self,
+        target: &str,
+        package: &str,
+    ) -> std::result::Result<Option<LastKnownGood>, HistoryError> {
+        if let Some(rec) = self.ephemeral
+            && rec.target == target
+            && rec
+                .packages
+                .get(package)
+                .is_some_and(|entry| entry.source == PackageSource::Primary)
+        {
+            return Ok(Some(LastKnownGood {
+                locked: rec.primary_locked.clone(),
+                approved_commit: rec.commit.clone(),
+            }));
+        }
+        self.base.last_working_primary(target, package)
+    }
+
+    fn latest_for_target(
+        &self,
+        target: &str,
+    ) -> std::result::Result<Option<ApprovedBuildRecord>, HistoryError> {
+        if let Some(rec) = self.ephemeral
+            && rec.target == target
+        {
+            return Ok(Some(rec.clone()));
+        }
+        self.base.latest_for_target(target)
+    }
+}
 
 pub(super) struct Promotion<'a, S> {
     pub config: &'a RepoConfig,
@@ -17,6 +116,7 @@ pub(super) struct Promotion<'a, S> {
     pub input_diffs: Vec<InputDiff>,
     pub no_commit: bool,
     pub has_unrelated_dirty: bool,
+    pub baseline_ref_updated: bool,
     pub action: &'a str,
     pub notes: Vec<String>,
 }
@@ -38,17 +138,17 @@ impl BaselineError {
 }
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
-    pub(super) fn validate_commit_as_baseline(
-        &mut self,
+    pub(super) fn confirm_baseline_build(
+        &self,
         config: &RepoConfig,
         target: &TargetConfig,
         commit: &str,
         verbose: bool,
-    ) -> std::result::Result<(), BaselineError> {
+    ) -> std::result::Result<ApprovedBuildRecord, BaselineError> {
         let repo = self.repo;
         let wt = repo.create_worktree(commit).map_err(|err| {
             if err.is_interrupted() {
-                BaselineError::Fatal(err.into())
+                BaselineError::Fatal(TransactionError::Interrupted)
             } else {
                 BaselineError::Failed(err.to_string())
             }
@@ -79,18 +179,23 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let primary_locked = flake_lock
             .root_input_locked(&policy.inputs.primary)
             .map_err(|err| BaselineError::Failed(err.to_string()))?;
-        self.history
-            .append(&build_history_record(
-                &target.name,
-                commit,
-                &policy.inputs.primary,
-                primary_locked,
-                &packages,
-                &overrides,
-            ))
-            .map_err(|err| BaselineError::Fatal(err.into()))?;
-        repo.update_validated_ref(&target.name, commit)
-            .map_err(|err| BaselineError::Fatal(err.into()))?;
+        Ok(build_history_record(
+            &target.name,
+            commit,
+            &policy.inputs.primary,
+            primary_locked,
+            &packages,
+            &overrides,
+        ))
+    }
+
+    pub(super) fn persist_baseline(
+        &mut self,
+        target_name: &str,
+        record: &ApprovedBuildRecord,
+    ) -> Result<()> {
+        self.history.append(record)?;
+        self.repo.update_validated_ref(target_name, &record.commit)?;
         Ok(())
     }
 
@@ -110,6 +215,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             input_diffs,
             no_commit,
             has_unrelated_dirty,
+            baseline_ref_updated,
             action,
             mut notes,
         } = promotion;
@@ -163,24 +269,13 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .transpose()?;
 
         // Check the snapshot after reads and Git queries, just before the first mutation.
-        check_interrupted().map_err(|_| TransactionError::Interrupted)?;
-        repo.verify_snapshot(snapshot, &config.lock_file)?;
-        if flake_lock_changed {
-            repo.write_file(&flake_path, candidate_bytes)?;
-        }
-        if nfu_lock_changed
-            && let Err(write_error) = repo.write_file(&nfu_lock_path, &new_nfu_bytes)
-        {
-            if flake_lock_changed
-                && let Err(restore_error) = repo.write_file(&flake_path, &current_flake)
-            {
-                return Err(TransactionError::RestoreFlakeLock {
-                    write_error,
-                    restore_error,
-                });
-            }
-            return Err(write_error.into());
-        }
+        let outcome = write_lock_pair(
+            repo,
+            Some(snapshot),
+            &config.lock_file,
+            flake_lock_changed.then_some(candidate_bytes),
+            nfu_lock_changed.then_some(new_nfu_bytes.as_str()),
+        )?;
 
         let committed_sha = if should_commit {
             let message = if commit_flake_lock {
@@ -223,9 +318,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             active_overrides: eval.selected_overrides.clone(),
             flake_lock_changed: commit_flake_lock,
             nfu_lock_changed: commit_nfu_lock,
-            promoted: flake_lock_changed || nfu_lock_changed || committed_sha.is_some(),
+            promoted: outcome.flake_written || outcome.nfu_written || committed_sha.is_some(),
             committed_sha,
-            validated_ref_updated: should_update_ref,
+            validated_ref_updated: should_update_ref || baseline_ref_updated,
             notes,
         })
     }

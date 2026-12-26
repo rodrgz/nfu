@@ -25,15 +25,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         if opts.verbose {
             self.verbose(format!("worktree: {}", wt.path().display()));
         }
-        if let Err(e) = self.nix.flake_update(wt.path(), &opts.inputs) {
-            self.clear();
-            return Err(self.record_failure(
-                "plan",
-                &target.name,
-                &format!("flake update failed: {}", e.summary),
-                &e.format_diagnostic(),
-            ));
-        }
+        self.nix
+            .flake_update(wt.path(), &opts.inputs)
+            .map_err(|e| self.map_nix_failure("plan", &target.name, "flake update failed", e))?;
 
         let cand_flake_lock = self.load_flake_lock(&wt.path().join("flake.lock"))?;
         let input_diffs = compute_input_diffs(&old_flake_lock, &cand_flake_lock);
@@ -46,14 +40,12 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     target,
                     flake_lock: &cand_flake_lock,
                     base_head: &base_head,
+                    ephemeral_baseline: None,
                     dry_run_only: true,
                     verbose: opts.verbose,
                 },
             )
-            .map_err(|diag| {
-                self.clear();
-                self.record_failure("plan", &target.name, &diag.headline, &diag.log)
-            })?;
+            .map_err(|diag| self.map_eval_diag("plan", &target.name, diag))?;
         self.clear();
 
         let transitions = diff_transitions(&old_overrides, &eval.selected_overrides);

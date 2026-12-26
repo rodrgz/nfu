@@ -116,9 +116,11 @@ allow_last_known_good = true
             let cfg = self.load_config()?;
             let target_cfg = cfg.select_target(Some(&detected_target))?;
             let head = repo.head_sha()?;
-            let res = self.validate_commit_as_baseline(&cfg, target_cfg, &head, false);
-            match res {
-                Ok(()) => baseline_validated_sha = Some(head),
+            match self.confirm_baseline_build(&cfg, target_cfg, &head, false) {
+                Ok(record) => {
+                    self.persist_baseline(&target_cfg.name, &record)?;
+                    baseline_validated_sha = Some(head);
+                }
                 Err(BaselineError::Fatal(err)) => return Err(err),
                 Err(BaselineError::Network(msg)) | Err(BaselineError::Failed(msg)) => {
                     return Err(TransactionError::Failure(format!(

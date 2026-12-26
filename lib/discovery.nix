@@ -1,6 +1,6 @@
 let
-  # Keep discovery self-contained: this file is embedded in the Rust binary and
-  # evaluated through `builtins.toFile`, where relative imports are unavailable.
+  # Keep discovery self-contained: this file is embedded inline in the Rust
+  # binary, where relative imports are unavailable.
   mkChannelPkgs =
     src: system: prevConfig:
     import src {
@@ -199,10 +199,19 @@ let
     {
       pkgs,
       attr,
-      checkAttr ? attr,
+      discoveredCheckAttr ? null,
       policyOverrides ? { },
     }:
     let
+      userPolicy = policyOverrides.${attr} or { };
+      userCheckAttr = userPolicy.checkAttr or null;
+      checkAttr =
+        if userCheckAttr != null && userCheckAttr != "" then
+          userCheckAttr
+        else if discoveredCheckAttr != null && discoveredCheckAttr != "" then
+          discoveredCheckAttr
+        else
+          attr;
       baseRes = builtins.tryEval (getAttrPath attr pkgs);
       checkRes = builtins.tryEval (getAttrPath checkAttr pkgs);
       evalOk =
@@ -214,7 +223,6 @@ let
       drvPath = if evalOk then safeDrvPath checkRes.value else "";
       version = if evalOk then safeVersion baseRes.value else "";
       unfree = if evalOk then safeUnfree baseRes.value else false;
-      userPolicy = policyOverrides.${attr} or { };
       allowLocalBuild =
         if builtins.hasAttr "allowLocalBuild" userPolicy && userPolicy.allowLocalBuild != null then
           userPolicy.allowLocalBuild
@@ -250,12 +258,8 @@ let
     in
     map (
       attr:
-      let
-        p = policy.${attr} or { };
-      in
       buildPackageEntry {
         inherit pkgs attr;
-        checkAttr = if (p.checkAttr or null) != null then p.checkAttr else attr;
         policyOverrides = policy;
       }
     ) sortedAttrs;
@@ -372,7 +376,7 @@ let
           name = attr;
           value = {
             inherit attr;
-            checkAttr = (policy.${attr} or { }).checkAttr or attr;
+            checkAttr = null;
           };
         }) include;
 
@@ -383,12 +387,11 @@ let
         attr:
         let
           item = mergedByAttr.${attr};
-          userCheckAttr = (policy.${attr} or { }).checkAttr or null;
         in
         buildPackageEntry {
           pkgs = targetPkgs;
           inherit attr;
-          checkAttr = if userCheckAttr != null then userCheckAttr else item.checkAttr;
+          discoveredCheckAttr = item.checkAttr;
           policyOverrides = policy;
         }
       ) sortedAttrs;

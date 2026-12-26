@@ -10,6 +10,10 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct TestNix {
     dry_runs: RefCell<VecDeque<Result<DryRunPlan, NixFailure>>>,
+    dry_run_calls: Cell<usize>,
+    preflight_results: RefCell<VecDeque<Result<(), NixFailure>>>,
+    preflight_calls: Cell<usize>,
+    packages: Option<Vec<ManagedPackage>>,
     discovery_failure: Option<NixFailureKind>,
     raw_failure: Option<NixFailureKind>,
     allow_local_build: bool,
@@ -26,7 +30,11 @@ impl NixToolchainPort for TestNix {
     }
 
     fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
-        Ok(())
+        self.preflight_calls.set(self.preflight_calls.get() + 1);
+        self.preflight_results
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Ok(()))
     }
 
     fn try_eval_module_spec(
@@ -63,7 +71,10 @@ impl NixToolchainPort for TestNix {
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
         match self.discovery_failure {
             Some(kind) => Err(failure(kind)),
-            None => Ok(vec![package(self.allow_local_build)]),
+            None => Ok(self
+                .packages
+                .clone()
+                .unwrap_or_else(|| vec![package(self.allow_local_build)])),
         }
     }
 
@@ -75,6 +86,7 @@ impl NixToolchainPort for TestNix {
     }
 
     fn dry_run_installables(&self, _: &Path, _: &[String]) -> Result<DryRunPlan, NixFailure> {
+        self.dry_run_calls.set(self.dry_run_calls.get() + 1);
         self.dry_runs
             .borrow_mut()
             .pop_front()
@@ -126,6 +138,17 @@ fn package(allow_local_build: bool) -> ManagedPackage {
         allow_local_build,
         eval_ok: true,
         drv_path: DRV.to_string(),
+        version: "1".to_string(),
+    }
+}
+
+fn named_package(attr: &str, allow_local_build: bool) -> ManagedPackage {
+    ManagedPackage {
+        attr: attr.to_string(),
+        check_attr: attr.to_string(),
+        allow_local_build,
+        eval_ok: true,
+        drv_path: format!("/nix/store/11111111111111111111111111111111-{attr}.drv"),
         version: "1".to_string(),
     }
 }
@@ -382,4 +405,153 @@ fn remote_cache_check_triggers_fallback_on_missing_closure() {
         matches!(&result.selected_overrides["firefox"].source, OverrideSource::Input { input } if input == "nixpkgs-stable")
     );
     assert!(nix.remote.borrow().is_empty());
+}
+
+#[test]
+fn planned_local_build_recorded_when_resolved_via_stable() {
+    let nix = TestNix {
+        packages: Some(vec![ManagedPackage {
+            eval_ok: false,
+            ..package(true)
+        }]),
+        dry_runs: RefCell::new(VecDeque::from([cache_miss()])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
+    assert!(
+        matches!(&result.selected_overrides["firefox"].source, OverrideSource::Input { input } if input == "nixpkgs-stable")
+    );
+    assert_eq!(result.planned_local_builds, ["firefox"]);
+    assert_eq!(history.lookups.get(), 0);
+    assert!(nix.dry_runs.borrow().is_empty());
+}
+
+#[test]
+fn planned_local_build_recorded_when_resolved_via_lkg() {
+    let nix = TestNix {
+        packages: Some(vec![ManagedPackage {
+            eval_ok: false,
+            ..package(true)
+        }]),
+        dry_runs: RefCell::new(VecDeque::from([
+            Err(failure(NixFailureKind::EvalOrBuildFailure)),
+            cache_miss(),
+        ])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
+    assert!(matches!(
+        result.selected_overrides["firefox"].source,
+        OverrideSource::LastKnownGood { .. }
+    ));
+    assert_eq!(result.planned_local_builds, ["firefox"]);
+    assert_eq!(history.lookups.get(), 1);
+    assert!(nix.dry_runs.borrow().is_empty());
+}
+
+#[test]
+fn batch_eval_failure_isolates_broken_package_to_stable() {
+    let nix = TestNix {
+        packages: Some(vec![
+            named_package("hello", false),
+            named_package("qutebrowser", false),
+        ]),
+        dry_runs: RefCell::new(VecDeque::from([
+            Err(failure(NixFailureKind::EvalOrBuildFailure)),
+            Ok(DryRunPlan::default()),
+            Err(failure(NixFailureKind::EvalOrBuildFailure)),
+            Ok(DryRunPlan::default()),
+        ])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
+    assert_eq!(result.selected_overrides.len(), 1);
+    assert!(!result.selected_overrides.contains_key("hello"));
+    assert!(
+        matches!(&result.selected_overrides["qutebrowser"].source, OverrideSource::Input { input } if input == "nixpkgs-stable")
+    );
+    assert_eq!(nix.preflight_calls.get(), 2);
+    assert_eq!(nix.dry_run_calls.get(), 4);
+    assert_eq!(history.lookups.get(), 0);
+    assert!(nix.dry_runs.borrow().is_empty());
+}
+
+#[test]
+fn batch_healthy_path_makes_single_dry_run_call() {
+    let nix = TestNix {
+        packages: Some(vec![
+            named_package("hello", false),
+            named_package("qutebrowser", false),
+        ]),
+        dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
+    assert_eq!(nix.dry_run_calls.get(), 1);
+    assert_eq!(nix.preflight_calls.get(), 1);
+    assert!(result.selected_overrides.is_empty());
+    assert!(result.planned_local_builds.is_empty());
+    assert_eq!(history.lookups.get(), 0);
+    assert!(nix.dry_runs.borrow().is_empty());
+}
+
+#[test]
+fn batch_eval_failure_aborts_without_fallback_on_global_preflight_error() {
+    let nix = TestNix {
+        packages: Some(vec![
+            named_package("hello", false),
+            named_package("qutebrowser", false),
+        ]),
+        preflight_results: RefCell::new(VecDeque::from([
+            Ok(()),
+            Err(failure(NixFailureKind::EvalOrBuildFailure)),
+        ])),
+        dry_runs: RefCell::new(VecDeque::from([Err(failure(
+            NixFailureKind::EvalOrBuildFailure,
+        ))])),
+        ..Default::default()
+    };
+    let mut writes = Vec::new();
+    let history = TestHistory::default();
+    let result = evaluate(&nix, &history, false, &mut writes);
+    assert!(matches!(result, Err(ref diag) if diag.kind == EvalFailureKind::LocalModule));
+    assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
+    assert_eq!(history.lookups.get(), 0);
+    assert_eq!(nix.preflight_calls.get(), 2);
+    assert_eq!(nix.dry_run_calls.get(), 1);
+    assert!(nix.preflight_results.borrow().is_empty());
+    assert!(nix.dry_runs.borrow().is_empty());
+}
+
+#[test]
+fn batch_network_and_interrupted_abort_without_fallback() {
+    for (failure_kind, expected_kind) in [
+        (
+            NixFailureKind::NetworkInconclusive,
+            EvalFailureKind::Network,
+        ),
+        (NixFailureKind::Interrupted, EvalFailureKind::Interrupted),
+    ] {
+        let nix = TestNix {
+            packages: Some(vec![
+                named_package("hello", false),
+                named_package("qutebrowser", false),
+            ]),
+            dry_runs: RefCell::new(VecDeque::from([Err(failure(failure_kind))])),
+            ..Default::default()
+        };
+        let mut writes = Vec::new();
+        let history = TestHistory::default();
+        let result = evaluate(&nix, &history, false, &mut writes);
+        assert!(matches!(result, Err(ref diag) if diag.kind == expected_kind));
+        assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
+        assert_eq!(history.lookups.get(), 0);
+        assert_eq!(nix.preflight_calls.get(), 1);
+        assert_eq!(nix.dry_run_calls.get(), 1);
+        assert!(nix.dry_runs.borrow().is_empty());
+    }
 }

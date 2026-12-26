@@ -10,7 +10,7 @@ use super::probe::{
     ProbeContext, ProbeOutcome, discover_packages, probe_baseline_packages_in_candidate,
     resolve_effective_policy,
 };
-use super::{EvalDiag, EvalFailureKind, NixToolchainPort, RunEvent, RunObserverPort};
+use super::{DryRunPlan, EvalDiag, EvalFailureKind, NixToolchainPort, RunEvent, RunObserverPort};
 
 pub(crate) struct CandidateEvalResult {
     pub policy: EffectivePolicy,
@@ -146,19 +146,42 @@ pub(crate) fn evaluate_candidate_in_worktree(
         }
     }
 
-    let batch_plan = nix
-        .dry_run_installables(worktree, &batch_installables)
-        .map_err(|e| {
-            EvalDiag::from_nix(
-                e,
-                "network error querying binary cache",
-                "dry-run failed on primary channel",
-                EvalFailureKind::Other,
-            )
-        })?;
+    let (batch_plan, batch_failed_eval) = if batch_installables.is_empty() {
+        (DryRunPlan::default(), false)
+    } else {
+        match nix.dry_run_installables(worktree, &batch_installables) {
+            Ok(plan) => (plan, false),
+            Err(e) if e.aborts_resolution() => {
+                return Err(EvalDiag::from_nix(
+                    e,
+                    "network error querying binary cache",
+                    "dry-run failed on primary channel",
+                    EvalFailureKind::Other,
+                ));
+            }
+            Err(e) => {
+                nix.preflight_target_eval(worktree, target)
+                    .map_err(|preflight_err| {
+                        EvalDiag::from_nix(
+                            preflight_err,
+                            "inconclusive network error during evaluation",
+                            "local module or flake evaluation error",
+                            EvalFailureKind::LocalModule,
+                        )
+                    })?;
+                if verbose {
+                    observer.emit(RunEvent::Verbose(&format!(
+                        "batch dry-run failed ({}); isolating per-package probes...",
+                        e.summary
+                    )));
+                }
+                (DryRunPlan::default(), true)
+            }
+        }
+    };
 
     let non_trivial_batch = nix.filter_non_trivial_drvs(&batch_plan.will_be_built);
-    if verbose {
+    if verbose && !batch_failed_eval && !batch_installables.is_empty() {
         observer.emit(RunEvent::Verbose(&format!(
             "batch dry-run: {} total drv(s), {} non-trivial drv(s), {} path(s) to fetch",
             batch_plan.will_be_built.len(),
@@ -171,7 +194,8 @@ pub(crate) fn evaluate_candidate_in_worktree(
     let any_direct_drv_match = packages
         .iter()
         .any(|p| p.eval_ok && !p.drv_path.is_empty() && raw_built_set.contains(&p.drv_path));
-    let force_individual_probe = has_non_trivial_builds && !any_direct_drv_match;
+    let force_individual_probe =
+        batch_failed_eval || (has_non_trivial_builds && !any_direct_drv_match);
 
     // 6. Per-package 4-step selection waterfall.
     let mut selected_overrides: BTreeMap<String, OverrideEntry> = BTreeMap::new();
@@ -231,9 +255,14 @@ pub(crate) fn evaluate_candidate_in_worktree(
         };
 
         let (primary_reason, primary_detail, mut failure_log) = match primary_outcome {
-            ProbeOutcome::Passed => continue,
-            ProbeOutcome::PlannedLocalBuild => {
-                planned_local_builds.push(pkg.attr.clone());
+            outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
+                record_selected_package(
+                    &pkg.attr,
+                    &outcome,
+                    None,
+                    &mut selected_overrides,
+                    &mut planned_local_builds,
+                );
                 continue;
             }
             ProbeOutcome::Failed {
@@ -265,14 +294,20 @@ pub(crate) fn evaluate_candidate_in_worktree(
             write_probe_override(Some((pkg.attr.clone(), probe_entry.clone())))?;
 
             match probe.probe_package_candidate(&inst, pkg, stable_input)? {
-                ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild => {
+                outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
                     if verbose {
                         observer.emit(RunEvent::Verbose(&format!(
                             "  -> '{}' resolved via {}",
                             pkg.attr, stable_input
                         )));
                     }
-                    selected_overrides.insert(pkg.attr.clone(), probe_entry);
+                    record_selected_package(
+                        &pkg.attr,
+                        &outcome,
+                        Some(probe_entry),
+                        &mut selected_overrides,
+                        &mut planned_local_builds,
+                    );
                     continue;
                 }
                 ProbeOutcome::Failed { detail, log, .. } => {
@@ -315,7 +350,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
                     pkg,
                     &format!("last-known-good ({})", lkg_rec.locked.short_rev()),
                 )? {
-                    ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild => {
+                    outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
                         if verbose {
                             observer.emit(RunEvent::Verbose(&format!(
                                 "  -> '{}' resolved via last-known-good ({})",
@@ -323,7 +358,13 @@ pub(crate) fn evaluate_candidate_in_worktree(
                                 lkg_rec.locked.short_rev()
                             )));
                         }
-                        selected_overrides.insert(pkg.attr.clone(), probe_entry);
+                        record_selected_package(
+                            &pkg.attr,
+                            &outcome,
+                            Some(probe_entry),
+                            &mut selected_overrides,
+                            &mut planned_local_builds,
+                        );
                         continue;
                     }
                     ProbeOutcome::Failed { detail, log, .. } => {
@@ -370,4 +411,21 @@ pub(crate) fn evaluate_candidate_in_worktree(
         selected_overrides,
         planned_local_builds,
     })
+}
+
+fn record_selected_package(
+    pkg_attr: &str,
+    outcome: &ProbeOutcome,
+    override_entry: Option<OverrideEntry>,
+    selected_overrides: &mut BTreeMap<String, OverrideEntry>,
+    planned_local_builds: &mut Vec<String>,
+) {
+    if matches!(outcome, ProbeOutcome::PlannedLocalBuild)
+        && !planned_local_builds.iter().any(|attr| attr.as_str() == pkg_attr)
+    {
+        planned_local_builds.push(pkg_attr.to_string());
+    }
+    if let Some(entry) = override_entry {
+        selected_overrides.insert(pkg_attr.to_string(), entry);
+    }
 }

@@ -103,11 +103,16 @@ cur_rev() {{
 }}
 
 qb_override_source() {{
-  if [ ! -f nfu.lock ]; then echo "primary"; return; fi
-  if grep -q '"source": "input"' nfu.lock; then
+  lock_file="nfu.lock"
+  if [ -f nfu.toml ]; then
+    cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
+    if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
+  fi
+  if [ ! -f "$lock_file" ]; then echo "primary"; return; fi
+  if grep -q '"source": "input"' "$lock_file"; then
     echo "stable"
-  elif grep -q '"source": "last-known-good"' nfu.lock; then
-    rev=$(sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' nfu.lock | head -n 1)
+  elif grep -q '"source": "last-known-good"' "$lock_file"; then
+    rev=$(sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1)
     echo "lkg:$rev"
   else
     echo "primary"
@@ -178,7 +183,15 @@ case "$sub" in
     fi
     if echo "$all_args" | grep -q "nixosConfigurations.lambda.pkgs"; then
       rev="$(cur_rev)"
-      printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev"
+      allow_local="false"
+      if echo "$all_args" | grep -q '"qutebrowser" = {{ allowLocalBuild = true;'; then
+        allow_local="true"
+      fi
+      if echo "$all_args" | grep -q '"hello"'; then
+        printf '[{{"attr":"hello","checkAttr":"hello","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/00000000000000000000000000000000-hello-%s.drv","version":"2.12.1"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev" "$allow_local" "$rev"
+      else
+        printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$allow_local" "$rev"
+      fi
       exit 0
     fi
     if echo "$all_args" | grep -q "nixosConfigurations.lambda" && echo "$all_args" | grep -q "mkTagOverlay"; then
@@ -243,9 +256,13 @@ case "$sub" in
         echo "  /nix/store/11111111111111111111111111111111-qutebrowser-$rev.drv" >&2
         exit 0
       fi
-      # Check scenario table by rev + src
-      rule_key="$rev:$src"
-      rule="$(read_flag "rule-$rule_key" "ok")"
+      # Check scenario table by rev + src when qutebrowser is requested
+      if echo "$all_args" | grep -q "qutebrowser"; then
+        rule_key="$rev:$src"
+        rule="$(read_flag "rule-$rule_key" "ok")"
+      else
+        rule="ok"
+      fi
       if [ "$rule" = "cache-miss" ]; then
         echo "these 2 derivations will be built:" >&2
         echo "  /nix/store/22222222222222222222222222222222-python3.13-pykeepass-4.2.0.drv" >&2
@@ -957,4 +974,184 @@ fn toctou_aborts_if_base_repo_changes_during_validation() {
     // Concurrent edit in main repo was NOT overwritten!
     assert!(h.read_flake_lock().contains("concurrent-edit"));
     assert_eq!(h.validated_ref().as_deref(), Some(head.as_str()));
+}
+
+#[test]
+fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let h = TestHarness::new("rollback-restore");
+    let locks_dir = h.repo_dir.join("locks");
+    let locks_file = locks_dir.join("nfu.lock");
+    fs::create_dir_all(&locks_dir).unwrap();
+    fs::write(&locks_file, "{\n  \"overrides\": {},\n  \"version\": 1\n}\n").unwrap();
+    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        config.replace(
+            "lock_file = \"nfu.lock\"",
+            "lock_file = \"locks/nfu.lock\"",
+        ),
+    )
+    .unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "chore: move nfu lock under locks/"]);
+
+    h.set_next_flake_lock("rev-RB", "sha256-hash-RB=", "other-RB");
+    h.set_state("rule-rev-RB:primary", "cache-miss");
+    let out_upd = h.run_nfu(&["update"]);
+    assert!(
+        out_upd.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&out_upd.stderr)
+    );
+
+    let pre_flake = h.read_flake_lock();
+    let pre_nfu = fs::read_to_string(&locks_file).unwrap();
+    let pre_head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    let pre_validated = h.validated_ref();
+    assert!(pre_flake.contains("\"rev\": \"rev-RB\""));
+    assert!(pre_nfu.contains("\"input\": \"nixpkgs-stable\""));
+    assert_eq!(pre_validated.as_deref(), Some(pre_head.as_str()));
+
+    let _restore_guard = RestoreDirMode(locks_dir.clone());
+    fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out_rb = h.run_nfu(&["rollback", "--all"]);
+    assert!(
+        !out_rb.status.success(),
+        "rollback --all should fail when locks/ is read-only"
+    );
+
+    assert_eq!(h.read_flake_lock(), pre_flake);
+    assert_eq!(fs::read_to_string(&locks_file).unwrap(), pre_nfu);
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), pre_head);
+    assert_eq!(h.validated_ref(), pre_validated);
+}
+
+#[test]
+fn no_commit_update_and_retry_do_not_create_validated_ref_or_history() {
+    let h = TestHarness::new("no-commit-no-ref");
+    let history_path = h.repo_dir.join(".git/nfu/history.jsonl");
+    assert!(h.validated_ref().is_none());
+    assert!(!history_path.exists());
+
+    h.set_next_flake_lock("rev-NC", "sha256-hash-NC=", "other-NC");
+    let out_upd = h.run_nfu(&["update", "--no-commit", "--json"]);
+    assert!(
+        out_upd.status.success(),
+        "update --no-commit --json failed: {}",
+        String::from_utf8_lossy(&out_upd.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&out_upd.stdout).expect("valid update JSON");
+    assert_eq!(report["validatedRefUpdated"], serde_json::Value::Bool(false));
+    assert!(h.validated_ref().is_none());
+    assert!(!history_path.exists());
+
+    let out_rb = h.run_nfu(&["rollback", "--all"]);
+    assert!(
+        out_rb.status.success(),
+        "rollback --all failed: {}",
+        String::from_utf8_lossy(&out_rb.stderr)
+    );
+
+    fs::write(
+        h.repo_dir.join("flake.lock"),
+        make_flake_lock("rev-broken", "sha256-broken=", "other-broken"),
+    )
+    .unwrap();
+    h.set_state("rule-rev-broken:primary", "cache-miss");
+    h.set_state("rule-rev-broken:stable", "cache-miss");
+
+    let out_retry = h.run_nfu(&["retry", "--no-commit"]);
+    assert!(
+        !out_retry.status.success(),
+        "retry --no-commit should fail when primary and stable miss cache"
+    );
+    let stderr = String::from_utf8_lossy(&out_retry.stderr);
+    assert!(
+        stderr.contains("Verified recovery baseline found"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--no-commit"), "{stderr}");
+    assert!(h.validated_ref().is_none());
+    assert!(!history_path.exists());
+}
+
+#[test]
+fn plan_preserves_local_build_notice_when_fallback_resolves_via_stable() {
+    let h = TestHarness::new("plan-local-build-stable");
+    let config_path = h.repo_dir.join("nfu.toml");
+    let mut config = fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[packages.policy.qutebrowser]\nallow_local_build = true\n");
+    fs::write(&config_path, config).unwrap();
+    h.git(&["add", "nfu.toml"]);
+    h.git(&["commit", "-m", "chore: allow local build for qutebrowser"]);
+
+    h.set_next_flake_lock("rev-LB", "sha256-hash-LB=", "other-LB");
+    h.set_state("rule-rev-LB:primary", "eval-fail");
+    h.set_state("rule-rev-LB:stable", "cache-miss");
+
+    let out = h.run_nfu(&["plan", "--json"]);
+    assert!(
+        out.status.success(),
+        "plan --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid plan JSON");
+    assert_eq!(
+        report["activeOverrides"]["qutebrowser"]["input"],
+        "nixpkgs-stable"
+    );
+    let notes = report["notes"].as_array().expect("notes array");
+    assert!(
+        notes.iter().any(|note| {
+            let text = note.as_str().unwrap_or("");
+            text.contains("permitted to build locally") && text.contains("qutebrowser")
+        }),
+        "expected local build note for qutebrowser, got: {notes:?}"
+    );
+}
+
+#[test]
+fn plan_isolates_single_broken_package_during_batched_dry_run() {
+    let h = TestHarness::new("plan-isolate-broken");
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        config.replace(
+            "include = [\"qutebrowser\"]",
+            "include = [\"hello\", \"qutebrowser\"]",
+        ),
+    )
+    .unwrap();
+    h.git(&["add", "nfu.toml"]);
+    h.git(&["commit", "-m", "chore: manage hello and qutebrowser"]);
+
+    h.set_next_flake_lock("rev-ISO", "sha256-hash-ISO=", "other-ISO");
+    h.set_state("rule-rev-ISO:primary", "eval-fail");
+
+    let out = h.run_nfu(&["plan", "--json"]);
+    assert!(
+        out.status.success(),
+        "plan --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid plan JSON");
+    let overrides = report["activeOverrides"]
+        .as_object()
+        .expect("activeOverrides object");
+    assert_eq!(overrides.len(), 1, "expected only qutebrowser override: {overrides:?}");
+    assert_eq!(overrides["qutebrowser"]["input"], "nixpkgs-stable");
+    assert_eq!(overrides["qutebrowser"]["reason"], "eval-failure");
+    assert!(!overrides.contains_key("hello"));
 }

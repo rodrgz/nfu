@@ -246,6 +246,132 @@ let
       "hello"
     ];
   };
+
+  helloTarget =
+    (lib.evalModules {
+      modules = [
+        (
+          { lib, ... }:
+          {
+            options.home.packages = lib.mkOption {
+              type = lib.types.listOf lib.types.package;
+              default = [ ];
+            };
+            config._module.args.pkgs = pkgs;
+          }
+        )
+      ];
+    })
+    // {
+      inherit pkgs;
+    };
+
+  discoverHello =
+    mode: policy:
+    nfuLib.discoverFromTarget {
+      target = helloTarget;
+      inherit mode policy;
+      include = [ "hello" ];
+    };
+
+  autoHelloNullCheck = discoverHello "auto" {
+    hello = {
+      allowLocalBuild = true;
+      checkAttr = null;
+    };
+  };
+  explicitHelloNullCheck = discoverHello "explicit" {
+    hello = {
+      allowLocalBuild = true;
+      checkAttr = null;
+    };
+  };
+  autoHelloOmittedCheck = discoverHello "auto" {
+    hello = {
+      allowLocalBuild = true;
+    };
+  };
+  explicitHelloOmittedCheck = discoverHello "explicit" {
+    hello = {
+      allowLocalBuild = true;
+    };
+  };
+  autoHelloExplicitCheck = discoverHello "auto" {
+    hello = {
+      checkAttr = "hello";
+    };
+  };
+  explicitHelloExplicitCheck = discoverHello "explicit" {
+    hello = {
+      checkAttr = "hello";
+    };
+  };
+
+  syntheticFhsPkgs =
+    let
+      base = {
+        path = "/synthetic/nixpkgs";
+        fhsApp = {
+          type = "derivation";
+          drvPath = "/nix/store/00000000000000000000000000000000-fhsapp.drv";
+          version = "1.0.0";
+          meta = {
+            mainProgram = "fhsapp";
+            position = "/synthetic/nixpkgs/pkgs/by-name/fh/fhsapp/package.nix:1";
+            unfree = false;
+          };
+          fhs = {
+            type = "derivation";
+            drvPath = "/nix/store/11111111111111111111111111111111-fhsapp-fhs.drv";
+            version = "1.0.0";
+            meta = {
+              mainProgram = "fhsapp";
+              position = "/synthetic/nixpkgs/pkgs/by-name/fh/fhsapp/package.nix:2";
+              unfree = false;
+            };
+          };
+        };
+        extend = overlay: base // (overlay base base);
+      };
+    in
+    base;
+
+  syntheticFhsTarget =
+    (lib.evalModules {
+      modules = [
+        (
+          { lib, pkgs, ... }:
+          {
+            options.home.packages = lib.mkOption {
+              type = lib.types.listOf lib.types.unspecified;
+              default = [ ];
+            };
+            config = {
+              _module.args.pkgs = syntheticFhsPkgs;
+              home.packages = [ pkgs.fhsApp.fhs ];
+            };
+          }
+        )
+      ];
+    })
+    // {
+      pkgs = syntheticFhsPkgs;
+    };
+
+  autoFhsNullPolicy = nfuLib.discoverFromTarget {
+    target = syntheticFhsTarget;
+    mode = "auto";
+    policy.fhsApp = {
+      checkAttr = null;
+    };
+  };
+  autoFhsOverridePolicy = nfuLib.discoverFromTarget {
+    target = syntheticFhsTarget;
+    mode = "auto";
+    policy.fhsApp = {
+      checkAttr = "fhsApp";
+    };
+  };
 in
 {
   nfu-lib-lock = mkCheck "nfu-lib-lock" [
@@ -395,6 +521,60 @@ in
         && (builtins.head explicitDiscovered).evalOk == true
         && (builtins.head explicitDiscovered).allowLocalBuild == false;
       message = "discoverExplicit must resolve hello with evalOk=true and allowLocalBuild=false";
+    }
+    {
+      condition =
+        builtins.length autoHelloNullCheck == 1
+        && (builtins.head autoHelloNullCheck).evalOk == true
+        && (builtins.head autoHelloNullCheck).checkAttr == "hello"
+        && (builtins.head autoHelloNullCheck).allowLocalBuild == true
+        && builtins.length explicitHelloNullCheck == 1
+        && (builtins.head explicitHelloNullCheck).evalOk == true
+        && (builtins.head explicitHelloNullCheck).checkAttr == "hello"
+        && (builtins.head explicitHelloNullCheck).allowLocalBuild == true;
+      message = "discoverFromTarget must fall back to attr when policy.checkAttr is null in both auto and explicit modes";
+    }
+    {
+      condition =
+        builtins.length autoHelloOmittedCheck == 1
+        && (builtins.head autoHelloOmittedCheck).evalOk == true
+        && (builtins.head autoHelloOmittedCheck).checkAttr == "hello"
+        && (builtins.head autoHelloOmittedCheck).allowLocalBuild == true
+        && builtins.length explicitHelloOmittedCheck == 1
+        && (builtins.head explicitHelloOmittedCheck).evalOk == true
+        && (builtins.head explicitHelloOmittedCheck).checkAttr == "hello"
+        && (builtins.head explicitHelloOmittedCheck).allowLocalBuild == true;
+      message = "discoverFromTarget must fall back to attr when policy omits checkAttr in both auto and explicit modes";
+    }
+    {
+      condition =
+        builtins.length autoHelloExplicitCheck == 1
+        && (builtins.head autoHelloExplicitCheck).evalOk == true
+        && (builtins.head autoHelloExplicitCheck).checkAttr == "hello"
+        && builtins.length explicitHelloExplicitCheck == 1
+        && (builtins.head explicitHelloExplicitCheck).evalOk == true
+        && (builtins.head explicitHelloExplicitCheck).checkAttr == "hello";
+      message = "discoverFromTarget must honor explicit policy.checkAttr in both auto and explicit modes";
+    }
+    {
+      condition =
+        builtins.length autoFhsNullPolicy == 1
+        && (builtins.head autoFhsNullPolicy).attr == "fhsApp"
+        && (builtins.head autoFhsNullPolicy).evalOk == true
+        && (builtins.head autoFhsNullPolicy).checkAttr == "fhsApp.fhs"
+        && (builtins.head autoFhsNullPolicy).allowLocalBuild == true
+        && (builtins.head autoFhsNullPolicy).drvPath == syntheticFhsPkgs.fhsApp.fhs.drvPath;
+      message = "discoverFromTarget auto mode must keep discovered .fhs checkAttr when policy.checkAttr is null";
+    }
+    {
+      condition =
+        builtins.length autoFhsOverridePolicy == 1
+        && (builtins.head autoFhsOverridePolicy).attr == "fhsApp"
+        && (builtins.head autoFhsOverridePolicy).evalOk == true
+        && (builtins.head autoFhsOverridePolicy).checkAttr == "fhsApp"
+        && (builtins.head autoFhsOverridePolicy).allowLocalBuild == false
+        && (builtins.head autoFhsOverridePolicy).drvPath == syntheticFhsPkgs.fhsApp.drvPath;
+      message = "discoverFromTarget auto mode must allow policy.checkAttr to override discovered .fhs checkAttr";
     }
   ];
 
