@@ -16,7 +16,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let old_overrides = old_nfu_lock.effective_overrides(&target.name);
 
         let wt = repo.create_worktree(&base_head)?;
-        // Mirror any uncommitted local tracked changes into the read-only plan worktree
+        // Mirror tracked edits into the temporary worktree
         // so users can preview `nfu plan` even before committing flake/config edits.
         let dirty_files = repo.dirty_tracked_files()?;
         repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
@@ -56,7 +56,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             !NfuLock::semantic_overrides_eq(&old_overrides, &eval.selected_overrides);
 
         let mut notes = vec![
-            "Dry-run plan only: working directory, locks, and refs were not modified.".to_string(),
+            "Dry-run plan only: no candidate lockfiles were promoted and no validated refs were advanced.".to_string(),
         ];
         if !eval.planned_local_builds.is_empty() {
             notes.push(format!(

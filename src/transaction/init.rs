@@ -44,26 +44,17 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         };
 
         // Detect target via `nix flake show --json` when available.
-        let (detected_target, detected_type, detected_attr) =
-            detect_flake_target(self.nix, repo.root(), opts.target.as_deref())?;
-
-        let effective_mode = opts.mode.clone().unwrap_or_else(|| {
-            if detected_type.supports_module_discovery() {
-                PackageMode::Auto
-            } else {
-                PackageMode::Explicit
-            }
-        });
-
-        if effective_mode == PackageMode::Auto && !detected_type.supports_module_discovery() {
-            return Err(TransactionError::Failure(
-            "--mode auto is only supported for nixos, darwin, and home-manager targets; use --mode explicit for flake-attr targets"
-                .to_string(),
-        ));
-        }
+        let DetectedTarget {
+            name: detected_target,
+            kind: detected_type,
+            attr: detected_attr,
+            warning: discovery_warning,
+        } = detect_flake_target(self.nix, repo.root(), opts.target.as_deref())?;
+        // Every section recognized by detect_flake_target supports auto discovery.
+        let effective_mode = opts.mode.clone().unwrap_or(PackageMode::Auto);
 
         let secondary_line = match &secondary_input {
-            Some(s) => format!("secondary = \"{}\"\n", s),
+            Some(s) => format!("secondary = {}\n", toml::Value::String(s.clone())),
             None => "# secondary = \"nixpkgs-stable\"\n".to_string(),
         };
 
@@ -83,11 +74,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 lock_file = "nfu.lock"
 
 [inputs]
-primary = "{primary}"
+primary = {primary}
 {secondary_line}
-[targets."{target}"]
+[targets.{target}]
 type = "{ttype}"
-attr = "{attr}"
+attr = {attr}
 checks = true
 
 [fallback]
@@ -99,11 +90,11 @@ allow_last_known_good = true
 
 [packages]
 {packages_block}"#,
-            primary = primary_input,
+            primary = toml::Value::String(primary_input.clone()),
             secondary_line = secondary_line,
-            target = detected_target,
+            target = toml::Value::String(detected_target.clone()),
             ttype = detected_type.as_str(),
-            attr = detected_attr.replace('"', "\\\""),
+            attr = toml::Value::String(detected_attr.clone()),
             packages_block = packages_block
         );
 
@@ -149,12 +140,13 @@ allow_last_known_good = true
             r#"# 1. Add to your flake.nix inputs:
 inputs.nfu = {{
   url = "github:rodrgz/nfu";
-  inputs.nixpkgs.follows = "{primary}";
+  inputs.nixpkgs.follows = {primary};
 }};
 
 # 2. Add to your nixpkgs overlays (in flake.nix or overlays/default.nix):
 nfu = inputs.nfu.lib.mkOverlay {{
   inherit inputs;
+  target = {target}; # use the matching target for each host
   lockFile = ./nfu.lock; # adjust relative path if inside overlays/default.nix
 }};
 
@@ -166,11 +158,13 @@ nfu = inputs.nfu.lib.mkOverlay {{
 #   git add nfu.toml nfu.lock
 #   nix flake update nfu
 #   nix run github:rodrgz/nfu -- plan"#,
-            primary = primary_input,
+            primary = serde_json::Value::String(primary_input.clone()),
+            target = serde_json::Value::String(detected_target.clone()),
             explicit_note = explicit_note
         );
 
         Ok(InitReport {
+            discovery_warning,
             created_toml: true,
             created_lock,
             detected_target,
@@ -183,49 +177,88 @@ nfu = inputs.nfu.lib.mkOverlay {{
         })
     }
 }
+
+struct DetectedTarget {
+    name: String,
+    kind: TargetType,
+    attr: String,
+    warning: Option<String>,
+}
+
 fn detect_flake_target(
     nix: &dyn NixToolchainPort,
     repo_root: &Path,
     preferred: Option<&str>,
-) -> Result<(String, TargetType, String)> {
-    let show = match nix.flake_show_json(repo_root) {
-        Ok(show) => Some(show),
+) -> Result<DetectedTarget> {
+    if preferred == Some("") {
+        return Err(TransactionError::Failure(
+            "target name cannot be empty".into(),
+        ));
+    }
+    let reason = match nix.flake_show_json(repo_root) {
+        Ok(show) => {
+            let sections = [
+                ("nixosConfigurations", TargetType::Nixos),
+                ("darwinConfigurations", TargetType::Darwin),
+                ("homeConfigurations", TargetType::HomeManager),
+            ];
+            let mut available = Vec::new();
+            for (section, kind) in sections {
+                let Some(outputs) = show.get(section).and_then(|value| value.as_object()) else {
+                    continue;
+                };
+                // Some Nix versions report an opaque section as { "type": "unknown" }.
+                if outputs.get("type").is_some_and(|value| value.is_string()) {
+                    continue;
+                }
+                for name in outputs.keys().filter(|name| !name.is_empty()) {
+                    if preferred.is_none_or(|requested| name == requested) {
+                        return Ok(DetectedTarget {
+                            name: name.clone(),
+                            kind,
+                            attr: format_attr(section, name),
+                            warning: None,
+                        });
+                    }
+                    available.push(name.as_str());
+                }
+            }
+            if let Some(name) = preferred {
+                let names = if available.is_empty() {
+                    "none".into()
+                } else {
+                    available.join(", ")
+                };
+                return Err(TransactionError::Failure(format!(
+                    "unknown target '{name}' (available targets: {names}). Check nix flake show --json."
+                )));
+            }
+            "No supported target found".to_string()
+        }
         Err(err) if err.kind == crate::resolution::NixFailureKind::Interrupted => {
             return Err(TransactionError::Interrupted);
         }
-        Err(_) => None,
+        Err(err) => format!("Target discovery failed: {}", err.summary),
     };
-    if let Some(show) = show {
-        let candidates = [
-            ("nixosConfigurations", TargetType::Nixos),
-            ("darwinConfigurations", TargetType::Darwin),
-            ("homeConfigurations", TargetType::HomeManager),
-        ];
-        for (section, ttype) in candidates {
-            if let Some(obj) = show.get(section).and_then(|v| v.as_object()) {
-                if let Some(pref) = preferred
-                    && obj.contains_key(pref)
-                {
-                    return Ok((pref.to_string(), ttype, format_attr(section, pref)));
-                }
-                if let Some(first_key) = obj.keys().next() {
-                    return Ok((first_key.clone(), ttype, format_attr(section, first_key)));
-                }
-            }
-        }
-    }
     let name = preferred.unwrap_or("default").to_string();
     let attr = format_attr("nixosConfigurations", &name);
-    Ok((name, TargetType::Nixos, attr))
+    let warning = format!("{reason}. Assuming {attr}. Check nfu.toml before committing.");
+    Ok(DetectedTarget {
+        name,
+        kind: TargetType::Nixos,
+        attr,
+        warning: Some(warning),
+    })
 }
 
 fn format_attr(section: &str, key: &str) -> String {
-    if key
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    if key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        format!("{}.{}", section, key)
+        format!("{section}.{key}")
     } else {
-        format!("{}.\"{}\"", section, key)
+        format!("{section}.{}", serde_json::Value::String(key.to_owned()))
     }
 }

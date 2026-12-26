@@ -41,6 +41,14 @@ impl CliError {
 pub fn run(args: &[String]) -> Result<String> {
     install_signal_handlers();
 
+    if args.first().is_some_and(|arg| arg == "-v") {
+        return Err(Cli::command()
+            .error(
+                ErrorKind::UnknownArgument,
+                "Use -V for version or nfu <command> -v for verbose output.",
+            )
+            .into());
+    }
     let argv = std::iter::once("nfu").chain(args.iter().map(String::as_str));
     let cli = match Cli::try_parse_from(argv) {
         Ok(parsed) => parsed,

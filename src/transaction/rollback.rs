@@ -66,7 +66,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 ),
                 RollbackMode::Input(input_name) => {
                     let cur_lock = self.load_flake_lock(&repo.root().join("flake.lock"))?;
-                    let base_lock = FlakeLock::from_str(&baseline_flake_raw)?;
+                    let base_lock = FlakeLock::from_str(&baseline_flake_raw).map_err(|e| {
+                        TransactionError::Failure(format!("{baseline_ref}:flake.lock: {e}"))
+                    })?;
                     let restored = cur_lock.restore_input_from(&base_lock, input_name)?;
                     let restored_str = restored.to_pretty_string();
                     // If reverting the primary or secondary input, also restore nfu.lock for consistency.
@@ -154,7 +156,7 @@ fn latest_update_baseline(repo: &impl GitWorkspacePort, lock_file: &str) -> Resu
     let subject = repo.commit_subject("HEAD")?;
     if subject != UPDATE_INPUTS_COMMIT_MSG && subject != UPDATE_OVERRIDES_COMMIT_MSG {
         return Err(TransactionError::Failure(format!(
-            "no recent nfu update commit found to revert (HEAD subject: '{}')",
+            "no recent nfu update commit found to revert (HEAD subject: '{}'). Run nfu status or use nfu rollback --to-validated for recovery",
             subject
         )));
     }

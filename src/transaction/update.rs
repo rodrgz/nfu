@@ -110,11 +110,15 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         self.report_progress("Updating flake inputs in isolated worktree...");
         self.nix
             .flake_update(wt.path(), &opts.inputs)
-            .map_err(|e| self.map_nix_failure("update", &target.name, "nix flake update failed", e))?;
+            .map_err(|e| {
+                self.map_nix_failure("update", &target.name, "nix flake update failed", e)
+            })?;
 
         let cand_flake_path = wt.path().join("flake.lock");
         let cand_flake_lock_bytes = self.read_required(&cand_flake_path)?;
-        let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes)?;
+        let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes).map_err(|e| {
+            TransactionError::Failure(format!("{}: {e}", cand_flake_path.display()))
+        })?;
         let input_diffs = compute_input_diffs(&old_flake_lock, &cand_flake_lock);
 
         // Step 3: Reevaluate all overrides from scratch in the isolated worktree.

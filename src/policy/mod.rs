@@ -2,7 +2,7 @@
 
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
-    #[error("TOML parse error: {0}")]
+    #[error(transparent)]
     Toml(#[from] toml::de::Error),
 
     #[error("JSON parse error: {0}")]

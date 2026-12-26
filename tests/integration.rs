@@ -132,7 +132,8 @@ case "$sub" in
     shift || true
     case "$sub2" in
       show)
-        printf '{{"nixosConfigurations":{{"lambda":{{}}}}}}\n'
+        if [ -f "$STATE_DIR/show-error" ]; then exit 1; fi
+        printf '{{"nixosConfigurations":{{"lambda":{{}}}},"homeConfigurations":{{"home":{{}}}}}}\n'
         exit 0
         ;;
       update)
@@ -1291,7 +1292,77 @@ fn lock_paths_must_stay_inside_the_checkout() {
     fs::write(&toml, config.replace("nfu.lock", "./locks/nfu.lock")).unwrap();
     let out = h.run_nfu(&["status", "--json"]);
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(report.is_object());
+    assert_eq!(report["lockPresent"], false);
+}
+
+#[test]
+fn ambiguous_legacy_ref_requires_matching_target_history() {
+    let h = TestHarness::new("legacy-ref");
+    let toml = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&toml).unwrap();
+    fs::write(&toml, config.replace("targets.lambda", "targets.\"a/b\"")).unwrap();
+    h.git(&["commit", "-am", "test: configure target"]);
+    let out = h.run_nfu(&["retry"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reference = h.git(&["for-each-ref", "--format=%(refname)", "refs/nfu/validated"]);
+    let sha = h.git(&["rev-parse", reference.trim()]);
+    h.git(&["update-ref", "refs/nfu/validated/a_b", sha.trim()]);
+    h.git(&["update-ref", "-d", reference.trim()]);
+    assert!(h.run_nfu(&["rollback", "--to-validated"]).status.success());
+    fs::write(&toml, config.replace("targets.lambda", "targets.a_b")).unwrap();
+    let out = h.run_nfu(&["rollback", "--to-validated"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nfu retry"));
+}
+
+#[test]
+fn init_searches_other_sections_and_rejects_unknown_targets_before_writing() {
+    let h = TestHarness::new("preferred");
+    let original = h.read_nfu_lock();
+    let out = h.run_nfu(&["init", "--force", "--target", "bogus"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("lambda"));
+    assert_eq!(h.read_nfu_lock(), original);
+    assert!(h.git(&["status", "--porcelain"]).is_empty());
+    let out = h.run_nfu(&["init", "--force", "--target", "home", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["attr"], "homeConfigurations.home");
+    h.set_state("show-error", "1");
+    let out = h.run_nfu(&["init", "--force", "--target", "fallback", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        report["discoveryWarning"]
+            .as_str()
+            .unwrap()
+            .contains("nixosConfigurations.fallback")
+    );
+}
+
+#[test]
+fn diagnostics_identify_the_file_and_missing_lock() {
+    let h = TestHarness::new("diagnostics");
+    let toml = h.repo_dir.join("nfu.toml");
+    let original = fs::read_to_string(&toml).unwrap();
+    fs::write(&toml, original.replace("mode =", "modde =")).unwrap();
+    let out = h.run_nfu(&["status", "--json"]);
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        message.contains("nfu.toml") && message.contains("modde"),
+        "{message}"
+    );
+    fs::write(&toml, original).unwrap();
+    fs::write(h.repo_dir.join("nfu.lock"), "{").unwrap();
+    let out = h.run_nfu(&["status", "--json"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nfu.lock"));
+    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
+    let out = h.run_nfu(&["status", "--json"]);
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["lockPresent"], false);
 }
 
 #[test]
@@ -1319,25 +1390,19 @@ fn lock_symlink_in_head_is_rejected_even_with_a_regular_local_lock() {
 }
 
 #[test]
-fn ambiguous_legacy_ref_requires_matching_target_history() {
-    let h = TestHarness::new("legacy-ref");
-    let toml = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&toml).unwrap();
-    fs::write(&toml, config.replace("targets.lambda", "targets.\"a/b\"")).unwrap();
-    h.git(&["commit", "-am", "test: configure target"]);
-    let out = h.run_nfu(&["retry"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let reference = h.git(&["for-each-ref", "--format=%(refname)", "refs/nfu/validated"]);
-    let sha = h.git(&["rev-parse", reference.trim()]);
-    h.git(&["update-ref", "refs/nfu/validated/a_b", sha.trim()]);
-    h.git(&["update-ref", "-d", reference.trim()]);
-    assert!(h.run_nfu(&["rollback", "--to-validated"]).status.success());
-    fs::write(&toml, config.replace("targets.lambda", "targets.a_b")).unwrap();
-    let out = h.run_nfu(&["rollback", "--to-validated"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("nfu retry"));
+fn cli_help_and_json_keep_usage_errors_separate() {
+    let h = TestHarness::new("cli-help");
+    for (args, hint) in [
+        (vec!["--help"], "$FLAKE"),
+        (vec!["rollback", "--help"], "discards"),
+        (vec!["update", "--help"], "Repeat --input"),
+    ] {
+        let out = h.run_nfu(&args);
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains(hint));
+    }
+    let out = h.run_nfu(&["-v"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("-V"));
 }

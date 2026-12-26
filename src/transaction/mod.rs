@@ -138,6 +138,7 @@ pub(crate) struct RunReport {
 
 #[derive(Debug, Clone)]
 pub(crate) struct StatusReport {
+    pub(crate) lock_present: bool,
     pub(crate) target: String,
     pub(crate) validated_commit: Option<String>,
     pub(crate) last_successful_build: Option<String>,
@@ -148,6 +149,7 @@ pub(crate) struct StatusReport {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InitReport {
+    pub(crate) discovery_warning: Option<String>,
     pub(crate) created_toml: bool,
     pub(crate) created_lock: bool,
     #[serde(rename = "target")]
@@ -206,6 +208,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         };
 
         Ok(StatusReport {
+            lock_present: repo.file_exists(&lock_path),
             target: target.name.clone(),
             validated_commit,
             last_successful_build,
@@ -236,9 +239,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
     fn load_config(&self) -> Result<RepoConfig> {
         let path = self.repo.root().join("nfu.toml");
-        let raw = self.read_required(&path).map_err(|e| {
+        let raw = self.repo.read_file(&path)?.ok_or_else(|| {
             TransactionError::Failure(format!(
-                "{e} (run `nfu init` to initialize this repository)"
+                "nfu.toml missing in '{}'. Run nfu init there or change to the intended Git flake. The current Git flake takes precedence over $FLAKE.",
+                self.repo.root().display()
             ))
         })?;
         let config = RepoConfig::parse_toml(&raw)
@@ -258,12 +262,16 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     }
 
     fn load_flake_lock(&self, path: &Path) -> Result<FlakeLock> {
-        Ok(self.read_required(path)?.parse()?)
+        self.read_required(path)?
+            .parse::<FlakeLock>()
+            .map_err(|e| TransactionError::Failure(format!("{}: {e}", path.display())))
     }
 
     fn load_nfu_lock(&self, path: &Path) -> Result<NfuLock> {
         match self.repo.read_file(path)? {
-            Some(raw) => Ok(raw.parse()?),
+            Some(raw) => raw
+                .parse::<NfuLock>()
+                .map_err(|e| TransactionError::Failure(format!("{}: {e}", path.display()))),
             None => Ok(NfuLock::empty()),
         }
     }

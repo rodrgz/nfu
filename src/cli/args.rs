@@ -35,6 +35,7 @@ fn cli_styles() -> Styles {
     name = "nfu",
     version,
     about = "Nix Flake Updater (transactional updates with cache checks & per-package fallbacks)",
+    after_help = "The current Git flake takes precedence over $FLAKE. Use -V for version and <command> -v for verbose output where supported.\nUse --json for JSON on stdout on success. Errors go to stderr. Exit codes: 0 success, 1 execution error, 2 usage error.",
     styles = cli_styles()
 )]
 pub(super) struct Cli {
@@ -46,10 +47,10 @@ pub(super) struct Cli {
 pub(super) enum Commands {
     /// Scaffold nfu.toml and nfu.lock and print flake.nix integration snippet
     Init {
-        /// Target name to initialize
+        /// Search NixOS, Darwin and Home Manager outputs for this name before writing
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
-        /// Package discovery mode
+        /// Package discovery mode. Explicit starts with an empty [packages].include list
         #[arg(long, value_enum)]
         mode: Option<PackageModeArg>,
         /// Validate current HEAD as initial baseline
@@ -58,22 +59,22 @@ pub(super) enum Commands {
         /// Overwrite existing nfu.toml and nfu.lock
         #[arg(long)]
         force: bool,
-        /// Emit machine-readable JSON output
+        /// Write JSON to stdout on success. Errors go to stderr
         #[arg(long)]
         json: bool,
     },
-    /// Evaluate candidate lock and package fallbacks in an isolated worktree (read-only)
+    /// Preview candidate locks in an isolated worktree. Failures may save diagnostics
     Plan {
         /// Target name from nfu.toml
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
-        /// Limit update to specific flake input(s)
+        /// Repeat --input for each name. Omit to update all inputs
         #[arg(long = "input", value_name = "NAME")]
         inputs: Vec<String>,
         /// Stream live build/check output and detailed logs
         #[arg(short, long)]
         verbose: bool,
-        /// Emit machine-readable JSON output
+        /// Write JSON to stdout on success. Errors go to stderr. Disables live build output
         #[arg(long)]
         json: bool,
     },
@@ -82,16 +83,16 @@ pub(super) enum Commands {
         /// Target name from nfu.toml
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
-        /// Limit update to specific flake input(s)
+        /// Repeat --input for each name. Omit to update all inputs
         #[arg(long = "input", value_name = "NAME")]
         inputs: Vec<String>,
-        /// Update lockfiles in the working tree without committing or advancing validated ref
+        /// Write lockfiles without committing or advancing the validated ref. Keep the first baseline in memory
         #[arg(long)]
         no_commit: bool,
         /// Stream live build/check output and detailed logs
         #[arg(short, long)]
         verbose: bool,
-        /// Emit machine-readable JSON output
+        /// Write JSON to stdout on success. Errors go to stderr. Disables live build output
         #[arg(long)]
         json: bool,
     },
@@ -106,11 +107,11 @@ pub(super) enum Commands {
         /// Stream live build/check output and detailed logs
         #[arg(short, long)]
         verbose: bool,
-        /// Emit machine-readable JSON output
+        /// Write JSON to stdout on success. Errors go to stderr. Disables live build output
         #[arg(long)]
         json: bool,
     },
-    /// Display active overrides, last validated build, and failure diagnostics
+    /// Show active overrides, lock presence, last validated build and failure diagnostics
     Status {
         /// Target name from nfu.toml
         #[arg(long, value_name = "NAME")]
@@ -118,21 +119,21 @@ pub(super) enum Commands {
         /// Show detailed override reasons
         #[arg(short, long)]
         verbose: bool,
-        /// Emit machine-readable JSON output
+        /// Write JSON to stdout on success. Errors go to stderr
         #[arg(long)]
         json: bool,
     },
-    /// Revert flake.lock + nfu.lock together, revert one input, or show validated recovery
+    /// Revert locks (default --all discards local lock edits), revert one input, or show recovery
     Rollback {
         #[command(flatten)]
         mode: RollbackModeArgs,
         /// Target name from nfu.toml
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
-        /// Revert lockfiles in the working tree without creating a commit
+        /// Write reverted lockfiles in the working tree without creating a commit
         #[arg(long)]
         no_commit: bool,
-        /// Emit machine-readable JSON output
+        /// Write JSON to stdout on success. Errors go to stderr
         #[arg(long)]
         json: bool,
     },
@@ -141,7 +142,7 @@ pub(super) enum Commands {
 #[derive(Debug, Args)]
 #[group(required = false, multiple = false)]
 pub(super) struct RollbackModeArgs {
-    /// Revert flake.lock and nfu.lock together
+    /// Revert both locks (default). Discards uncommitted lock edits first
     #[arg(long)]
     all: bool,
     /// Revert a single flake input (or 'all')

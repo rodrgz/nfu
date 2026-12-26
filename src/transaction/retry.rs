@@ -40,7 +40,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let old_overrides = old_nfu_lock.effective_overrides(&target.name);
         let flake_lock_path = repo.root().join("flake.lock");
         let cand_flake_lock_bytes = self.read_required(&flake_lock_path)?;
-        let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes)?;
+        let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes).map_err(|e| {
+            TransactionError::Failure(format!("{}: {e}", flake_lock_path.display()))
+        })?;
 
         let head_flake_lock = repo
             .show_file_at(base_head, "flake.lock")?

@@ -25,6 +25,7 @@ pub(super) fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusJson<'a> {
+    lock_present: bool,
     target: &'a str,
     validated_commit: Option<&'a str>,
     last_successful_build: Option<&'a str>,
@@ -35,6 +36,7 @@ struct StatusJson<'a> {
 
 pub(super) fn format_status_json(r: &StatusReport) -> Result<String> {
     to_pretty_json(&StatusJson {
+        lock_present: r.lock_present,
         target: &r.target,
         validated_commit: r.validated_commit.as_deref(),
         last_successful_build: r.last_successful_build.as_deref(),
@@ -47,6 +49,11 @@ pub(super) fn format_status_json(r: &StatusReport) -> Result<String> {
 pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{BOLD}Target:{BOLD:#} {CYAN}{}{CYAN:#}", r.target);
+    if !r.lock_present {
+        out.push_str(
+            "Override lock missing. Check lock_file in nfu.toml or restore the file from Git.\n",
+        );
+    }
     let last_build = match (&r.last_successful_build, &r.validated_commit) {
         (Some(ts), Some(sha)) => {
             let date = ts.split('T').next().unwrap_or(ts);
@@ -194,6 +201,9 @@ pub(super) fn format_init_human(r: &InitReport) -> String {
         "  nfu.lock: {}",
         if r.created_lock { "created" } else { "kept" }
     );
+    if let Some(warning) = &r.discovery_warning {
+        let _ = writeln!(out, "Warning: {warning}");
+    }
     if let Some(sha) = &r.baseline_validated_sha {
         let _ = writeln!(out, "  baseline validated: {GREEN}{sha}{GREEN:#}");
     }

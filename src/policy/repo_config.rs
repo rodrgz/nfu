@@ -121,6 +121,7 @@ pub enum PackageMode {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PackagePolicyOverride {
     #[serde(default, alias = "allowLocalBuild")]
     pub allow_local_build: Option<bool>,
@@ -237,6 +238,7 @@ impl RawFallback {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawPackages {
     mode: Option<PackageMode>,
     include: Option<Vec<String>>,
@@ -266,6 +268,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawTomlTarget {
     #[serde(rename = "type")]
     target_type: TargetType,
@@ -276,6 +279,7 @@ struct RawTomlTarget {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawRepoConfig {
     version: Option<i64>,
     lock_file: Option<String>,
@@ -367,6 +371,11 @@ impl RepoConfig {
         })?;
         let mut targets = BTreeMap::new();
         for (name, target) in raw_targets {
+            if name.is_empty() {
+                return Err(PolicyError::Invalid(
+                    "nfu.toml: target names cannot be empty".into(),
+                ));
+            }
             targets.insert(
                 name.clone(),
                 TargetConfig {
