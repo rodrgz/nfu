@@ -79,6 +79,9 @@ impl EffectivePolicy {
 
         let mut fallback = base.fallback.clone();
         parsed.fallback.apply_to(&mut fallback);
+        // Module defaults must respect these opt-outs in nfu.toml.
+        fallback.enable &= base.fallback.enable;
+        fallback.allow_secondary &= base.fallback.allow_secondary;
 
         let mut packages = PackagesConfig::default();
         parsed.packages.apply_to(&mut packages);
@@ -144,9 +147,37 @@ mod tests {
     use crate::policy::{PackageMode, TargetType};
 
     #[test]
+    fn module_defaults_respect_toml_fallback_opt_outs() {
+        let mut base = RepoConfig::parse_toml(
+            r#"
+[fallback]
+enable = false
+allow_secondary = false
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+"#,
+        )
+        .unwrap();
+        let spec = serde_json::json!({
+            "inputs": { "secondary": "nixpkgs-stable" },
+            "fallback": { "enable": true, "allowSecondary": true }
+        });
+        let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
+        assert!(!policy.fallback.enable);
+
+        base.fallback.enable = true;
+        let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
+        assert!(policy.fallback.enable);
+        assert!(!policy.fallback.allow_secondary);
+    }
+
+    #[test]
     fn nix_spec_overrides_null_secondary_and_build_command() {
         let base = RepoConfig::parse_toml(
             r#"
+[inputs]
+secondary = "release"
 [targets.host]
 type = "nixos"
 attr = "nixosConfigurations.host"

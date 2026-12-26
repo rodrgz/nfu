@@ -41,7 +41,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 .cloned();
             (primary, secondary)
         } else {
-            ("nixpkgs".to_string(), Some("nixpkgs-stable".to_string()))
+            ("nixpkgs".to_string(), None)
         };
 
         // Detect target via `nix flake show --json` when available.
@@ -53,11 +53,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         } = detect_flake_target(self.nix, repo.root(), opts.target.as_deref())?;
         // Every section recognized by detect_flake_target supports auto discovery.
         let effective_mode = opts.mode.clone().unwrap_or(PackageMode::Auto);
-
-        let secondary_line = match &secondary_input {
-            Some(s) => format!("secondary = {}\n", toml::Value::String(s.clone())),
-            None => "# secondary = \"nixpkgs-stable\"\n".to_string(),
-        };
 
         let packages_block = match effective_mode {
         PackageMode::Auto => {
@@ -76,7 +71,8 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = {primary}
-{secondary_line}
+secondary = {secondary}
+
 [targets.{target}]
 type = "{ttype}"
 attr = {attr}
@@ -92,7 +88,7 @@ allow_last_known_good = true
 [packages]
 {packages_block}"#,
             primary = toml::Value::String(primary_input.clone()),
-            secondary_line = secondary_line,
+            secondary = toml::Value::String(secondary_input.clone().unwrap_or_default()),
             target = toml::Value::String(detected_target.clone()),
             ttype = detected_type.as_str(),
             attr = toml::Value::String(detected_attr.clone()),

@@ -585,6 +585,7 @@ in
     {
       condition =
         evalHomeModule.config.programs.nfu._internal.spec.enable == true
+        && evalHomeModule.config.programs.nfu._internal.spec.inputs.secondary == null
         && builtins.elem nfuPackage evalHomeModule.config.home.packages;
       message = "homeManagerModules.default must export _internal.spec and install nfu in home.packages";
     }

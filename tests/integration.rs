@@ -907,9 +907,11 @@ fn init_scaffolds_nfu_toml_and_nfu_lock() {
     assert!(toml.contains("secondary = \"nixpkgs-stable\""));
     assert!(toml.contains("mode = \"auto\""));
 
+    fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
     let out_exp = h.run_nfu(&["init", "--mode", "explicit", "--force"]);
     assert!(out_exp.status.success());
     let toml_exp = fs::read_to_string(h.repo_dir.join("nfu.toml")).unwrap();
+    assert!(toml_exp.contains(r#"secondary = """#));
     assert!(toml_exp.contains("mode = \"explicit\""));
     assert!(String::from_utf8_lossy(&out_exp.stdout).contains("include = []"));
 }

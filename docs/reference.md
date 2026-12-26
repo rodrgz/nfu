@@ -133,9 +133,9 @@ exclude = []
 - `build_command` accepts an executable shorthand or an argument list. `{target}` expands to the build installable. It applies to streamed builds with `-v`. `--json` disables streaming and uses the standard build command.
 - `checks` defaults to `true`. Set it to `false` under a target to skip `nix flake check` for that target. The final build still runs.
 - `packages.include` adds package names. `packages.exclude` filters auto discovery. A `[packages.policy."foo.bar"]` table can set `allow_local_build` and `check_attr`. Unknown keys fail parsing. Check the reported table and key when upgrading.
-- With the module enabled, the exported policy can override the TOML defaults. Keep target definitions and lock paths in `nfu.toml`.
+- With the module enabled, the exported policy can override the TOML defaults. Setting `fallback.enable = false` or `fallback.allow_secondary = false` in TOML takes precedence even when the module enables that option. Keep target definitions and lock paths in `nfu.toml`.
 
-Set `secondary = ""` in `[inputs]` to disable the secondary input. Its default is `nixpkgs-stable`. A hand-written file without `packages.mode` defaults to `explicit`. To manage a nested package and probe a different attribute, replace the packages table above with this example.
+Omitting `secondary` in `[inputs]` or setting it to `""` disables the secondary input. `nfu init` fills it in when it finds a separate root input named `secondary`, `nixpkgs-stable`, or `stable` in `flake.lock`. A hand-written file without `packages.mode` defaults to `explicit`. To manage a nested package and probe a different attribute, replace the packages table above with this example.
 
 ```toml
 [packages]

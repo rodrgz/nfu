@@ -79,7 +79,7 @@ in
 
       secondary = mkOption {
         type = types.nullOr types.str;
-        default = "nixpkgs-stable";
+        default = null;
         description = "Optional name of the secondary nixpkgs flake input used for fallback.";
       };
     };

@@ -82,7 +82,7 @@ impl Default for InputsConfig {
     fn default() -> Self {
         Self {
             primary: "nixpkgs".to_string(),
-            secondary: Some("nixpkgs-stable".to_string()),
+            secondary: None,
         }
     }
 }
@@ -460,6 +460,24 @@ pub(crate) fn expand_binary_shorthand(bin: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_and_empty_secondary_disable_the_input() {
+        for secondary in ["", r#"secondary = """#, r#"# secondary = "nixpkgs-stable""#] {
+            let source = format!(
+                r#"[inputs]
+{secondary}
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+"#
+            );
+            assert_eq!(
+                RepoConfig::parse_toml(&source).unwrap().inputs.secondary,
+                None
+            );
+        }
+    }
 
     #[test]
     fn parses_nfu_toml_structure() {
