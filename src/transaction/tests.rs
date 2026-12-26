@@ -20,7 +20,7 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
-stable = "nixpkgs-stable"
+secondary = "nixpkgs-stable"
 
 [targets.lambda]
 type = "nixos"
@@ -30,7 +30,7 @@ checks = true
 [fallback]
 enable = true
 prefer_binary_cache = true
-allow_stable = true
+allow_secondary = true
 allow_last_known_good = true
 remote_cache_check = false
 
@@ -246,6 +246,7 @@ impl HistoryLedgerPort for EmptyHistory {
 
     fn last_working_primary(
         &self,
+        _: &str,
         _: &str,
         _: &str,
     ) -> std::result::Result<Option<LastKnownGood>, HistoryError> {
@@ -627,7 +628,6 @@ fn update_no_commit_uses_in_memory_baseline_without_persisting_ref_or_history() 
         files: Some(&repo.files),
         updated_flake_lock: Some(FLAKE_LOCK.to_string()),
         dry_runs: queue([
-            cache_miss(),
             cache_miss(),
             cache_miss(),
             Ok(DryRunPlan::default()),

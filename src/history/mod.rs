@@ -57,7 +57,12 @@ pub struct LastKnownGood {
 /// Port used by the transaction core to read and append approved builds.
 pub trait HistoryLedgerPort {
     fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()>;
-    fn last_working_primary(&self, target: &str, package: &str) -> Result<Option<LastKnownGood>>;
+    fn last_working_primary(
+        &self,
+        target: &str,
+        primary: &str,
+        package: &str,
+    ) -> Result<Option<LastKnownGood>>;
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>>;
 }
 

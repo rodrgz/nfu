@@ -69,9 +69,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     let base_lock = FlakeLock::from_str(&baseline_flake_raw)?;
                     let restored = cur_lock.restore_input_from(&base_lock, input_name)?;
                     let restored_str = restored.to_pretty_string();
-                    // If reverting the primary or stable nixpkgs input, also restore nfu.lock for consistency.
+                    // If reverting the primary or secondary input, also restore nfu.lock for consistency.
                     let affects_overrides = input_name == &config.inputs.primary
-                        || config.inputs.stable.as_deref() == Some(input_name.as_str());
+                        || config.inputs.secondary.as_deref() == Some(input_name.as_str());
                     (
                         Some(restored_str),
                         affects_overrides.then_some(baseline_nfu_raw),

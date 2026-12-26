@@ -75,14 +75,14 @@ impl TargetType {
 #[derive(Debug, Clone)]
 pub struct InputsConfig {
     pub primary: String,
-    pub stable: Option<String>,
+    pub secondary: Option<String>,
 }
 
 impl Default for InputsConfig {
     fn default() -> Self {
         Self {
             primary: "nixpkgs".to_string(),
-            stable: Some("nixpkgs-stable".to_string()),
+            secondary: Some("nixpkgs-stable".to_string()),
         }
     }
 }
@@ -91,7 +91,8 @@ impl Default for InputsConfig {
 pub struct FallbackConfig {
     pub enable: bool,
     pub prefer_binary_cache: bool,
-    pub allow_stable: bool,
+    pub prefer_secondary_over_last_known_good: bool,
+    pub allow_secondary: bool,
     pub allow_last_known_good: bool,
     pub remote_cache_check: bool,
     pub remote_caches: Vec<String>,
@@ -102,7 +103,8 @@ impl Default for FallbackConfig {
         Self {
             enable: true,
             prefer_binary_cache: true,
-            allow_stable: true,
+            prefer_secondary_over_last_known_good: false,
+            allow_secondary: true,
             allow_last_known_good: true,
             remote_cache_check: false,
             remote_caches: Vec::new(),
@@ -184,18 +186,22 @@ impl RawBuildCommand {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawTomlInputs {
     primary: Option<String>,
-    stable: Option<String>,
+    secondary: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawFallback {
     enable: Option<bool>,
     #[serde(alias = "preferBinaryCache")]
     prefer_binary_cache: Option<bool>,
-    #[serde(alias = "allowStable")]
-    allow_stable: Option<bool>,
+    #[serde(alias = "preferSecondaryOverLastKnownGood")]
+    prefer_secondary_over_last_known_good: Option<bool>,
+    #[serde(alias = "allowSecondary")]
+    allow_secondary: Option<bool>,
     #[serde(alias = "allowLastKnownGood")]
     allow_last_known_good: Option<bool>,
     #[serde(alias = "remoteCacheCheck")]
@@ -212,8 +218,11 @@ impl RawFallback {
         if let Some(value) = self.prefer_binary_cache {
             target.prefer_binary_cache = value;
         }
-        if let Some(value) = self.allow_stable {
-            target.allow_stable = value;
+        if let Some(value) = self.prefer_secondary_over_last_known_good {
+            target.prefer_secondary_over_last_known_good = value;
+        }
+        if let Some(value) = self.allow_secondary {
+            target.allow_secondary = value;
         }
         if let Some(value) = self.allow_last_known_good {
             target.allow_last_known_good = value;
@@ -301,11 +310,11 @@ impl RepoConfig {
         if let Some(primary) = parsed.inputs.primary {
             inputs.primary = primary;
         }
-        if let Some(stable) = parsed.inputs.stable {
-            inputs.stable = if stable.is_empty() {
+        if let Some(secondary) = parsed.inputs.secondary {
+            inputs.secondary = if secondary.is_empty() {
                 None
             } else {
-                Some(stable)
+                Some(secondary)
             };
         }
 
@@ -408,12 +417,12 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
-stable = "nixpkgs-stable"
+secondary = "nixpkgs-stable"
 
 [fallback]
 enable = false
 prefer_binary_cache = false
-allow_stable = false
+allow_secondary = false
 allow_last_known_good = false
 remote_cache_check = true
 remote_caches = ["https://cache.nixos.org"]
@@ -438,7 +447,7 @@ allow_local_build = true
         );
         assert!(!config.fallback.enable);
         assert!(!config.fallback.prefer_binary_cache);
-        assert!(!config.fallback.allow_stable);
+        assert!(!config.fallback.allow_secondary);
         assert!(!config.fallback.allow_last_known_good);
         assert!(config.fallback.remote_cache_check);
         assert_eq!(

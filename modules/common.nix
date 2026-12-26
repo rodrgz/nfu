@@ -77,10 +77,10 @@ in
         description = "Name of the primary nixpkgs flake input.";
       };
 
-      stable = mkOption {
+      secondary = mkOption {
         type = types.nullOr types.str;
         default = "nixpkgs-stable";
-        description = "Optional name of the stable nixpkgs flake input used as first fallback.";
+        description = "Optional name of the secondary nixpkgs flake input used for fallback.";
       };
     };
 
@@ -97,10 +97,16 @@ in
         description = "Query binary caches before allowing local builds on managed packages.";
       };
 
-      allowStable = mkOption {
+      preferSecondaryOverLastKnownGood = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Try the secondary input before the last validated primary revision when both are enabled.";
+      };
+
+      allowSecondary = mkOption {
         type = types.bool;
         default = true;
-        description = "Allow falling back to the configured stable nixpkgs input.";
+        description = "Allow falling back to the configured secondary nixpkgs input.";
       };
 
       allowLastKnownGood = mkOption {
@@ -183,13 +189,14 @@ in
         enable = cfg.enable;
         buildCommand = cfg.buildCommand;
         inputs = {
-          inherit (cfg.inputs) primary stable;
+          inherit (cfg.inputs) primary secondary;
         };
         fallback = {
           inherit (cfg.fallback)
             enable
             preferBinaryCache
-            allowStable
+            preferSecondaryOverLastKnownGood
+            allowSecondary
             allowLastKnownGood
             remoteCacheCheck
             remoteCaches

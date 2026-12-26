@@ -54,13 +54,7 @@ impl OverrideSource {
 
     pub fn short_label(&self) -> &str {
         match self {
-            Self::Input { input } => {
-                if input == "nixpkgs-stable" {
-                    "stable"
-                } else {
-                    input.as_str()
-                }
-            }
+            Self::Input { input } => input,
             Self::LastKnownGood { .. } => "last-known-good",
         }
     }

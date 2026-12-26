@@ -193,6 +193,7 @@ impl HistoryLedgerPort for TestHistory {
         &self,
         _: &str,
         _: &str,
+        _: &str,
     ) -> Result<Option<LastKnownGood>, HistoryError> {
         self.lookups.set(self.lookups.get() + 1);
         Ok(Some(LastKnownGood {
@@ -224,7 +225,7 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
-stable = "nixpkgs-stable"
+secondary = "nixpkgs-stable"
 
 [targets.lambda]
 type = "nixos"
@@ -234,7 +235,7 @@ checks = true
 [fallback]
 enable = true
 prefer_binary_cache = true
-allow_stable = true
+allow_secondary = true
 allow_last_known_good = true
 remote_cache_check = {remote_cache_check}
 
@@ -264,7 +265,15 @@ fn evaluate(
     remote: bool,
     writes: &mut Vec<NfuLock>,
 ) -> Result<CandidateEvalResult, EvalDiag> {
-    let config = config(remote);
+    evaluate_with_config(nix, history, config(remote), writes)
+}
+
+fn evaluate_with_config(
+    nix: &TestNix,
+    history: &TestHistory,
+    config: RepoConfig,
+    writes: &mut Vec<NfuLock>,
+) -> Result<CandidateEvalResult, EvalDiag> {
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let writes = RefCell::new(writes);
     evaluate_candidate_in_worktree(EvaluationContext {
@@ -303,29 +312,71 @@ fn primary_passes_without_overrides() {
 }
 
 #[test]
-fn primary_cache_miss_falls_back_to_stable_then_lkg() {
-    let nix = TestNix {
-        dry_runs: RefCell::new(VecDeque::from([
-            cache_miss(),
-            cache_miss(),
-            cache_miss(),
-            Ok(DryRunPlan::default()),
-        ])),
-        ..Default::default()
-    };
-    let history = TestHistory::default();
-    let mut writes = Vec::new();
-    let result = evaluate(&nix, &history, false, &mut writes).unwrap();
-    assert!(matches!(
-        writes[2].global_overrides()["firefox"].source,
-        OverrideSource::Input { .. }
-    ));
-    assert!(matches!(
-        result.selected_overrides["firefox"].source,
-        OverrideSource::LastKnownGood { .. }
-    ));
-    assert_eq!(history.lookups.get(), 1);
-    assert!(nix.dry_runs.borrow().is_empty());
+fn fallback_priority_controls_probe_order() {
+    for prefer_secondary_over_last_known_good in [false, true] {
+        for first_fails in [false, true] {
+            let mut cfg = config(false);
+            assert!(!cfg.fallback.prefer_secondary_over_last_known_good);
+            cfg.fallback.prefer_secondary_over_last_known_good =
+                prefer_secondary_over_last_known_good;
+            let nix = TestNix::default();
+            nix.dry_runs
+                .borrow_mut()
+                .extend([cache_miss(), cache_miss()]);
+            if first_fails {
+                nix.dry_runs.borrow_mut().push_back(cache_miss());
+            }
+            nix.dry_runs
+                .borrow_mut()
+                .push_back(Ok(DryRunPlan::default()));
+            let history = TestHistory::default();
+            let mut writes = Vec::new();
+            let result = evaluate_with_config(&nix, &history, cfg, &mut writes).unwrap();
+            assert_eq!(
+                matches!(
+                    writes[2].global_overrides()["firefox"].source,
+                    OverrideSource::Input { .. }
+                ),
+                prefer_secondary_over_last_known_good
+            );
+            assert_eq!(
+                matches!(
+                    result.selected_overrides["firefox"].source,
+                    OverrideSource::Input { .. }
+                ),
+                prefer_secondary_over_last_known_good != first_fails
+            );
+            assert_eq!(
+                history.lookups.get(),
+                usize::from(!prefer_secondary_over_last_known_good || first_fails)
+            );
+            assert!(nix.dry_runs.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+fn disabled_fallback_is_skipped() {
+    for allow_secondary in [false, true] {
+        let mut cfg = config(false);
+        cfg.fallback.allow_secondary = allow_secondary;
+        cfg.fallback.allow_last_known_good = !allow_secondary;
+        cfg.fallback.prefer_secondary_over_last_known_good = !allow_secondary;
+        let nix = TestNix::default();
+        nix.dry_runs
+            .borrow_mut()
+            .extend([cache_miss(), cache_miss(), Ok(DryRunPlan::default())]);
+        let history = TestHistory::default();
+        let result = evaluate_with_config(&nix, &history, cfg, &mut Vec::new()).unwrap();
+        assert_eq!(
+            matches!(
+                result.selected_overrides["firefox"].source,
+                OverrideSource::Input { .. }
+            ),
+            allow_secondary
+        );
+        assert_eq!(history.lookups.get(), usize::from(!allow_secondary));
+    }
 }
 
 #[test]
@@ -401,14 +452,15 @@ fn remote_cache_check_triggers_fallback_on_missing_closure() {
         ..Default::default()
     };
     let result = evaluate(&nix, &TestHistory::default(), true, &mut Vec::new()).unwrap();
-    assert!(
-        matches!(&result.selected_overrides["firefox"].source, OverrideSource::Input { input } if input == "nixpkgs-stable")
-    );
+    assert!(matches!(
+        &result.selected_overrides["firefox"].source,
+        OverrideSource::LastKnownGood { .. }
+    ));
     assert!(nix.remote.borrow().is_empty());
 }
 
 #[test]
-fn planned_local_build_recorded_when_resolved_via_stable() {
+fn planned_local_build_recorded_when_resolved_via_secondary() {
     let nix = TestNix {
         packages: Some(vec![ManagedPackage {
             eval_ok: false,
@@ -418,17 +470,20 @@ fn planned_local_build_recorded_when_resolved_via_stable() {
         ..Default::default()
     };
     let history = TestHistory::default();
-    let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
-    assert!(
-        matches!(&result.selected_overrides["firefox"].source, OverrideSource::Input { input } if input == "nixpkgs-stable")
-    );
+    let mut cfg = config(false);
+    cfg.fallback.prefer_secondary_over_last_known_good = true;
+    let result = evaluate_with_config(&nix, &history, cfg, &mut Vec::new()).unwrap();
+    assert!(matches!(
+        &result.selected_overrides["firefox"].source,
+        OverrideSource::Input { .. }
+    ));
     assert_eq!(result.planned_local_builds, ["firefox"]);
     assert_eq!(history.lookups.get(), 0);
     assert!(nix.dry_runs.borrow().is_empty());
 }
 
 #[test]
-fn planned_local_build_recorded_when_resolved_via_lkg() {
+fn failed_history_probe_can_plan_a_secondary_build() {
     let nix = TestNix {
         packages: Some(vec![ManagedPackage {
             eval_ok: false,
@@ -444,7 +499,7 @@ fn planned_local_build_recorded_when_resolved_via_lkg() {
     let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
     assert!(matches!(
         result.selected_overrides["firefox"].source,
-        OverrideSource::LastKnownGood { .. }
+        OverrideSource::Input { .. }
     ));
     assert_eq!(result.planned_local_builds, ["firefox"]);
     assert_eq!(history.lookups.get(), 1);
@@ -452,7 +507,7 @@ fn planned_local_build_recorded_when_resolved_via_lkg() {
 }
 
 #[test]
-fn batch_eval_failure_isolates_broken_package_to_stable() {
+fn batch_eval_failure_isolates_broken_package_to_last_known_good() {
     let nix = TestNix {
         packages: Some(vec![
             named_package("hello", false),
@@ -470,12 +525,13 @@ fn batch_eval_failure_isolates_broken_package_to_stable() {
     let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
     assert_eq!(result.selected_overrides.len(), 1);
     assert!(!result.selected_overrides.contains_key("hello"));
-    assert!(
-        matches!(&result.selected_overrides["qutebrowser"].source, OverrideSource::Input { input } if input == "nixpkgs-stable")
-    );
+    assert!(matches!(
+        &result.selected_overrides["qutebrowser"].source,
+        OverrideSource::LastKnownGood { .. }
+    ));
     assert_eq!(nix.preflight_calls.get(), 2);
     assert_eq!(nix.dry_run_calls.get(), 4);
-    assert_eq!(history.lookups.get(), 0);
+    assert_eq!(history.lookups.get(), 1);
     assert!(nix.dry_runs.borrow().is_empty());
 }
 

@@ -35,12 +35,12 @@
               lockFile = ./nfu.lock;
               inputs = {
                 primary = "nixpkgs";
-                stable = "nixpkgs-stable";
+                secondary = "nixpkgs-stable";
               };
               fallback = {
                 enable = true;
                 preferBinaryCache = true;
-                allowStable = true;
+                allowSecondary = true;
                 allowLastKnownGood = true;
               };
               packages = {

@@ -13,7 +13,7 @@ use super::{
 #[derive(Default)]
 struct HistoryIndex {
     latest_by_target: HashMap<String, ApprovedBuildRecord>,
-    primary_by_target_package: HashMap<String, HashMap<String, LastKnownGood>>,
+    primary_by_target_input_package: HashMap<(String, String), HashMap<String, LastKnownGood>>,
 }
 
 impl HistoryIndex {
@@ -30,8 +30,8 @@ impl HistoryIndex {
             .insert(record.target.clone(), record.clone());
         for (package, entry) in &record.packages {
             if entry.source == PackageSource::Primary {
-                self.primary_by_target_package
-                    .entry(record.target.clone())
+                self.primary_by_target_input_package
+                    .entry((record.target.clone(), record.primary_input.clone()))
                     .or_default()
                     .insert(
                         package.clone(),
@@ -122,15 +122,20 @@ impl HistoryLedgerPort for JsonlHistoryStore {
         Ok(())
     }
 
-    fn last_working_primary(&self, target: &str, package: &str) -> Result<Option<LastKnownGood>> {
+    fn last_working_primary(
+        &self,
+        target: &str,
+        primary: &str,
+        package: &str,
+    ) -> Result<Option<LastKnownGood>> {
         self.ensure_loaded()?;
         Ok(self
             .index
             .borrow()
             .as_ref()
             .expect("history index loaded")
-            .primary_by_target_package
-            .get(target)
+            .primary_by_target_input_package
+            .get(&(target.to_owned(), primary.to_owned()))
             .and_then(|packages| packages.get(package))
             .cloned())
     }
@@ -203,9 +208,15 @@ mod tests {
             .expect("append");
         assert!(
             store
-                .last_working_primary("lambda", "hello")
+                .last_working_primary("lambda", "nixpkgs", "hello")
                 .expect("indexed lookup")
                 .is_some()
+        );
+        assert!(
+            store
+                .last_working_primary("lambda", "release", "hello")
+                .expect("different primary input")
+                .is_none()
         );
     }
 
@@ -221,7 +232,7 @@ mod tests {
         store.append(&fallback).expect("append fallback");
 
         let lkg = store
-            .last_working_primary("lambda", "hello")
+            .last_working_primary("lambda", "nixpkgs", "hello")
             .expect("indexed lookup")
             .expect("primary record");
         assert_eq!(lkg.approved_commit, "primary-commit");
@@ -254,7 +265,10 @@ mod tests {
 
         for (content, expected_line) in [
             (format!("{valid_line}\n{{not-json\n"), "line 2"),
-            (r#"{"schemaVersion":1,"target":"lambda"}"#.to_string(), "line 1"),
+            (
+                r#"{"schemaVersion":1,"target":"lambda"}"#.to_string(),
+                "line 1",
+            ),
         ] {
             let temp = tempfile::tempdir().expect("tempdir");
             let store = JsonlHistoryStore::new(temp.path());

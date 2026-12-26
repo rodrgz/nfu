@@ -157,7 +157,7 @@ pub(crate) struct InitReport {
     #[serde(rename = "attr")]
     pub(crate) detected_attr: String,
     pub(crate) primary_input: String,
-    pub(crate) stable_input: Option<String>,
+    pub(crate) secondary_input: Option<String>,
     pub(crate) baseline_validated_sha: Option<String>,
     #[serde(skip)]
     pub(crate) snippet: String,

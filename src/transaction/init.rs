@@ -14,8 +14,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             )));
         }
 
-        // Detect primary/stable inputs from flake.lock if present.
-        let (primary_input, stable_input) = if repo.file_exists(&repo.root().join("flake.lock")) {
+        // Detect primary/secondary inputs from flake.lock if present.
+        let (primary_input, secondary_input) = if repo.file_exists(&repo.root().join("flake.lock"))
+        {
             let fl = self.load_flake_lock(&repo.root().join("flake.lock"))?;
             let names = fl.root_input_names();
             let primary = if names.iter().any(|n| n == "nixpkgs") {
@@ -27,11 +28,14 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     .cloned()
                     .unwrap_or_else(|| "nixpkgs".to_string())
             };
-            let stable = names
+            let secondary = names
                 .iter()
-                .find(|n| *n == "nixpkgs-stable" || *n == "stable")
+                .find(|n| {
+                    n.as_str() != primary
+                        && matches!(n.as_str(), "secondary" | "nixpkgs-stable" | "stable")
+                })
                 .cloned();
-            (primary, stable)
+            (primary, secondary)
         } else {
             ("nixpkgs".to_string(), Some("nixpkgs-stable".to_string()))
         };
@@ -55,9 +59,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         ));
         }
 
-        let stable_line = match &stable_input {
-            Some(s) => format!("stable = \"{}\"\n", s),
-            None => "# stable = \"nixpkgs-stable\"\n".to_string(),
+        let secondary_line = match &secondary_input {
+            Some(s) => format!("secondary = \"{}\"\n", s),
+            None => "# secondary = \"nixpkgs-stable\"\n".to_string(),
         };
 
         let packages_block = match effective_mode {
@@ -77,7 +81,7 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = "{primary}"
-{stable_line}
+{secondary_line}
 [targets."{target}"]
 type = "{ttype}"
 attr = "{attr}"
@@ -86,13 +90,14 @@ checks = true
 [fallback]
 enable = true
 prefer_binary_cache = true
-allow_stable = true
+prefer_secondary_over_last_known_good = false
+allow_secondary = true
 allow_last_known_good = true
 
 [packages]
 {packages_block}"#,
             primary = primary_input,
-            stable_line = stable_line,
+            secondary_line = secondary_line,
             target = detected_target,
             ttype = detected_type.as_str(),
             attr = detected_attr.replace('"', "\\\""),
@@ -169,7 +174,7 @@ nfu = inputs.nfu.lib.mkOverlay {{
             detected_type,
             detected_attr,
             primary_input,
-            stable_input,
+            secondary_input,
             baseline_validated_sha,
             snippet,
         })

@@ -59,16 +59,20 @@ pub(crate) fn evaluate_candidate_in_worktree(
             )
         })?;
 
-    let policy =
-        resolve_effective_policy(context.nix, context.worktree, context.config, context.target)
-            .map_err(|e| {
-                EvalDiag::from_nix(
-                    e,
-                    "network error reading policy",
-                    "local module error reading programs.nfu policy",
-                    EvalFailureKind::LocalModule,
-                )
-            })?;
+    let policy = resolve_effective_policy(
+        context.nix,
+        context.worktree,
+        context.config,
+        context.target,
+    )
+    .map_err(|e| {
+        EvalDiag::from_nix(
+            e,
+            "network error reading policy",
+            "local module error reading programs.nfu policy",
+            EvalFailureKind::LocalModule,
+        )
+    })?;
 
     context.observer.emit(RunEvent::Status(&format!(
         "Discovering managed packages for '{}'...",
@@ -210,7 +214,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
     let force_individual_probe =
         batch_failed_eval || (has_non_trivial_builds && !any_direct_drv_match);
 
-    // 6. Per-package 4-step selection waterfall.
+    // 6. Per-package selection.
     let mut selected_overrides: BTreeMap<String, OverrideEntry> = BTreeMap::new();
     let mut planned_local_builds: Vec<String> = Vec::new();
     let probe = ProbeContext {
@@ -231,7 +235,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         (context.write_lock)(&lock)
     };
 
-    for pkg in &packages {
+    'packages: for pkg in &packages {
         check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Interrupted))?;
 
         let inst = context
@@ -296,27 +300,63 @@ pub(crate) fn evaluate_candidate_in_worktree(
             }
         };
 
-        // Fallback Step 3: Stable input
-        let mut stable_detail_opt: Option<String> = None;
-        if policy.fallback.allow_stable
-            && let Some(stable_input) = &policy.inputs.stable
-        {
+        let fallback = &policy.fallback;
+        let mut details = vec![primary_detail];
+        for use_secondary in [
+            fallback.prefer_secondary_over_last_known_good,
+            !fallback.prefer_secondary_over_last_known_good,
+        ] {
+            let (source, label) = if use_secondary {
+                let Some(input) = policy
+                    .inputs
+                    .secondary
+                    .as_ref()
+                    .filter(|_| fallback.allow_secondary)
+                else {
+                    continue;
+                };
+                (
+                    OverrideSource::Input {
+                        input: input.clone(),
+                    },
+                    input.clone(),
+                )
+            } else {
+                if !fallback.allow_last_known_good {
+                    continue;
+                }
+                let Some(record) = context
+                    .history
+                    .last_working_primary(&context.target.name, &policy.inputs.primary, &pkg.attr)
+                    .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?
+                else {
+                    details
+                        .push("no validated last-known-good primary revision is available".into());
+                    continue;
+                };
+                let label = format!("last-known-good ({})", record.locked.short_rev());
+                (
+                    OverrideSource::LastKnownGood {
+                        locked: record.locked,
+                        approved_commit: Some(record.approved_commit),
+                    },
+                    label,
+                )
+            };
+
             let probe_entry = OverrideEntry {
-                source: OverrideSource::Input {
-                    input: stable_input.clone(),
-                },
+                source,
                 reason: primary_reason.clone(),
-                detail: primary_detail.clone(),
+                detail: details.join("; "),
                 candidate_nixpkgs_rev: candidate_primary_rev.clone(),
             };
             write_probe_override(Some((pkg.attr.clone(), probe_entry.clone())))?;
-
-            match probe.probe_package_candidate(&inst, pkg, stable_input)? {
+            match probe.probe_package_candidate(&inst, pkg, &label)? {
                 outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
                     if context.verbose {
                         context.observer.emit(RunEvent::Verbose(&format!(
                             "  -> '{}' resolved via {}",
-                            pkg.attr, stable_input
+                            pkg.attr, label
                         )));
                     }
                     record_selected_package(
@@ -326,91 +366,23 @@ pub(crate) fn evaluate_candidate_in_worktree(
                         &mut selected_overrides,
                         &mut planned_local_builds,
                     );
-                    continue;
+                    continue 'packages;
                 }
                 ProbeOutcome::Failed { detail, log, .. } => {
                     if context.verbose {
                         context.observer.emit(RunEvent::Verbose(&format!(
                             "  -> '{}' failed on {}: {}",
-                            pkg.attr, stable_input, detail
+                            pkg.attr, label, detail
                         )));
                     }
-                    stable_detail_opt = Some(detail);
+                    details.push(detail);
                     failure_log.push_str(&log);
                 }
             }
         }
 
-        // Fallback Step 4: Last-known-good primary nixpkgs revision for this specific package
-        if policy.fallback.allow_last_known_good {
-            let lkg = context
-                .history
-                .last_working_primary(&context.target.name, &pkg.attr)
-                .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
-
-            if let Some(lkg_rec) = lkg {
-                let combined_detail = match &stable_detail_opt {
-                    Some(sd) => format!("{}; {}", primary_detail, sd),
-                    None => primary_detail.clone(),
-                };
-                let probe_entry = OverrideEntry {
-                    source: OverrideSource::LastKnownGood {
-                        locked: lkg_rec.locked.clone(),
-                        approved_commit: Some(lkg_rec.approved_commit.clone()),
-                    },
-                    reason: primary_reason.clone(),
-                    detail: combined_detail,
-                    candidate_nixpkgs_rev: candidate_primary_rev.clone(),
-                };
-                write_probe_override(Some((pkg.attr.clone(), probe_entry.clone())))?;
-
-                match probe.probe_package_candidate(
-                    &inst,
-                    pkg,
-                    &format!("last-known-good ({})", lkg_rec.locked.short_rev()),
-                )? {
-                    outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
-                        if context.verbose {
-                            context.observer.emit(RunEvent::Verbose(&format!(
-                                "  -> '{}' resolved via last-known-good ({})",
-                                pkg.attr,
-                                lkg_rec.locked.short_rev()
-                            )));
-                        }
-                        record_selected_package(
-                            &pkg.attr,
-                            &outcome,
-                            Some(probe_entry),
-                            &mut selected_overrides,
-                            &mut planned_local_builds,
-                        );
-                        continue;
-                    }
-                    ProbeOutcome::Failed { detail, log, .. } => {
-                        failure_log.push_str(&log);
-                        return Err(EvalDiag {
-                            headline: format!(
-                                "package '{}' failed across all sources (primary, stable, and last-known-good {}): {}",
-                                pkg.attr,
-                                lkg_rec.locked.short_rev(),
-                                detail
-                            ),
-                            log: failure_log,
-                            kind: EvalFailureKind::Other,
-                        });
-                    }
-                }
-            }
-        }
-
-        let stable_note = stable_detail_opt
-            .map(|d| format!("; {}", d))
-            .unwrap_or_default();
         return Err(EvalDiag {
-            headline: format!(
-                "package '{}' failed ({}{}) and no validated last-known-good primary revision is available",
-                pkg.attr, primary_detail, stable_note
-            ),
+            headline: format!("package '{}' failed ({})", pkg.attr, details.join("; ")),
             log: failure_log,
             kind: EvalFailureKind::Other,
         });
@@ -440,7 +412,9 @@ fn record_selected_package(
     planned_local_builds: &mut Vec<String>,
 ) {
     if matches!(outcome, ProbeOutcome::PlannedLocalBuild)
-        && !planned_local_builds.iter().any(|attr| attr.as_str() == pkg_attr)
+        && !planned_local_builds
+            .iter()
+            .any(|attr| attr.as_str() == pkg_attr)
     {
         planned_local_builds.push(pkg_attr.to_string());
     }

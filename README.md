@@ -2,7 +2,9 @@
 
 **Transactional Nix flake updates with binary-cache checks, per-package fallbacks, and automatic override cleanup.**
 
-Every update starts from the original package in your primary `nixpkgs` channel inside an isolated `git worktree`. If an independent application fails evaluation, misses the binary cache (when local builds are not permitted), or fails to build, `nfu` automatically tries `nixpkgs-stable` and then the last validated primary `nixpkgs` revision for that specific package. As soon as the primary package works again on a future update, `nfu` removes the override automatically.
+Every update starts from the original package in your primary `nixpkgs` channel inside an isolated `git worktree`. If an independent application fails evaluation, misses the binary cache (when local builds are not permitted), or fails to build, `nfu` tries the last validated primary `nixpkgs` revision for that package first, then the secondary input (default `nixpkgs-stable`). As soon as the primary package works again on a future update, `nfu` removes the override automatically.
+
+To try the secondary input before the last known good revision, set `prefer_secondary_over_last_known_good = true` under `[fallback]` in `nfu.toml` or `programs.nfu.fallback.preferSecondaryOverLastKnownGood = true;` in Nix. The primary input always comes first. Disabled or unavailable fallbacks are skipped.
 
 Your running system is never activated automatically, and `nfu.lock` records exact revisions and `narHash`es so anyone cloning your repository can run a plain `nix build` or `nixos-rebuild` without installing `nfu`.
 
@@ -27,6 +29,19 @@ You can also pass flags if you have multiple hosts or prefer an explicit package
 ```bash
 nix run github:rodrgz/nfu -- init --target myhost --mode explicit
 ```
+
+Assign the roles using the input names in your flake. For example, to try `rolling`, then `release`, then the last validated revision of `rolling`, use:
+
+```toml
+[inputs]
+primary = "rolling"
+secondary = "release"
+
+[fallback]
+prefer_secondary_over_last_known_good = true
+```
+
+Swap the two names to make `release` the primary. In the Nix module, use `programs.nfu.inputs.primary` and `programs.nfu.inputs.secondary`. Replace the former `stable` and `allow_stable` settings with `secondary` and `allow_secondary` (Nix: `allowSecondary`).
 
 ### 2. Wire `nfu` into `flake.nix`
 
@@ -77,13 +92,14 @@ Then configure `programs.nfu`:
 
     inputs = {
       primary = "nixpkgs";
-      stable = "nixpkgs-stable";
+      secondary = "nixpkgs-stable";
     };
 
     fallback = {
       enable = true;
       preferBinaryCache = true;
-      allowStable = true;
+      preferSecondaryOverLastKnownGood = false;
+      allowSecondary = true;
       allowLastKnownGood = true;
       # Optional: require transitive closure on remote caches (defaults to Nix's configured substituters)
       # remoteCacheCheck = true;
@@ -175,7 +191,7 @@ Anyone cloning `nix-config` can run a standard `nix build` or `nixos-rebuild` di
 ## Guarantees
 
 1. **Zero-trust reevaluation**: `nfu.lock` overrides are rebuilt from scratch on every run; past failures never renew an override.
-2. **Per-package history**: validated builds are stored in `refs/nfu/validated/<target>` and `.git/nfu/history.jsonl`. A build that passed using `stable` never overwrites an earlier primary `nixpkgs` revision for that package.
+2. **Per-package history**: validated builds are stored in `refs/nfu/validated/<target>` and `.git/nfu/history.jsonl`. History is scoped to the target, primary input name, and package. A build that passed using the secondary input never overwrites an earlier primary `nixpkgs` revision for that package.
 3. **Inconclusive error protection**: network/substituter errors (even when `nix build --dry-run` exits `0` with a download warning) and local module syntax errors abort immediately and preserve all previous choices.
 4. **Pure reproducibility**: `nfu.lock` uses `builtins.fetchTree` with explicit `rev` and `narHash` for historical fallbacks—no `--impure` flag and no runtime dependency on `nfu` during `nix build`.
 5. **Isolated & atomic**: validation runs in a temporary `git worktree` using `--no-link` (preserving `result`), verifies base integrity (TOCTOU) before promoting, and cleans up automatically on failure or `SIGINT`/`SIGTERM`.

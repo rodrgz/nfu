@@ -33,7 +33,7 @@ pub struct ManagedPackage {
 struct RawNixInputs {
     primary: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present_option")]
-    stable: Option<Option<String>>,
+    secondary: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,8 +68,8 @@ impl EffectivePolicy {
         if let Some(primary) = parsed.inputs.primary {
             inputs.primary = primary;
         }
-        if let Some(stable) = parsed.inputs.stable {
-            inputs.stable = stable.filter(|value| !value.is_empty());
+        if let Some(secondary) = parsed.inputs.secondary {
+            inputs.secondary = secondary.filter(|value| !value.is_empty());
         }
 
         let mut fallback = base.fallback.clone();
@@ -139,7 +139,7 @@ mod tests {
     use crate::policy::{PackageMode, TargetType};
 
     #[test]
-    fn nix_spec_overrides_null_stable_and_build_command() {
+    fn nix_spec_overrides_null_secondary_and_build_command() {
         let base = RepoConfig::parse_toml(
             r#"
 [targets.host]
@@ -150,11 +150,12 @@ attr = "nixosConfigurations.host"
         .expect("valid base config");
         let spec = serde_json::json!({
             "buildCommand": "nom",
-            "inputs": { "primary": "nixpkgs", "stable": null },
+            "inputs": { "primary": "nixpkgs", "secondary": null },
             "fallback": {
                 "enable": false,
                 "preferBinaryCache": false,
-                "allowStable": false,
+                "preferSecondaryOverLastKnownGood": true,
+                "allowSecondary": false,
                 "allowLastKnownGood": false,
                 "remoteCacheCheck": true,
                 "remoteCaches": ["https://cache.nixos.org"]
@@ -163,7 +164,7 @@ attr = "nixosConfigurations.host"
         });
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).expect("valid spec");
         assert!(policy.from_nix_module);
-        assert_eq!(policy.inputs.stable, None);
+        assert_eq!(policy.inputs.secondary, None);
         assert_eq!(
             policy.build_command,
             Some(vec![
@@ -176,7 +177,8 @@ attr = "nixosConfigurations.host"
         );
         assert!(!policy.fallback.enable);
         assert!(!policy.fallback.prefer_binary_cache);
-        assert!(!policy.fallback.allow_stable);
+        assert!(policy.fallback.prefer_secondary_over_last_known_good);
+        assert!(!policy.fallback.allow_secondary);
         assert!(!policy.fallback.allow_last_known_good);
         assert!(policy.fallback.remote_cache_check);
         assert_eq!(

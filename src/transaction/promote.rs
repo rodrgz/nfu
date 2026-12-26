@@ -74,10 +74,12 @@ impl HistoryLedgerPort for BaselineOverlayHistory<'_> {
     fn last_working_primary(
         &self,
         target: &str,
+        primary: &str,
         package: &str,
     ) -> std::result::Result<Option<LastKnownGood>, HistoryError> {
         if let Some(rec) = self.ephemeral
             && rec.target == target
+            && rec.primary_input == primary
             && rec
                 .packages
                 .get(package)
@@ -88,7 +90,7 @@ impl HistoryLedgerPort for BaselineOverlayHistory<'_> {
                 approved_commit: rec.commit.clone(),
             }));
         }
-        self.base.last_working_primary(target, package)
+        self.base.last_working_primary(target, primary, package)
     }
 
     fn latest_for_target(

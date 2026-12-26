@@ -67,7 +67,7 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
-stable = "nixpkgs-stable"
+secondary = "nixpkgs-stable"
 
 [targets.lambda]
 type = "nixos"
@@ -77,7 +77,7 @@ checks = true
 [fallback]
 enable = true
 prefer_binary_cache = true
-allow_stable = true
+allow_secondary = true
 allow_last_known_good = true
 
 [packages]
@@ -461,9 +461,10 @@ fn lifecycle_a_b_c_d_e_and_result_preservation() {
     let commit_a = h.git(&["rev-parse", "HEAD"]).trim().to_string();
     assert_eq!(h.validated_ref().as_deref(), Some(commit_a.as_str()));
 
-    // Attempt B: primary cache-miss, stable passes -> Lock B + stable override.
+    // Attempt B: primary and last-known-good cache-miss, stable passes -> Lock B + stable override.
     h.set_next_flake_lock("rev-B", "sha256-hash-B=", "other-B");
     h.set_state("rule-rev-B:primary", "cache-miss");
+    h.set_state("rule-rev-B:lkg:rev-A", "cache-miss");
     let out_b = h.run_nfu(&["update"]);
     assert!(
         out_b.status.success(),
@@ -478,10 +479,9 @@ fn lifecycle_a_b_c_d_e_and_result_preservation() {
     assert!(status_b_out.contains("stable"));
     assert!(status_b_out.contains("1 active override"));
 
-    // Attempt C: primary & stable both cache-miss, last-known-good rev-A (NOT rev-B!) passes.
+    // Attempt C: primary cache-miss, both fallbacks available, last-known-good rev-A (NOT rev-B!) passes.
     h.set_next_flake_lock("rev-C", "sha256-hash-C=", "other-C");
     h.set_state("rule-rev-C:primary", "cache-miss");
-    h.set_state("rule-rev-C:stable", "cache-miss");
     let out_c = h.run_nfu(&["update"]);
     assert!(
         out_c.status.success(),
@@ -530,13 +530,72 @@ fn lifecycle_a_b_c_d_e_and_result_preservation() {
 }
 
 #[test]
+fn custom_inputs_can_swap_roles_without_reusing_the_previous_primary_history() {
+    let h = TestHarness::new("custom-inputs");
+    let path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&path)
+        .unwrap()
+        .replace("primary = \"nixpkgs\"", "primary = \"rolling\"")
+        .replace("secondary = \"nixpkgs-stable\"", "secondary = \"release\"")
+        .replace(
+            "allow_secondary = true",
+            "prefer_secondary_over_last_known_good = true",
+        );
+    fs::write(&path, &config).unwrap();
+    h.git(&["commit", "-am", "test: configure custom inputs"]);
+    for rev in ["A", "B", "C"] {
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&make_flake_lock(rev, "sha256-custom=", rev)).unwrap();
+        let inputs = &mut lock["nodes"]["root"]["inputs"];
+        let map = inputs.as_object_mut().unwrap();
+        let rolling = map.remove("nixpkgs").unwrap();
+        let release = map.remove("nixpkgs-stable").unwrap();
+        map.insert("rolling".into(), rolling);
+        map.insert("release".into(), release);
+        h.set_state(
+            "next-flake.lock",
+            &serde_json::to_string_pretty(&lock).unwrap(),
+        );
+        if rev != "A" {
+            h.set_state(&format!("rule-{rev}:primary"), "cache-miss");
+        }
+        if rev == "C" {
+            fs::write(
+                &path,
+                config
+                    .replace(r#"primary = "rolling""#, r#"primary = "release""#)
+                    .replace(r#"secondary = "release""#, r#"secondary = "rolling""#)
+                    .replace(
+                        "prefer_secondary_over_last_known_good = true",
+                        "prefer_secondary_over_last_known_good = false",
+                    ),
+            )
+            .unwrap();
+            h.git(&["commit", "-am", "test: swap inputs"]);
+        }
+        let out = h.run_nfu(&["update"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lock: serde_json::Value = serde_json::from_str(&h.read_nfu_lock()).unwrap();
+        if rev == "B" {
+            assert_eq!(lock["overrides"]["qutebrowser"]["input"], "release");
+        } else if rev == "C" {
+            assert_eq!(lock["overrides"]["qutebrowser"]["input"], "rolling");
+        }
+    }
+}
+
+#[test]
 fn unchanged_lock_removes_override_when_cache_catches_up() {
     let h = TestHarness::new("unchanged-lock");
     h.set_next_flake_lock("rev-B", "sha256-hash-B=", "other-B");
     h.set_state("rule-rev-B:primary", "cache-miss");
     let out1 = h.run_nfu(&["update"]);
     assert!(out1.status.success());
-    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+    assert!(h.read_nfu_lock().contains("last-known-good"));
 
     // Now cache catches up for rev-B while flake.lock stays identical!
     h.clear_state("rule-rev-B:primary");
@@ -588,6 +647,7 @@ fn retry_handles_external_lock_and_discovers_recovery_without_history() {
     fs::write(h.repo_dir.join("notes.txt"), "local-work\n").unwrap();
     h.set_state("rule-rev-broken:primary", "cache-miss");
     h.set_state("rule-rev-broken:stable", "cache-miss");
+    h.set_state("rule-rev-broken:lkg:rev-init", "cache-miss");
 
     let out = h.run_nfu(&["retry"]);
     assert!(
@@ -761,7 +821,7 @@ fn no_commit_and_rollback_handle_both_locks_and_single_input() {
         String::from_utf8_lossy(&out_nc.stderr)
     );
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
-    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+    assert!(h.read_nfu_lock().contains("last-known-good"));
     // Rollback uncommitted changes restores both files together.
     let out_rb_u = h.run_nfu(&["rollback", "--all"]);
     assert!(out_rb_u.status.success());
@@ -781,7 +841,7 @@ fn no_commit_and_rollback_handle_both_locks_and_single_input() {
     assert!(lock_after_one.contains("\"rev\": \"rev-NC\""));
     assert!(lock_after_one.contains("\"rev\": \"other-init\""));
     assert!(lock_after_one.contains("\"rev\": \"child-other-init\""));
-    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+    assert!(h.read_nfu_lock().contains("last-known-good"));
 
     // 3. Committed update -> rollback --all reverts both flake.lock and nfu.lock in one commit.
     h.set_next_flake_lock("rev-R2", "sha256-hash-R2=", "other-R2");
@@ -791,7 +851,7 @@ fn no_commit_and_rollback_handle_both_locks_and_single_input() {
     let out_rb_all = h.run_nfu(&["rollback", "--all"]);
     assert!(out_rb_all.status.success());
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
-    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+    assert!(h.read_nfu_lock().contains("last-known-good"));
 
     // 4. rollback --to-validated reports safe recovery commands.
     let out_tv = h.run_nfu(&["rollback", "--to-validated"]);
@@ -815,7 +875,7 @@ fn init_scaffolds_nfu_toml_and_nfu_lock() {
     let toml = fs::read_to_string(h.repo_dir.join("nfu.toml")).unwrap();
     assert!(toml.contains("[targets.\"lambda\"]"));
     assert!(toml.contains("primary = \"nixpkgs\""));
-    assert!(toml.contains("stable = \"nixpkgs-stable\""));
+    assert!(toml.contains("secondary = \"nixpkgs-stable\""));
     assert!(toml.contains("mode = \"auto\""));
 
     let out_exp = h.run_nfu(&["init", "--mode", "explicit", "--force"]);
@@ -836,7 +896,7 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
-stable = "nixpkgs-stable"
+secondary = "nixpkgs-stable"
 
 [targets.lambda]
 type = "nixos"
@@ -870,7 +930,7 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
-stable = "nixpkgs-stable"
+secondary = "nixpkgs-stable"
 
 [targets.lambda]
 type = "nixos"
@@ -901,7 +961,7 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
-stable = "nixpkgs-stable"
+secondary = "nixpkgs-stable"
 
 [targets.lambda]
 type = "nixos"
@@ -911,7 +971,7 @@ checks = true
 [fallback]
 enable = true
 prefer_binary_cache = true
-allow_stable = true
+allow_secondary = true
 allow_last_known_good = true
 remote_cache_check = true
 remote_caches = ["https://cache.nixos.org", "https://custom.cachix.org"]
@@ -989,16 +1049,17 @@ fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
     let locks_dir = h.repo_dir.join("locks");
     let locks_file = locks_dir.join("nfu.lock");
     fs::create_dir_all(&locks_dir).unwrap();
-    fs::write(&locks_file, "{\n  \"overrides\": {},\n  \"version\": 1\n}\n").unwrap();
+    fs::write(
+        &locks_file,
+        "{\n  \"overrides\": {},\n  \"version\": 1\n}\n",
+    )
+    .unwrap();
     fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
     let config_path = h.repo_dir.join("nfu.toml");
     let config = fs::read_to_string(&config_path).unwrap();
     fs::write(
         &config_path,
-        config.replace(
-            "lock_file = \"nfu.lock\"",
-            "lock_file = \"locks/nfu.lock\"",
-        ),
+        config.replace("lock_file = \"nfu.lock\"", "lock_file = \"locks/nfu.lock\""),
     )
     .unwrap();
     h.git(&["add", "-A"]);
@@ -1018,7 +1079,7 @@ fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
     let pre_head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
     let pre_validated = h.validated_ref();
     assert!(pre_flake.contains("\"rev\": \"rev-RB\""));
-    assert!(pre_nfu.contains("\"input\": \"nixpkgs-stable\""));
+    assert!(pre_nfu.contains("last-known-good"));
     assert_eq!(pre_validated.as_deref(), Some(pre_head.as_str()));
 
     let _restore_guard = RestoreDirMode(locks_dir.clone());
@@ -1052,7 +1113,10 @@ fn no_commit_update_and_retry_do_not_create_validated_ref_or_history() {
     );
     let report: serde_json::Value =
         serde_json::from_slice(&out_upd.stdout).expect("valid update JSON");
-    assert_eq!(report["validatedRefUpdated"], serde_json::Value::Bool(false));
+    assert_eq!(
+        report["validatedRefUpdated"],
+        serde_json::Value::Bool(false)
+    );
     assert!(h.validated_ref().is_none());
     assert!(!history_path.exists());
 
@@ -1150,7 +1214,11 @@ fn plan_isolates_single_broken_package_during_batched_dry_run() {
     let overrides = report["activeOverrides"]
         .as_object()
         .expect("activeOverrides object");
-    assert_eq!(overrides.len(), 1, "expected only qutebrowser override: {overrides:?}");
+    assert_eq!(
+        overrides.len(),
+        1,
+        "expected only qutebrowser override: {overrides:?}"
+    );
     assert_eq!(overrides["qutebrowser"]["input"], "nixpkgs-stable");
     assert_eq!(overrides["qutebrowser"]["reason"], "eval-failure");
     assert!(!overrides.contains_key("hello"));

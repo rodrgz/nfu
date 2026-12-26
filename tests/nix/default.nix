@@ -191,7 +191,7 @@ let
             ];
             inputs = {
               primary = "nixpkgs";
-              stable = "nixpkgs-stable";
+              secondary = "nixpkgs-stable";
             };
             fallback.remoteCaches = [
               "https://cache.nixos.org"

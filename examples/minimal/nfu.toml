@@ -3,7 +3,7 @@ lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
-stable = "nixpkgs-stable"
+secondary = "nixpkgs-stable"
 
 [targets.default]
 type = "flake-attr"
@@ -14,7 +14,7 @@ checks = false
 [fallback]
 enable = true
 prefer_binary_cache = true
-allow_stable = true
+allow_secondary = true
 allow_last_known_good = true
 
 [packages]
