@@ -148,6 +148,33 @@ impl NfuLock {
         })
     }
 
+    /// A leaf and its parent cannot both be replaced by a single overlay.
+    pub(crate) fn validate_paths(&self, target: &str) -> Result<()> {
+        let local = self.targets.get(target);
+        for path in self
+            .overrides
+            .keys()
+            .chain(local.into_iter().flat_map(|entries| entries.keys()))
+        {
+            if path.split('.').any(str::is_empty) {
+                return Err(LockfileError::Invalid(format!(
+                    "empty component in override '{path}'"
+                )));
+            }
+            for (index, _) in path.match_indices('.') {
+                let parent = &path[..index];
+                if self.overrides.contains_key(parent)
+                    || local.is_some_and(|entries| entries.contains_key(parent))
+                {
+                    return Err(LockfileError::Invalid(format!(
+                        "conflicting overrides '{parent}' and '{path}' for target '{target}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn empty() -> Self {
         Self {
             version: 1,
@@ -233,6 +260,34 @@ mod tests {
             detail: String::new(),
             candidate_nixpkgs_rev: None,
         }
+    }
+
+    #[test]
+    fn nested_paths_conflict_only_with_ancestors_in_the_same_effective_set() {
+        let entry = input_override("nixpkgs-stable");
+        let mut lock = NfuLock::empty();
+        lock.set_overrides_for_target(
+            "lambda",
+            true,
+            BTreeMap::from([
+                ("foo.bar".into(), entry.clone()),
+                ("foo.baz".into(), entry.clone()),
+            ]),
+        );
+        assert!(lock.validate_paths("lambda").is_ok());
+        lock.set_overrides_for_target(
+            "server",
+            true,
+            BTreeMap::from([("foo".into(), entry.clone())]),
+        );
+        assert!(lock.validate_paths("server").is_ok());
+        lock.overrides.insert("foo".into(), entry);
+        assert!(
+            lock.validate_paths("lambda")
+                .unwrap_err()
+                .to_string()
+                .contains("foo.bar")
+        );
     }
 
     #[test]

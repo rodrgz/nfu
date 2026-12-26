@@ -14,18 +14,24 @@ let
       );
     };
 
-  getAttrPath =
-    pathStr: attrs:
-    let
-      parts = builtins.filter (p: builtins.isString p && p != "") (builtins.split "\\." pathStr);
-      step =
-        cur: key:
-        if builtins.isAttrs cur && builtins.hasAttr key cur then
-          cur.${key}
-        else
-          throw "nfu: attribute '${pathStr}' not found in fallback package set";
-    in
-    builtins.foldl' step attrs parts;
+  # At the root, return only changed keys. Below it, keep the original
+  # siblings and replace selected leaves without traversing derivations.
+  patchPackages =
+    prev: paths:
+    builtins.mapAttrs (
+      key: group:
+      let
+        first = builtins.head group;
+      in
+      if builtins.length first.parts == 1 then
+        first.value
+      else
+        let
+          siblings = prev.${key} or { };
+          children = map (path: path // { parts = builtins.tail path.parts; }) group;
+        in
+        siblings // patchPackages siblings children
+    ) (builtins.groupBy (path: builtins.head path.parts) paths);
 
   mkOverlay =
     {
@@ -38,10 +44,32 @@ let
     let
       lock = lockLib.readLock lockFile;
       activeOverrides = lockLib.resolveOverrides { inherit lock target; };
+      names = builtins.attrNames activeOverrides;
+      splitPath = name: builtins.filter builtins.isString (builtins.split "\\." name);
+      validatePath =
+        name:
+        let
+          visit =
+            prefix: parts:
+            let
+              key = builtins.head parts;
+              parent = if prefix == "" then key else "${prefix}.${key}";
+            in
+            if key == "" then
+              throw "nfu: empty component in override '${name}'"
+            else if builtins.length parts == 1 then
+              true
+            else if builtins.hasAttr parent activeOverrides then
+              throw "nfu: conflicting overrides '${parent}' and '${name}'"
+            else
+              visit parent (builtins.tail parts);
+        in
+        visit "" (splitPath name);
       excludedViolations = builtins.filter (attr: builtins.elem attr exclude) (
         builtins.attrNames activeOverrides
       );
     in
+    assert builtins.all validatePath names;
     if excludedViolations != [ ] then
       throw "nfu: lockFile overrides excluded package(s): ${builtins.concatStringsSep ", " excludedViolations}"
     else if activeOverrides == { } then
@@ -107,14 +135,25 @@ let
             ) (builtins.attrNames activeOverrides)
           )
         );
+        resolve =
+          attr:
+          let
+            entry = activeOverrides.${attr};
+            source =
+              if entry.source == "input" then
+                inputPkgsByName.${entry.input}
+              else
+                lkgByHash.${entry.locked.narHash};
+            parts = splitPath attr;
+          in
+          {
+            inherit parts;
+            value = builtins.foldl' (
+              current: key: current.${key} or (throw "nfu: attribute '${attr}' not found in fallback package set")
+            ) source parts;
+          };
       in
-      builtins.mapAttrs (
-        attr: entry:
-        if entry.source == "input" then
-          getAttrPath attr inputPkgsByName.${entry.input}
-        else
-          getAttrPath attr lkgByHash.${entry.locked.narHash}
-      ) activeOverrides;
+      patchPackages prev (map resolve names);
 in
 {
   inherit

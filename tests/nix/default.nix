@@ -31,6 +31,7 @@ let
     {
       stdenv.hostPlatform.system = localSystem.system;
       config = config;
+      foo.bar = "stable";
       qutebrowser = {
         type = "derivation";
         name = "qutebrowser-stable";
@@ -50,6 +51,7 @@ let
     {
       stdenv.hostPlatform.system = localSystem.system;
       config = config;
+      foo.nested.baz = "historical";
       qutebrowser = {
         type = "derivation";
         name = "qutebrowser-lkg-aaaa";
@@ -59,6 +61,11 @@ let
   '';
 
   basePrev = {
+    foo = {
+      bar = "primary";
+      sibling = "keep";
+      nested.other = "other";
+    };
     stdenv.hostPlatform.system = system;
     config = {
       allowUnfree = true;
@@ -120,6 +127,18 @@ let
         throw "unexpected rev";
   };
   lkgApplied = lkgOverlay basePrev basePrev;
+
+  nestedOverlay = nfuLib.mkOverlay {
+    inputs.nixpkgs-stable = fakeStableSrc;
+    fetchTree = _: fakeHistoricalSrc;
+    lockFile = {
+      version = 1;
+      overrides."foo.bar" = stableLock.overrides.qutebrowser;
+      targets.lambda.overrides."foo.nested.baz" = lkgLock.overrides.qutebrowser;
+    };
+    target = "lambda";
+  };
+  nestedApplied = nestedOverlay basePrev basePrev;
 
   multiTargetLock = {
     version = 1;
@@ -444,6 +463,30 @@ in
   ];
 
   nfu-lib-overlay = mkCheck "nfu-lib-overlay" [
+    {
+      condition =
+        nestedApplied.foo.bar == "stable"
+        && nestedApplied.foo.nested.baz == "historical"
+        && nestedApplied.foo.sibling == "keep"
+        && nestedApplied.foo.nested.other == "other"
+        && !(builtins.hasAttr "foo.bar" nestedApplied);
+      message = "nested global and target overrides must preserve siblings";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.mkOverlay {
+            inputs = { };
+            lockFile = stableLock // {
+              overrides = {
+                foo = stableLock.overrides.qutebrowser;
+                "foo.bar" = stableLock.overrides.qutebrowser;
+              };
+            };
+          }
+        )).success;
+      message = "overlapping package paths must be rejected";
+    }
     {
       condition = emptyOverlay basePrev basePrev == { };
       message = "empty nfu.lock overlay must return empty attrset without evaluating inputs";

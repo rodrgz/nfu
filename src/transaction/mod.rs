@@ -190,6 +190,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let lock_path = repo.root().join(&config.lock_file);
         let nfu_lock = self.load_nfu_lock(&lock_path)?;
 
+        nfu_lock
+            .validate_paths(&target.name)
+            .map_err(|e| TransactionError::Failure(format!("{}: {e}", lock_path.display())))?;
         let validated_commit = self.validated_commit(&target.name)?;
         let last_successful_build = self
             .history
@@ -287,6 +290,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .load_nfu_lock(&worktree_lock_path)
             .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
         let write_lock = |lock: &NfuLock| {
+            lock.validate_paths(&candidate.target.name)
+                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
             workspace::check_lock_paths(worktree.path(), &candidate.config.lock_file)
                 .and_then(|()| {
                     self.repo
