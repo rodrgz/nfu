@@ -545,10 +545,19 @@ fn package_installable(target: &TargetConfig, attr: &str) -> Result<String, Eval
 }
 
 fn overlay_failure(attr: &str, rev: &str, error: Option<&super::NixFailure>) -> EvalDiag {
-    let message = format!(
-        "cannot verify '{}' at {}: check that the target applies nfu.lib.mkOverlay with the candidate lock and matching target",
-        attr, rev
-    );
+    let context = format!("cannot verify '{attr}' at {rev}");
+    let message = if error.is_some_and(|e| {
+        e.summary.starts_with("error: nfu.lock: override '")
+            && e.summary.contains("' has unsupported source 'release'")
+    }) {
+        format!(
+            "{context}. The target flake uses an older nfu library. Update the target flake's nfu input to a revision that supports release overrides"
+        )
+    } else {
+        format!(
+            "{context}: check that the target applies nfu.lib.mkOverlay with the candidate lock and matching target"
+        )
+    };
     match error {
         Some(e) => EvalDiag::from_nix(
             e.clone(),

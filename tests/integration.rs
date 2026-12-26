@@ -112,6 +112,10 @@ qb_override_source() {{
   if grep -q '"source": "input"' "$lock_file"; then
     echo "stable"
   elif grep -q '"source": "release"' "$lock_file"; then
+    if [ -f "$STATE_DIR/old-reader" ]; then
+      echo "error: nfu.lock: override 'qutebrowser' has unsupported source 'release' (expected 'input' or 'last-known-good')" >&2
+      return 1
+    fi
     sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1
   elif grep -q '"source": "last-known-good"' "$lock_file"; then
     rev=$(sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1)
@@ -1773,6 +1777,26 @@ fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
         reused.contains("last-known-good") && reused.contains(&"c".repeat(40)),
         "{reused}"
     );
+}
+
+#[test]
+fn old_lock_reader_identifies_the_target_library_before_promotion() {
+    let h = archive_fixture();
+    let before = (h.read_flake_lock(), h.read_nfu_lock());
+    h.set_state("old-reader", "1");
+    let out = h.run_nfu(&["update"]);
+    let message = String::from_utf8_lossy(&out.stderr);
+    let rev = "b".repeat(40);
+    assert!(!out.status.success());
+    assert!(
+        message.contains(&format!("cannot verify 'qutebrowser' at {rev}"))
+            && message.contains("Update the target flake's nfu input"),
+        "{message}"
+    );
+    assert!(!message.contains("applies nfu.lib.mkOverlay"), "{message}");
+    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), before);
+    let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
+    assert!(log.contains("has unsupported source 'release'"), "{log}");
 }
 
 #[test]
