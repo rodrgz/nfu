@@ -190,7 +190,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let lock_path = repo.root().join(&config.lock_file);
         let nfu_lock = self.load_nfu_lock(&lock_path)?;
 
-        let validated_commit = repo.get_validated_commit(&target.name);
+        let validated_commit = self.validated_commit(&target.name)?;
         let last_successful_build = self
             .history
             .latest_for_target(&target.name)?
@@ -209,6 +209,26 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             active_overrides: nfu_lock.effective_overrides(&target.name),
             last_failure_log,
         })
+    }
+
+    // Legacy refs can belong to multiple targets. Trust them only if the
+    // latest approval for this exact target records the same commit.
+    fn validated_commit(&self, target: &str) -> Result<Option<String>> {
+        let reference = workspace::validated_ref_name(target);
+        if let Some(commit) = self.repo.read_ref(&reference) {
+            return Ok(Some(commit));
+        }
+        let legacy = workspace::legacy_ref_name(target);
+        if legacy != reference
+            && let Some(commit) = self.repo.read_ref(&legacy)
+            && self
+                .history
+                .latest_for_target(target)?
+                .is_some_and(|record| record.commit == commit)
+        {
+            return Ok(Some(commit));
+        }
+        Ok(None)
     }
 
     fn load_config(&self) -> Result<RepoConfig> {

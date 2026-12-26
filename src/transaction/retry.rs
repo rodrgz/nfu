@@ -158,7 +158,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let build_attr = target.target_type.build_installable(&target.attr);
         let build_suffix = build_attr.strip_prefix(".#").unwrap_or(&build_attr);
 
-        if let Some(sha) = repo.get_validated_commit(&target.name) {
+        if let Some(sha) = self.validated_commit(&target.name)? {
             let short = short_sha(&sha);
             out.push_str(&format!(
                 "Last validated commit for '{}': {}\nBuild it in a separate worktree without modifying your working directory:\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",

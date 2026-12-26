@@ -256,10 +256,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let should_update_ref = !promotion.no_commit
             && !promotion.has_unrelated_dirty
             && (should_commit
-                || repo
-                    .get_validated_commit(&promotion.target.name)
-                    .as_deref()
-                    != Some(base_head));
+                || self.validated_commit(&promotion.target.name)?.as_deref() != Some(base_head));
         let primary_locked = should_update_ref
             .then(|| {
                 promotion

@@ -11,11 +11,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let target = config.select_target(opts.target.as_deref())?;
 
         if opts.mode == RollbackMode::ToValidated {
-            let sha = repo.get_validated_commit(&target.name).ok_or_else(|| {
+            let sha = self.validated_commit(&target.name)?.ok_or_else(|| {
+                let name = &target.name;
+                let reference = workspace::validated_ref_name(name);
                 TransactionError::Failure(format!(
-                    "no validated commit recorded yet for target '{}' ({})",
-                    target.name,
-                    workspace::validated_ref_name(&target.name)
+                    "no validated commit recorded yet for target '{name}' ({reference}). Legacy refs require matching target history. Run nfu retry --target {name:?} on a clean checkout to validate this target."
                 ))
             })?;
             let short = short_sha(&sha);

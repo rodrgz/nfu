@@ -140,7 +140,7 @@ impl GitWorkspacePort for MemoryWorkspace {
         Ok(self.dirty_files.clone())
     }
 
-    fn get_validated_commit(&self, _: &str) -> Option<String> {
+    fn read_ref(&self, _: &str) -> Option<String> {
         self.validated_commit.borrow().clone()
     }
 

@@ -189,9 +189,16 @@ impl GitWorkspacePort for GitCliAdapter {
             .collect())
     }
 
-    fn get_validated_commit(&self, target: &str) -> Option<String> {
-        let reference = validated_ref_name(target);
-        self.run_git(&["rev-parse", "--verify", &reference])
+    fn read_ref(&self, reference: &str) -> Option<String> {
+        if !self
+            .run_git(&["check-ref-format", reference])
+            .ok()?
+            .status
+            .success()
+        {
+            return None;
+        }
+        self.run_git(&["show-ref", "--verify", "--hash", reference])
             .ok()
             .filter(|output| output.status.success())
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -200,6 +207,7 @@ impl GitWorkspacePort for GitCliAdapter {
 
     fn update_validated_ref(&self, target: &str, commit_sha: &str) -> Result<(), GitError> {
         let reference = validated_ref_name(target);
+        self.run_git_checked(&["check-ref-format", &reference])?;
         self.run_git_checked(&["update-ref", &reference, commit_sha])?;
         Ok(())
     }

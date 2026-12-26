@@ -51,7 +51,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         // Step 1: On first run (no validated ref yet), confirm HEAD baseline with a build.
         let mut ephemeral_baseline = None;
         let mut baseline_ref_updated = false;
-        if repo.get_validated_commit(&target.name).is_none() {
+        if self.validated_commit(&target.name)?.is_none() {
             self.report_progress(format!(
                 "No validated baseline yet; confirming current HEAD ({})...",
                 short_sha(base_head)

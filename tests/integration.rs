@@ -1317,3 +1317,27 @@ fn lock_symlink_in_head_is_rejected_even_with_a_regular_local_lock() {
     );
     assert_eq!(fs::read_to_string(external).unwrap(), contents);
 }
+
+#[test]
+fn ambiguous_legacy_ref_requires_matching_target_history() {
+    let h = TestHarness::new("legacy-ref");
+    let toml = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&toml).unwrap();
+    fs::write(&toml, config.replace("targets.lambda", "targets.\"a/b\"")).unwrap();
+    h.git(&["commit", "-am", "test: configure target"]);
+    let out = h.run_nfu(&["retry"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reference = h.git(&["for-each-ref", "--format=%(refname)", "refs/nfu/validated"]);
+    let sha = h.git(&["rev-parse", reference.trim()]);
+    h.git(&["update-ref", "refs/nfu/validated/a_b", sha.trim()]);
+    h.git(&["update-ref", "-d", reference.trim()]);
+    assert!(h.run_nfu(&["rollback", "--to-validated"]).status.success());
+    fs::write(&toml, config.replace("targets.lambda", "targets.a_b")).unwrap();
+    let out = h.run_nfu(&["rollback", "--to-validated"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nfu retry"));
+}
