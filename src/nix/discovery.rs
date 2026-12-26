@@ -73,10 +73,7 @@ pub(crate) fn resolve_explicit_packages(
     if packages_cfg.include.is_empty() {
         return Ok(Vec::new());
     }
-    let pkgs_root = target
-        .target_type
-        .pkgs_attr_root(&target.attr, target.pkgs_attr.as_deref())
-        .ok_or_else(|| {
+    let pkgs_root = target.pkgs_attr_root().ok_or_else(|| {
             let summary = "flake-attr target requires pkgs_attr in nfu.toml".to_string();
             NixFailure {
                 kind: NixFailureKind::EvalOrBuildFailure,

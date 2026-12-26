@@ -175,12 +175,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         if pkg.eval_ok {
             let inst = context
                 .target
-                .target_type
-                .pkg_installable(
-                    &context.target.attr,
-                    context.target.pkgs_attr.as_deref(),
-                    &pkg.check_attr,
-                )
+                .pkg_installable(&pkg.check_attr)
                 .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
             batch_installables.push(inst);
         }
@@ -271,12 +266,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
 
         let inst = context
             .target
-            .target_type
-            .pkg_installable(
-                &context.target.attr,
-                context.target.pkgs_attr.as_deref(),
-                &pkg.check_attr,
-            )
+            .pkg_installable(&pkg.check_attr)
             .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
 
         let primary_needs_probe = !pkg.eval_ok
@@ -539,8 +529,7 @@ fn record_selected_package(
 
 fn package_installable(target: &TargetConfig, attr: &str) -> Result<String, EvalDiag> {
     target
-        .target_type
-        .pkg_installable(&target.attr, target.pkgs_attr.as_deref(), attr)
+        .pkg_installable(attr)
         .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))
 }
 

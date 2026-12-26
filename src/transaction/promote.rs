@@ -185,8 +185,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 overrides.get(&package.attr).map(|entry| &entry.source)
             {
                 let installable = target
-                    .target_type
-                    .pkg_installable(&target.attr, target.pkgs_attr.as_deref(), &package.attr)
+                    .pkg_installable(&package.attr)
                     .map_err(|err| BaselineError::Fatal(err.into()))?;
                 let revision = self
                     .nix

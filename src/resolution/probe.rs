@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::lockfile::OverrideReason;
 use crate::policy::{
-    EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, RepoConfig, TargetConfig,
+    CacheUrl, EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, RepoConfig, TargetConfig,
 };
 
 use super::{
@@ -39,8 +39,8 @@ impl ProbeContext<'_> {
         step: &FallbackStep,
         prior_plan: Option<Result<super::DryRunPlan, NixFailure>>,
     ) -> Result<ProbeOutcome, EvalDiag> {
-        let cache = match step {
-            FallbackStep::Cache(url) => Some(url.as_str()),
+        let cache: Option<&CacheUrl> = match step {
+            FallbackStep::Cache(url) => Some(url),
             _ => None,
         };
         let dry_res = prior_plan.unwrap_or_else(|| {
@@ -82,17 +82,21 @@ impl ProbeContext<'_> {
         if non_trivial_builds.is_empty() {
             if cache.is_some() || self.policy.fallback.remote_cache_check {
                 let caches = if let Some(url) = cache {
-                    vec![url.to_string()]
+                    vec![url.as_str().to_string()]
                 } else if self.policy.fallback.remote_caches.is_empty() {
                     self.nix.configured_substituters(self.wt_path)
                 } else {
                     self.policy.fallback.remote_caches.clone()
                 };
-                let display = caches
-                    .iter()
-                    .map(|url| crate::policy::redacted_cache(url))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let display = if let Some(url) = cache {
+                    url.redacted()
+                } else {
+                    caches
+                        .iter()
+                        .map(|url| crate::policy::redacted_cache(url))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 match self
                     .nix
                     .missing_remote_path(self.wt_path, installable, &caches)
@@ -257,11 +261,7 @@ pub(super) fn probe_baseline_packages_in_candidate(
     let mut out = Vec::with_capacity(base_pkgs.len());
     for p in base_pkgs {
         let mut next = p.clone();
-        if let Ok(inst) = target.target_type.pkg_installable(
-            &target.attr,
-            target.pkgs_attr.as_deref(),
-            &p.check_attr,
-        ) {
+        if let Ok(inst) = target.pkg_installable(&p.check_attr) {
             let drv_attr = format!("{}.drvPath", inst);
             match nix.eval_raw(wt_path, &drv_attr) {
                 Ok(drv) => {
@@ -290,7 +290,7 @@ pub(crate) fn run_full_validation(
     if target.checks {
         nix.flake_check(wt_path, verbose)?;
     }
-    let build_inst = target.target_type.build_installable(&target.attr);
+    let build_inst = target.build_installable();
     nix.build_no_link(wt_path, &build_inst, build_command, verbose)?;
     Ok(())
 }

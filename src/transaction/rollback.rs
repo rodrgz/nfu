@@ -19,7 +19,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 ))
             })?;
             let short = short_sha(&sha);
-            let build_attr = target.target_type.build_installable(&target.attr);
+            let build_attr = target.build_installable();
             let build_suffix = build_attr.strip_prefix(".#").unwrap_or(&build_attr);
             let build_target = shell_quote(&format!("/tmp/nfu-recovery-{}#{}", short, build_suffix));
             let cmds = vec![

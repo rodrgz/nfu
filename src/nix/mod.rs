@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
+use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig, TargetType};
 use crate::resolution::{DryRunPlan, NixFailure, NixFailureKind, NixToolchainPort};
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
 
@@ -112,10 +112,7 @@ impl NixToolchainPort for NixCliAdapter {
     }
 
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
-        if let Some(pkgs_root) = target
-            .target_type
-            .pkgs_attr_root(&target.attr, target.pkgs_attr.as_deref())
-        {
+        if let Some(pkgs_root) = target.pkgs_attr_root() {
             self.eval_raw(cwd, &format!("{pkgs_root}.hello.drvPath"))?;
             Ok(())
         } else {
@@ -131,7 +128,7 @@ impl NixToolchainPort for NixCliAdapter {
         cwd: &Path,
         target: &TargetConfig,
     ) -> Result<Option<Value>, NixFailure> {
-        let Some(spec_attr) = target.target_type.spec_installable(&target.attr) else {
+        let Some(spec_attr) = spec_installable(target) else {
             return Ok(None);
         };
         let args = [
@@ -282,6 +279,16 @@ impl NixToolchainPort for NixCliAdapter {
             .filter(|path| !is_trivial_local_drv(path))
             .cloned()
             .collect()
+    }
+}
+
+fn spec_installable(target: &TargetConfig) -> Option<String> {
+    match target.target_type {
+        TargetType::Nixos | TargetType::Darwin | TargetType::HomeManager => Some(format!(
+            ".#{}.config.programs.nfu._internal.spec",
+            target.attr
+        )),
+        TargetType::FlakeAttr => None,
     }
 }
 

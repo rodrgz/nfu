@@ -157,7 +157,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let mut out = String::new();
         out.push_str("\n\nWorking directory (flake.lock and all local edits) was left intact.\n");
 
-        let build_attr = target.target_type.build_installable(&target.attr);
+        let build_attr = target.build_installable();
         let build_suffix = build_attr.strip_prefix(".#").unwrap_or(&build_attr);
 
         if let Some(sha) = self.validated_commit(&target.name)? {

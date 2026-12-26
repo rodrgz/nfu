@@ -3,10 +3,36 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::{PolicyError, Result};
 
+/// Validated remote HTTP(S) binary cache URL.
+///
+/// Always redacts credentials and query strings when formatted via `Display`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheUrl(String);
+
+impl CacheUrl {
+    pub fn parse(raw: &str) -> Option<Self> {
+        valid_cache(raw).then(|| Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn redacted(&self) -> String {
+        redacted_cache(&self.0)
+    }
+}
+
+impl fmt::Display for CacheUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.redacted())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FallbackStep {
     Primary,
-    Cache(String),
+    Cache(CacheUrl),
     Build,
     LastKnownGood,
     Secondary,
@@ -16,7 +42,7 @@ impl fmt::Display for FallbackStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Primary => f.write_str("primary"),
-            Self::Cache(url) => write!(f, "cache:{}", redacted_cache(url)),
+            Self::Cache(url) => write!(f, "cache:{url}"),
             Self::Build => f.write_str("build"),
             Self::LastKnownGood => f.write_str("last_known_good"),
             Self::Secondary => f.write_str("secondary"),
@@ -99,12 +125,14 @@ pub(super) fn parse_order(order: Vec<String>, source: &str) -> Result<Vec<Fallba
             "secondary" => FallbackStep::Secondary,
             "build" => FallbackStep::Build,
             value => match value.strip_prefix("cache:") {
-                Some(url) if valid_cache(url) => FallbackStep::Cache(url.to_owned()),
-                Some(_) => {
-                    return Err(PolicyError::Invalid(format!(
-                        "{source}.order[{index}] requires a valid HTTP(S) cache URL"
-                    )));
-                }
+                Some(url) => match CacheUrl::parse(url) {
+                    Some(cache_url) => FallbackStep::Cache(cache_url),
+                    None => {
+                        return Err(PolicyError::Invalid(format!(
+                            "{source}.order[{index}] requires a valid HTTP(S) cache URL"
+                        )));
+                    }
+                },
                 None => {
                     return Err(PolicyError::Invalid(format!(
                         "{source}.order[{index}] is unknown; expected primary, cache:<url>, build, last_known_good or secondary"

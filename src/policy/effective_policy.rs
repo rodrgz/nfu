@@ -295,7 +295,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{FallbackStep::*, PackageMode, TargetType};
+    use crate::policy::{CacheUrl, FallbackStep::*, PackageMode, TargetType};
 
     fn config(fallback: &str) -> Result<RepoConfig> {
         RepoConfig::parse_toml(&format!(
@@ -359,9 +359,9 @@ attr = "nixosConfigurations.lambda"
             steps,
             vec![
                 Primary,
-                Cache(url.into()),
+                Cache(CacheUrl::parse(url).unwrap()),
                 Build,
-                Cache("http://[::1]:8000".into()),
+                Cache(CacheUrl::parse("http://[::1]:8000").unwrap()),
                 LastKnownGood
             ]
         );
