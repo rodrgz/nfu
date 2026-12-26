@@ -61,4 +61,4 @@ jobs:
       - name: Run Miri on pure library tests
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
-        run: cargo miri test --lib --locked -- lockfile:: policy:: shared::time::
+        run: "cargo miri test --lib --locked -- lockfile:: policy:: shared::time::"
