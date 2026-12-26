@@ -350,6 +350,11 @@ impl RepoConfig {
 
         let mut inputs = InputsConfig::default();
         if let Some(primary) = parsed.inputs.primary {
+            if primary.trim().is_empty() {
+                return Err(PolicyError::Invalid(
+                    "nfu.toml: inputs.primary cannot be empty".to_string(),
+                ));
+            }
             inputs.primary = primary;
         }
         if let Some(secondary) = parsed.inputs.secondary {
@@ -506,5 +511,22 @@ allow_local_build = true
             config.packages.policy["codex"].allow_local_build,
             Some(true)
         );
+    }
+
+    #[test]
+    fn rejects_empty_primary_input() {
+        for primary in ["", "   "] {
+            let err = RepoConfig::parse_toml(&format!(
+                r#"
+[inputs]
+primary = "{primary}"
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+"#
+            ))
+            .expect_err("empty primary must fail");
+            assert!(err.to_string().contains("inputs.primary cannot be empty"));
+        }
     }
 }

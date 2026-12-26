@@ -253,6 +253,14 @@ impl FlakeLock {
 }
 
 fn resolve_input_ref(nodes: &Map<String, Value>, reference: &Value) -> Result<String> {
+    resolve_input_ref_inner(nodes, reference, &mut BTreeSet::new())
+}
+
+fn resolve_input_ref_inner(
+    nodes: &Map<String, Value>,
+    reference: &Value,
+    active: &mut BTreeSet<(String, String)>,
+) -> Result<String> {
     if let Some(name) = reference.as_str() {
         return Ok(name.to_string());
     }
@@ -262,17 +270,27 @@ fn resolve_input_ref(nodes: &Map<String, Value>, reference: &Value) -> Result<St
             let key = step.as_str().ok_or_else(|| {
                 LockfileError::Invalid("flake.lock: non-string follows path step".to_string())
             })?;
+            let edge = (current_node.clone(), key.to_string());
+            if !active.insert(edge.clone()) {
+                return Err(LockfileError::Invalid(format!(
+                    "flake.lock: cyclic follows reference '{}' from node '{}'",
+                    key, current_node
+                )));
+            }
             let next_ref = nodes
                 .get(&current_node)
                 .and_then(|node| node.get("inputs"))
                 .and_then(|inputs| inputs.get(key))
                 .ok_or_else(|| {
+                    active.remove(&edge);
                     LockfileError::Invalid(format!(
                         "flake.lock: broken follows reference '{}' from node '{}'",
                         key, current_node
                     ))
                 })?;
-            current_node = resolve_input_ref(nodes, next_ref)?;
+            let resolved = resolve_input_ref_inner(nodes, next_ref, active);
+            active.remove(&edge);
+            current_node = resolved?;
         }
         return Ok(current_node);
     }
@@ -341,5 +359,47 @@ mod tests {
             .expect("restore input");
         assert_eq!(restored.root_input_rev("nixpkgs").as_deref(), Some("aaaa"));
         assert_eq!(restored.root_input_rev("other").as_deref(), Some("pppp"));
+    }
+
+    #[test]
+    fn rejects_cyclic_follows_references_without_overflow() {
+        let self_cycle = FlakeLock::from_str(
+            r#"{
+              "nodes": { "root": { "inputs": { "nixpkgs": ["nixpkgs"] } } },
+              "root": "root",
+              "version": 7
+            }"#,
+        )
+        .expect("parses JSON");
+        let err = self_cycle
+            .resolve_root_input_node("nixpkgs")
+            .expect_err("self-cycle must fail");
+        assert!(err.to_string().contains("cyclic follows"), "{err}");
+
+        let two_node_cycle = FlakeLock::from_str(
+            r#"{
+              "nodes": { "root": { "inputs": { "a": ["b"], "b": ["a"] } } },
+              "root": "root",
+              "version": 7
+            }"#,
+        )
+        .expect("parses JSON");
+        let err = two_node_cycle
+            .resolve_root_input_node("a")
+            .expect_err("2-node cycle must fail");
+        assert!(err.to_string().contains("cyclic follows"), "{err}");
+
+        let acyclic = FlakeLock::from_str(
+            r#"{
+              "nodes": {
+                "root": { "inputs": { "a": ["b"], "b": "real" } },
+                "real": { "locked": { "type": "github", "owner": "o", "repo": "r", "rev": "1234", "narHash": "sha256-x" } }
+              },
+              "root": "root",
+              "version": 7
+            }"#,
+        )
+        .expect("parses JSON");
+        assert_eq!(acyclic.resolve_root_input_node("a").unwrap(), "real");
     }
 }

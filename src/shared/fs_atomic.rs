@@ -83,7 +83,8 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
         .sync_all()
         .map_err(|error| FsError::new("sync temporary file", temporary.path(), error))?;
 
-    if let Some(permissions) = target_permissions {
+    let permissions = target_permissions.or_else(default_new_file_permissions);
+    if let Some(permissions) = permissions {
         temporary
             .as_file()
             .set_permissions(permissions)
@@ -96,6 +97,29 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
         .persist(dest)
         .map_err(|error| FsError::new("replace atomically", dest, error.error))?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn default_new_file_permissions() -> Option<fs::Permissions> {
+    use std::os::unix::fs::PermissionsExt;
+    let umask = read_process_umask().unwrap_or(0o022);
+    Some(fs::Permissions::from_mode(0o666 & !umask))
+}
+
+#[cfg(not(unix))]
+fn default_new_file_permissions() -> Option<fs::Permissions> {
+    None
+}
+
+#[cfg(unix)]
+fn read_process_umask() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(raw) = line.strip_prefix("Umask:") {
+            return u32::from_str_radix(raw.trim(), 8).ok();
+        }
+    }
+    None
 }
 
 /// Returns the BLAKE3 hash for an existing file.
@@ -131,11 +155,22 @@ mod tests {
         let path = temp.path().join("file.txt");
         atomic_write_file(&path, "old").expect("initial write");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let expected_new = 0o666 & !read_process_umask().unwrap_or(0o022);
+            assert_eq!(
+                fs::metadata(&path).expect("metadata").permissions().mode() & 0o777,
+                expected_new
+            );
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod 640");
+        }
+
         let original = fs::metadata(&path).expect("metadata").permissions();
         atomic_write_file(&path, "new").expect("replacement");
         let updated = fs::metadata(&path).expect("updated metadata").permissions();
 
-        assert_eq!(original.readonly(), updated.readonly());
+        assert_eq!(original, updated);
     }
 
     #[test]

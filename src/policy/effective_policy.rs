@@ -66,6 +66,11 @@ impl EffectivePolicy {
 
         let mut inputs = base.inputs.clone();
         if let Some(primary) = parsed.inputs.primary {
+            if primary.trim().is_empty() {
+                return Err(PolicyError::Invalid(
+                    "programs.nfu.inputs.primary cannot be empty".to_string(),
+                ));
+            }
             inputs.primary = primary;
         }
         if let Some(secondary) = parsed.inputs.secondary {
@@ -197,5 +202,22 @@ attr = "nixosConfigurations.host"
         ]))
         .expect("valid package payload");
         assert_eq!(packages[0].check_attr, "hello");
+    }
+
+    #[test]
+    fn nix_spec_rejects_empty_primary_input() {
+        let base = RepoConfig::parse_toml(
+            r#"
+[targets.host]
+type = "nixos"
+attr = "nixosConfigurations.host"
+"#,
+        )
+        .expect("valid base config");
+        let spec = serde_json::json!({
+            "inputs": { "primary": "  " }
+        });
+        let err = EffectivePolicy::from_nix_spec(&spec, &base).expect_err("empty primary");
+        assert!(err.to_string().contains("inputs.primary cannot be empty"));
     }
 }
