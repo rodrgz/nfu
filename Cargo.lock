@@ -330,6 +330,7 @@ dependencies = [
  "blake3",
  "clap",
  "indicatif",
+ "libc",
  "serde",
  "serde_json",
  "signal-hook",

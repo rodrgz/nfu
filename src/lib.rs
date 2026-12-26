@@ -1,8 +1,9 @@
 pub mod cli;
-pub mod config;
-pub mod engine;
-pub mod error;
-pub mod gitops;
-pub mod history;
-pub mod lockfile;
-pub mod nixops;
+mod git;
+mod history;
+mod lockfile;
+mod nix;
+mod policy;
+mod resolution;
+mod shared;
+mod transaction;

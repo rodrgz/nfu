@@ -1,0 +1,212 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use anstyle::{AnsiColor, Effects, Style};
+use serde::Serialize;
+
+use crate::lockfile::{OverrideEntry, TransitionKind};
+use crate::transaction::{InitReport, RollbackReport, RunReport, StatusReport};
+
+use super::Result;
+
+pub(super) const BOLD: Style = Style::new().effects(Effects::BOLD);
+const DIM: Style = Style::new().effects(Effects::DIMMED);
+pub(super) const CYAN: Style = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Cyan)));
+const GREEN: Style = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Green)));
+const YELLOW: Style = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Yellow)));
+const RED: Style = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Red)));
+
+pub(super) fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
+    let mut out = serde_json::to_string_pretty(value)?;
+    out.push('\n');
+    Ok(out)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusJson<'a> {
+    target: &'a str,
+    validated_commit: Option<&'a str>,
+    last_successful_build: Option<&'a str>,
+    overrides: &'a BTreeMap<String, OverrideEntry>,
+    active_count: usize,
+    last_failure_log: Option<&'a str>,
+}
+
+pub(super) fn format_status_json(r: &StatusReport) -> Result<String> {
+    to_pretty_json(&StatusJson {
+        target: &r.target,
+        validated_commit: r.validated_commit.as_deref(),
+        last_successful_build: r.last_successful_build.as_deref(),
+        overrides: &r.active_overrides,
+        active_count: r.active_overrides.len(),
+        last_failure_log: r.last_failure_log.as_deref(),
+    })
+}
+
+pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{BOLD}Target:{BOLD:#} {CYAN}{}{CYAN:#}", r.target);
+    let last_build = match (&r.last_successful_build, &r.validated_commit) {
+        (Some(ts), Some(sha)) => {
+            let date = ts.split('T').next().unwrap_or(ts);
+            format!("{date} ({DIM}{}{DIM:#})", &sha[..sha.len().min(8)])
+        }
+        (None, Some(sha)) => format!("commit {DIM}{}{DIM:#}", &sha[..sha.len().min(8)]),
+        _ => format!("{DIM}none recorded{DIM:#}"),
+    };
+    let _ = writeln!(out, "{BOLD}Last successful build:{BOLD:#} {last_build}");
+
+    if r.active_overrides.is_empty() {
+        let _ = writeln!(out, "\n{GREEN}0 active overrides{GREEN:#}");
+    } else {
+        out.push('\n');
+        let pkg_w = r
+            .active_overrides
+            .keys()
+            .map(|k| k.chars().count())
+            .max()
+            .unwrap_or(7)
+            .max(7)
+            + 4;
+        let src_w = r
+            .active_overrides
+            .values()
+            .map(|v| v.source.short_label().chars().count())
+            .max()
+            .unwrap_or(6)
+            .max(6)
+            + 4;
+        let _ = writeln!(
+            out,
+            "{BOLD}{:<pkg_w$}{:<src_w$}Reason{BOLD:#}",
+            "Package", "Source"
+        );
+        let rule_len = pkg_w + src_w + 16;
+        let _ = writeln!(out, "{DIM}{}{DIM:#}", "─".repeat(rule_len));
+        for (pkg, ov) in &r.active_overrides {
+            let _ = writeln!(
+                out,
+                "{CYAN}{:<pkg_w$}{CYAN:#}{YELLOW}{:<src_w$}{YELLOW:#}{}",
+                pkg,
+                ov.source.short_label(),
+                ov.reason.display_label()
+            );
+            if verbose && !ov.detail.is_empty() {
+                let _ = writeln!(out, "  {DIM}detail: {}{DIM:#}", ov.detail);
+            }
+        }
+        let n = r.active_overrides.len();
+        let _ = writeln!(
+            out,
+            "\n{YELLOW}{} active {}{YELLOW:#}",
+            n,
+            if n == 1 { "override" } else { "overrides" }
+        );
+    }
+
+    if let Some(log) = &r.last_failure_log {
+        let _ = writeln!(out, "{RED}Last failure diagnostic:{RED:#} {log}");
+    }
+    out
+}
+
+pub(super) fn format_run_human(r: &RunReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{BOLD}Action:{BOLD:#} {} (target: {CYAN}{}{CYAN:#})",
+        r.action, r.target
+    );
+
+    if r.input_diffs.is_empty() {
+        let _ = writeln!(out, "{BOLD}Inputs:{BOLD:#} {DIM}unchanged{DIM:#}");
+    } else {
+        let _ = writeln!(out, "{BOLD}Inputs:{BOLD:#}");
+        for d in &r.input_diffs {
+            let _ = writeln!(
+                out,
+                "  {CYAN}{}{CYAN:#}  {DIM}{}{DIM:#} -> {GREEN}{}{GREEN:#}",
+                d.name, d.old_rev, d.new_rev
+            );
+        }
+    }
+
+    if r.transitions.is_empty() {
+        let _ = writeln!(
+            out,
+            "{BOLD}Overrides:{BOLD:#} {GREEN}none active (all managed packages use primary){GREEN:#}"
+        );
+    } else {
+        let _ = writeln!(out, "{BOLD}Overrides:{BOLD:#}");
+        for t in &r.transitions {
+            let badge_style = match t.kind {
+                TransitionKind::Opened => YELLOW,
+                TransitionKind::Switched => YELLOW,
+                TransitionKind::Kept => CYAN,
+                TransitionKind::Removed => GREEN,
+            };
+            let _ = writeln!(
+                out,
+                "  {badge_style}[{}]{badge_style:#} {BOLD}{}{BOLD:#} ({} -> {}): {}",
+                t.kind.as_str(),
+                t.package,
+                t.from,
+                t.to,
+                t.reason
+            );
+        }
+    }
+
+    if let Some(sha) = &r.committed_sha {
+        let _ = writeln!(
+            out,
+            "{BOLD}Committed:{BOLD:#} {GREEN}{}{GREEN:#} (validated ref updated: {})",
+            &sha[..sha.len().min(8)],
+            r.validated_ref_updated
+        );
+    }
+    for note in &r.notes {
+        let _ = writeln!(out, "{YELLOW}Note:{YELLOW:#} {note}");
+    }
+    if r.action != "plan" {
+        let _ = writeln!(
+            out,
+            "{DIM}System activation was NOT run (activate explicitly when ready).{DIM:#}"
+        );
+    }
+    out
+}
+
+pub(super) fn format_init_human(r: &InitReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{BOLD}Initialized nfu configuration:{BOLD:#}");
+    let _ = writeln!(
+        out,
+        "  nfu.toml: {} (target: {CYAN}{}{CYAN:#} [{} -> {}])",
+        if r.created_toml { "created" } else { "kept" },
+        r.detected_target,
+        r.detected_type.as_str(),
+        r.detected_attr
+    );
+    let _ = writeln!(
+        out,
+        "  nfu.lock: {}",
+        if r.created_lock { "created" } else { "kept" }
+    );
+    if let Some(sha) = &r.baseline_validated_sha {
+        let _ = writeln!(out, "  baseline validated: {GREEN}{sha}{GREEN:#}");
+    }
+    out.push('\n');
+    out.push_str(&r.snippet);
+    out.push('\n');
+    out
+}
+
+pub(super) fn format_rollback_human(r: &RollbackReport) -> String {
+    let mut out = format!("{}\n", r.message);
+    for cmd in &r.recovery_commands {
+        let _ = writeln!(out, "  {CYAN}{cmd}{CYAN:#}");
+    }
+    out
+}

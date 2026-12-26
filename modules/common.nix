@@ -52,6 +52,12 @@ in
       description = "Path to nfu.lock relative to the flake or as a Nix path.";
     };
 
+    target = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional target name for target-scoped nfu.lock overrides.";
+    };
+
     buildCommand = mkOption {
       type = types.nullOr (types.either types.str (types.listOf types.str));
       default = null;

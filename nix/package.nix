@@ -21,6 +21,8 @@ rustPlatform.buildRustPackage {
       || base == "Cargo.lock"
       || rel == "src"
       || lib.hasPrefix "src/" rel
+      || rel == "lib"
+      || rel == "lib/discovery.nix"
       || rel == "tests"
       || lib.hasPrefix "tests/integration" rel;
   };

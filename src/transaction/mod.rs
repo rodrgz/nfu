@@ -1,0 +1,398 @@
+mod init;
+mod plan;
+mod promote;
+mod retry;
+mod rollback;
+mod status;
+#[cfg(test)]
+mod tests;
+mod update;
+pub(crate) mod workspace;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::history::{HistoryError, HistoryLedgerPort};
+use crate::lockfile::{FlakeLock, LockfileError, NfuLock, OverrideEntry, OverrideTransition};
+use crate::policy::{PackageMode, PolicyError, RepoConfig, TargetConfig, TargetType};
+use crate::resolution::{
+    CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, NixFailure,
+    NixToolchainPort, RunEvent, RunObserverPort, discover_packages, evaluate_candidate_in_worktree,
+    resolve_effective_policy,
+};
+use crate::shared::diagnostics::DiagnosticLog;
+use crate::shared::signal::check_interrupted;
+use crate::shared::time::now_utc_iso8601;
+
+use self::workspace::{GitWorkspacePort, WorktreeHandle};
+
+type Result<T> = std::result::Result<T, TransactionError>;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TransactionError {
+    #[error(transparent)]
+    Workspace(#[from] workspace::GitError),
+    #[error(transparent)]
+    Policy(#[from] PolicyError),
+    #[error(transparent)]
+    Lockfile(#[from] LockfileError),
+    #[error(transparent)]
+    History(#[from] HistoryError),
+    #[error("operation interrupted by signal; temporary state cleaned up")]
+    Interrupted,
+    #[error("{0}")]
+    Failure(String),
+    #[error("{write_error}\nFailed to restore flake.lock: {restore_error}")]
+    RestoreFlakeLock {
+        #[source]
+        write_error: workspace::GitError,
+        restore_error: workspace::GitError,
+    },
+}
+
+pub(crate) struct TransactionDeps<'a, G> {
+    pub repo: &'a G,
+    pub nix: &'a dyn NixToolchainPort,
+    pub history: &'a mut dyn HistoryLedgerPort,
+    pub observer: &'a dyn RunObserverPort,
+    pub diagnostics: &'a DiagnosticLog,
+}
+
+pub(crate) const UPDATE_INPUTS_COMMIT_MSG: &str = "chore(flake): update inputs";
+pub(crate) const UPDATE_OVERRIDES_COMMIT_MSG: &str = "chore(flake): update nfu overrides";
+pub(crate) const REVERT_ALL_COMMIT_MSG: &str = "revert(flake): restore all input updates";
+
+#[derive(Debug, Clone)]
+pub(crate) struct InitOptions {
+    pub(crate) target: Option<String>,
+    pub(crate) mode: Option<PackageMode>,
+    pub(crate) validate_baseline: bool,
+    pub(crate) force: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlanOptions {
+    pub(crate) target: Option<String>,
+    pub(crate) inputs: Vec<String>,
+    pub(crate) verbose: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UpdateOptions {
+    pub(crate) target: Option<String>,
+    pub(crate) inputs: Vec<String>,
+    pub(crate) no_commit: bool,
+    pub(crate) verbose: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RetryOptions {
+    pub(crate) target: Option<String>,
+    pub(crate) no_commit: bool,
+    pub(crate) verbose: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StatusOptions {
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RollbackMode {
+    All,
+    Input(String),
+    ToValidated,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RollbackOptions {
+    pub(crate) mode: RollbackMode,
+    pub(crate) target: Option<String>,
+    pub(crate) no_commit: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InputDiff {
+    pub(crate) name: String,
+    pub(crate) old_rev: String,
+    pub(crate) new_rev: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunReport {
+    pub(crate) action: String,
+    pub(crate) target: String,
+    pub(crate) input_diffs: Vec<InputDiff>,
+    pub(crate) transitions: Vec<OverrideTransition>,
+    pub(crate) active_overrides: BTreeMap<String, OverrideEntry>,
+    pub(crate) flake_lock_changed: bool,
+    pub(crate) nfu_lock_changed: bool,
+    pub(crate) promoted: bool,
+    pub(crate) committed_sha: Option<String>,
+    pub(crate) validated_ref_updated: bool,
+    pub(crate) notes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StatusReport {
+    pub(crate) target: String,
+    pub(crate) validated_commit: Option<String>,
+    pub(crate) last_successful_build: Option<String>,
+    pub(crate) active_overrides: BTreeMap<String, OverrideEntry>,
+    pub(crate) last_failure_log: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InitReport {
+    pub(crate) created_toml: bool,
+    pub(crate) created_lock: bool,
+    #[serde(rename = "target")]
+    pub(crate) detected_target: String,
+    #[serde(rename = "type")]
+    pub(crate) detected_type: TargetType,
+    #[serde(rename = "attr")]
+    pub(crate) detected_attr: String,
+    pub(crate) primary_input: String,
+    pub(crate) stable_input: Option<String>,
+    pub(crate) baseline_validated_sha: Option<String>,
+    #[serde(skip)]
+    pub(crate) snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RollbackReport {
+    pub(crate) mode: String,
+    pub(crate) message: String,
+    pub(crate) committed_sha: Option<String>,
+    pub(crate) recovery_commands: Vec<String>,
+}
+
+struct Candidate<'a> {
+    config: &'a RepoConfig,
+    target: &'a TargetConfig,
+    flake_lock: &'a FlakeLock,
+    base_head: &'a str,
+    dry_run_only: bool,
+    verbose: bool,
+}
+
+impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
+    fn load_config(&self) -> Result<RepoConfig> {
+        let path = self.repo.root().join("nfu.toml");
+        let raw = self.read_required(&path).map_err(|e| {
+            TransactionError::Failure(format!(
+                "{e} (run `nfu init` to initialize this repository)"
+            ))
+        })?;
+        Ok(RepoConfig::parse_toml(&raw)?)
+    }
+
+    fn read_required(&self, path: &Path) -> Result<String> {
+        self.repo.read_file(path)?.ok_or_else(|| {
+            TransactionError::Failure(format!(
+                "failed to read '{}': {}",
+                path.display(),
+                std::io::Error::from(std::io::ErrorKind::NotFound)
+            ))
+        })
+    }
+
+    fn load_flake_lock(&self, path: &Path) -> Result<FlakeLock> {
+        Ok(self.read_required(path)?.parse()?)
+    }
+
+    fn load_nfu_lock(&self, path: &Path) -> Result<NfuLock> {
+        match self.repo.read_file(path)? {
+            Some(raw) => Ok(raw.parse()?),
+            None => Ok(NfuLock::empty()),
+        }
+    }
+
+    fn ensure_flake_lock_present(&self) -> Result<()> {
+        if !self.repo.file_exists(&self.repo.root().join("flake.lock")) {
+            return Err(TransactionError::Failure(format!(
+                "flake.lock not found in '{}'",
+                self.repo.root().display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn evaluate_candidate(
+        &self,
+        worktree: &G::Worktree,
+        candidate: Candidate<'_>,
+    ) -> std::result::Result<CandidateEvalResult, EvalDiag> {
+        let Candidate {
+            config,
+            target,
+            flake_lock,
+            base_head,
+            dry_run_only,
+            verbose,
+        } = candidate;
+        let worktree_lock_path = worktree.path().join(&config.lock_file);
+        let worktree_lock = self
+            .load_nfu_lock(&worktree_lock_path)
+            .unwrap_or_else(|_| NfuLock::empty());
+        let write_lock = |lock: &NfuLock| {
+            self.repo
+                .write_file(&worktree_lock_path, &lock.to_pretty_string())
+                .and_then(|()| worktree.ensure_tracked_in_worktree(&config.lock_file))
+                .map_err(|err| {
+                    let kind = if err.is_interrupted() {
+                        EvalFailureKind::Interrupted
+                    } else {
+                        EvalFailureKind::Other
+                    };
+                    EvalDiag::from_error(err, kind)
+                })
+        };
+        let discover_baseline = |policy: &crate::policy::EffectivePolicy| {
+            let baseline = self.repo.create_worktree(base_head).map_err(|err| {
+                let kind = if err.is_interrupted() {
+                    EvalFailureKind::Interrupted
+                } else {
+                    EvalFailureKind::Other
+                };
+                EvalDiag::from_error(err, kind)
+            })?;
+            let base_policy =
+                match resolve_effective_policy(self.nix, baseline.path(), config, target) {
+                    Ok(base_policy) => base_policy,
+                    Err(err) if err.aborts_resolution() => {
+                        return Err(baseline_discovery_error(err));
+                    }
+                    Err(_) => policy.clone(),
+                };
+            discover_packages(self.nix, baseline.path(), target, &base_policy)
+                .map_err(baseline_discovery_error)
+        };
+        evaluate_candidate_in_worktree(EvaluationContext {
+            nix: self.nix,
+            history: self.history,
+            observer: self.observer,
+            worktree: worktree.path(),
+            config,
+            target,
+            candidate_flake_lock: flake_lock,
+            worktree_lock,
+            write_lock: &write_lock,
+            discover_baseline: &discover_baseline,
+            dry_run_only,
+            verbose,
+        })
+    }
+
+    fn report_progress(&self, message: impl AsRef<str>) {
+        self.observer.emit(RunEvent::Status(message.as_ref()));
+    }
+
+    fn verbose(&self, message: impl AsRef<str>) {
+        self.observer.emit(RunEvent::Verbose(message.as_ref()));
+    }
+
+    fn clear(&self) {
+        self.observer.emit(RunEvent::Clear);
+    }
+
+    fn record_failure_msg(
+        &self,
+        action: &str,
+        target: &str,
+        headline: &str,
+        details: &str,
+    ) -> String {
+        let content = format!(
+            "Timestamp: {}\nAction: {}\nTarget: {}\nSummary: {}\n\n{}\n",
+            now_utc_iso8601(),
+            action,
+            target,
+            headline,
+            details,
+        );
+        match self.diagnostics.write(&content) {
+            Ok(path) => format!(
+                "{}\nDiagnostic log preserved at: {}",
+                headline,
+                path.display()
+            ),
+            Err(_) => headline.to_string(),
+        }
+    }
+
+    fn record_failure(
+        &self,
+        action: &str,
+        target: &str,
+        headline: &str,
+        details: &str,
+    ) -> TransactionError {
+        TransactionError::Failure(self.record_failure_msg(action, target, headline, details))
+    }
+}
+
+fn baseline_discovery_error(err: NixFailure) -> EvalDiag {
+    EvalDiag::from_nix(
+        err,
+        "network error discovering baseline packages",
+        "baseline package discovery failed",
+        EvalFailureKind::LocalModule,
+    )
+}
+
+fn append_empty_packages_warning(eval: &CandidateEvalResult, notes: &mut Vec<String>) {
+    if eval.policy.fallback.enable && eval.packages.is_empty() {
+        match eval.policy.packages.mode {
+            PackageMode::Explicit => notes.push(
+                "Warning: packages.mode = \"explicit\" has an empty include list; no packages are managed for fallback. Add package names to [packages].include in nfu.toml (or switch to mode = \"auto\")."
+                    .to_string(),
+            ),
+            PackageMode::Auto => notes.push(
+                "Warning: automatic package discovery found 0 independent user applications for this target."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+fn compute_input_diffs(old: &FlakeLock, new: &FlakeLock) -> Vec<InputDiff> {
+    let mut names = BTreeSet::new();
+    for n in old.root_input_names() {
+        names.insert(n);
+    }
+    for n in new.root_input_names() {
+        names.insert(n);
+    }
+    let mut diffs = Vec::new();
+    for name in names {
+        let old_rev = old
+            .root_input_locked(&name)
+            .ok()
+            .map(|l| l.short_rev().to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let new_rev = new
+            .root_input_locked(&name)
+            .ok()
+            .map(|l| l.short_rev().to_string())
+            .unwrap_or_else(|| "-".to_string());
+        if old_rev != new_rev {
+            diffs.push(InputDiff {
+                name,
+                old_rev,
+                new_rev,
+            });
+        }
+    }
+    diffs
+}
+
+fn short_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(8)]
+}

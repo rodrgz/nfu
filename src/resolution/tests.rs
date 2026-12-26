@@ -1,0 +1,385 @@
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+
+use crate::history::{ApprovedBuildRecord, HistoryError, HistoryLedgerPort, LastKnownGood};
+use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
+use crate::policy::RepoConfig;
+
+use super::*;
+
+#[derive(Default)]
+pub(crate) struct TestNix {
+    dry_runs: RefCell<VecDeque<Result<DryRunPlan, NixFailure>>>,
+    discovery_failure: Option<NixFailureKind>,
+    raw_failure: Option<NixFailureKind>,
+    allow_local_build: bool,
+    remote: RefCell<VecDeque<bool>>,
+}
+
+impl NixToolchainPort for TestNix {
+    fn flake_show_json(&self, _: &Path) -> Result<Value, NixFailure> {
+        Ok(Value::Null)
+    }
+
+    fn flake_update(&self, _: &Path, _: &[String]) -> Result<(), NixFailure> {
+        Ok(())
+    }
+
+    fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
+        Ok(())
+    }
+
+    fn try_eval_module_spec(
+        &self,
+        _: &Path,
+        _: &TargetConfig,
+    ) -> Result<Option<Value>, NixFailure> {
+        Ok(None)
+    }
+
+    fn discover_packages_via_module(
+        &self,
+        _: &Path,
+        _: &TargetConfig,
+    ) -> Result<Vec<ManagedPackage>, NixFailure> {
+        unreachable!()
+    }
+
+    fn discover_packages_auto_standalone(
+        &self,
+        _: &Path,
+        _: &TargetConfig,
+        _: &str,
+        _: &PackagesConfig,
+    ) -> Result<Vec<ManagedPackage>, NixFailure> {
+        unreachable!()
+    }
+
+    fn resolve_explicit_packages(
+        &self,
+        _: &Path,
+        _: &TargetConfig,
+        _: &PackagesConfig,
+    ) -> Result<Vec<ManagedPackage>, NixFailure> {
+        match self.discovery_failure {
+            Some(kind) => Err(failure(kind)),
+            None => Ok(vec![package(self.allow_local_build)]),
+        }
+    }
+
+    fn eval_raw(&self, _: &Path, _: &str) -> Result<String, NixFailure> {
+        match self.raw_failure {
+            Some(kind) => Err(failure(kind)),
+            None => Ok(DRV.to_string()),
+        }
+    }
+
+    fn dry_run_installables(&self, _: &Path, _: &[String]) -> Result<DryRunPlan, NixFailure> {
+        self.dry_runs
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected dry run")
+    }
+
+    fn configured_substituters(&self, _: &Path) -> Vec<String> {
+        vec!["https://cache.nixos.org".to_string()]
+    }
+
+    fn remote_caches_have_closure(
+        &self,
+        _: &Path,
+        _: &str,
+        _: &[String],
+    ) -> Result<bool, NixFailure> {
+        Ok(self
+            .remote
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected remote cache query"))
+    }
+
+    fn build_no_link(
+        &self,
+        _: &Path,
+        _: &str,
+        _: Option<&[String]>,
+        _: bool,
+    ) -> Result<(), NixFailure> {
+        panic!("unexpected local build")
+    }
+
+    fn flake_check(&self, _: &Path, _: bool) -> Result<(), NixFailure> {
+        unreachable!()
+    }
+
+    fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String> {
+        drvs.to_vec()
+    }
+}
+
+const DRV: &str = "/nix/store/11111111111111111111111111111111-firefox.drv";
+
+fn package(allow_local_build: bool) -> ManagedPackage {
+    ManagedPackage {
+        attr: "firefox".to_string(),
+        check_attr: "firefox".to_string(),
+        allow_local_build,
+        eval_ok: true,
+        drv_path: DRV.to_string(),
+        version: "1".to_string(),
+    }
+}
+
+fn failure(kind: NixFailureKind) -> NixFailure {
+    NixFailure {
+        kind,
+        command: "nix".to_string(),
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "fixture stderr".to_string(),
+        summary: "fixture diagnostic".to_string(),
+    }
+}
+
+fn cache_miss() -> Result<DryRunPlan, NixFailure> {
+    Ok(DryRunPlan {
+        will_be_built: vec![DRV.to_string()],
+        ..Default::default()
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct TestHistory {
+    lookups: Cell<usize>,
+    pub records: Vec<ApprovedBuildRecord>,
+    pub fail_append: bool,
+}
+
+impl HistoryLedgerPort for TestHistory {
+    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<(), HistoryError> {
+        if self.fail_append {
+            return Err(HistoryError::Invalid(
+                "failed to append history".to_string(),
+            ));
+        }
+        self.records.push(record.clone());
+        Ok(())
+    }
+
+    fn last_working_primary(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<LastKnownGood>, HistoryError> {
+        self.lookups.set(self.lookups.get() + 1);
+        Ok(Some(LastKnownGood {
+            locked: LockedSource::from_json(&serde_json::json!({
+                "type": "github", "owner": "NixOS", "repo": "nixpkgs",
+                "rev": "known-good", "narHash": "sha256-good="
+            }))
+            .unwrap(),
+            approved_commit: "baseline".to_string(),
+        }))
+    }
+
+    fn latest_for_target(&self, _: &str) -> Result<Option<ApprovedBuildRecord>, HistoryError> {
+        Ok(None)
+    }
+}
+
+pub(crate) struct TestObserver;
+
+impl RunObserverPort for TestObserver {
+    fn emit(&self, _: RunEvent<'_>) {}
+}
+
+pub(crate) fn config(remote_cache_check: bool) -> RepoConfig {
+    RepoConfig::parse_toml(&format!(
+        r#"
+version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+stable = "nixpkgs-stable"
+
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+checks = true
+
+[fallback]
+enable = true
+prefer_binary_cache = true
+allow_stable = true
+allow_last_known_good = true
+remote_cache_check = {remote_cache_check}
+
+[packages]
+mode = "explicit"
+include = ["firefox"]
+"#
+    ))
+    .unwrap()
+}
+
+pub(crate) const FLAKE_LOCK: &str = r#"{
+    "version": 7,
+    "root": "root",
+    "nodes": {
+        "root": {"inputs": {"nixpkgs": "nixpkgs"}},
+        "nixpkgs": {"locked": {
+            "type": "github", "owner": "NixOS", "repo": "nixpkgs",
+            "rev": "candidate", "narHash": "sha256-candidate="
+        }}
+    }
+}"#;
+
+fn evaluate(
+    nix: &TestNix,
+    history: &TestHistory,
+    remote: bool,
+    writes: &mut Vec<NfuLock>,
+) -> Result<CandidateEvalResult, EvalDiag> {
+    let config = config(remote);
+    let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
+    let writes = RefCell::new(writes);
+    evaluate_candidate_in_worktree(EvaluationContext {
+        nix,
+        history,
+        observer: &TestObserver,
+        worktree: Path::new("/worktree"),
+        config: &config,
+        target: config.select_target(None).unwrap(),
+        candidate_flake_lock: &candidate_flake_lock,
+        worktree_lock: NfuLock::empty(),
+        write_lock: &|lock| {
+            writes.borrow_mut().push(lock.clone());
+            Ok(())
+        },
+        discover_baseline: &|_| Ok(vec![package(false)]),
+        dry_run_only: true,
+        verbose: false,
+    })
+}
+
+#[test]
+fn primary_passes_without_overrides() {
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    assert!(
+        evaluate(&nix, &history, false, &mut Vec::new())
+            .unwrap()
+            .selected_overrides
+            .is_empty()
+    );
+    assert_eq!(history.lookups.get(), 0);
+}
+
+#[test]
+fn primary_cache_miss_falls_back_to_stable_then_lkg() {
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let mut writes = Vec::new();
+    let result = evaluate(&nix, &history, false, &mut writes).unwrap();
+    assert!(matches!(
+        writes[2].global_overrides()["firefox"].source,
+        OverrideSource::Input { .. }
+    ));
+    assert!(matches!(
+        result.selected_overrides["firefox"].source,
+        OverrideSource::LastKnownGood { .. }
+    ));
+    assert_eq!(history.lookups.get(), 1);
+    assert!(nix.dry_runs.borrow().is_empty());
+}
+
+#[test]
+fn network_inconclusive_aborts_without_fallback() {
+    aborts_without_fallback(
+        NixFailureKind::NetworkInconclusive,
+        EvalFailureKind::Network,
+    );
+}
+
+#[test]
+fn interrupted_aborts_without_triggering_fallback() {
+    aborts_without_fallback(NixFailureKind::Interrupted, EvalFailureKind::Interrupted);
+}
+
+fn aborts_without_fallback(failure_kind: NixFailureKind, expected_kind: EvalFailureKind) {
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), Err(failure(failure_kind))])),
+        ..Default::default()
+    };
+    let mut writes = Vec::new();
+    let history = TestHistory::default();
+    let result = evaluate(&nix, &history, false, &mut writes);
+    assert!(matches!(result, Err(ref diag) if diag.kind == expected_kind));
+    assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
+    assert_eq!(history.lookups.get(), 0);
+}
+
+#[test]
+fn baseline_probe_propagates_network_inconclusive() {
+    baseline_probe_failure(
+        NixFailureKind::NetworkInconclusive,
+        EvalFailureKind::Network,
+    );
+}
+
+#[test]
+fn baseline_probe_propagates_interruption() {
+    baseline_probe_failure(NixFailureKind::Interrupted, EvalFailureKind::Interrupted);
+}
+
+fn baseline_probe_failure(failure_kind: NixFailureKind, expected_kind: EvalFailureKind) {
+    let nix = TestNix {
+        discovery_failure: Some(NixFailureKind::EvalOrBuildFailure),
+        raw_failure: Some(failure_kind),
+        ..Default::default()
+    };
+    let mut writes = Vec::new();
+    let result = evaluate(&nix, &TestHistory::default(), false, &mut writes);
+    assert!(
+        matches!(result, Err(ref diag) if diag.kind == expected_kind && diag.log.contains("fixture stderr"))
+    );
+    assert_eq!(writes.len(), 1);
+}
+
+#[test]
+fn allow_local_build_dry_run_records_planned_local_build() {
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
+        allow_local_build: true,
+        ..Default::default()
+    };
+    let result = evaluate(&nix, &TestHistory::default(), false, &mut Vec::new()).unwrap();
+    assert_eq!(result.planned_local_builds, ["firefox"]);
+    assert!(result.selected_overrides.is_empty());
+}
+
+#[test]
+fn remote_cache_check_triggers_fallback_on_missing_closure() {
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([(); 3].map(|_| Ok(DryRunPlan::default())))),
+        remote: RefCell::new(VecDeque::from([false, true])),
+        ..Default::default()
+    };
+    let result = evaluate(&nix, &TestHistory::default(), true, &mut Vec::new()).unwrap();
+    assert!(
+        matches!(&result.selected_overrides["firefox"].source, OverrideSource::Input { input } if input == "nixpkgs-stable")
+    );
+    assert!(nix.remote.borrow().is_empty());
+}

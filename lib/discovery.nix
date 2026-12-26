@@ -1,5 +1,18 @@
 let
-  overlaysLib = import ./overlays.nix;
+  # Keep discovery self-contained: this file is embedded in the Rust binary and
+  # evaluated through `builtins.toFile`, where relative imports are unavailable.
+  mkChannelPkgs =
+    src: system: prevConfig:
+    import src {
+      localSystem.system = system;
+      config = {
+        allowUnfree = prevConfig.allowUnfree or false;
+        permittedInsecurePackages = prevConfig.permittedInsecurePackages or [ ];
+      }
+      // (
+        if prevConfig ? allowUnfreePredicate then { inherit (prevConfig) allowUnfreePredicate; } else { }
+      );
+    };
 
   # Nixpkgs fixed-point / package-set API attributes (not installable packages).
   nixpkgsInternalAttrs = [
@@ -226,7 +239,14 @@ let
       policy ? { },
     }:
     let
-      sortedAttrs = builtins.sort builtins.lessThan include;
+      sortedAttrs = builtins.attrNames (
+        builtins.listToAttrs (
+          map (attr: {
+            name = attr;
+            value = true;
+          }) include
+        )
+      );
     in
     map (
       attr:
@@ -235,7 +255,7 @@ let
       in
       buildPackageEntry {
         inherit pkgs attr;
-        checkAttr = p.checkAttr or attr;
+        checkAttr = if (p.checkAttr or null) != null then p.checkAttr else attr;
         policyOverrides = policy;
       }
     ) sortedAttrs;
@@ -296,9 +316,7 @@ let
         nixpkgsPathStr = toString targetPkgs.path;
         rawPrimaryPkgs =
           if primaryInput != null then
-            overlaysLib.mkChannelPkgs primaryInput targetPkgs.stdenv.hostPlatform.system (
-              targetPkgs.config or { }
-            )
+            mkChannelPkgs primaryInput targetPkgs.stdenv.hostPlatform.system (targetPkgs.config or { })
           else
             null;
 

@@ -2,7 +2,7 @@ use std::env;
 use std::process;
 
 use anstyle::{AnsiColor, Effects, Style};
-use nfu::error::NfuError;
+use nfu::cli::CliError;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -10,7 +10,7 @@ fn main() {
         Ok(output) => {
             anstream::print!("{}", output);
         }
-        Err(NfuError::Cli(err)) => {
+        Err(CliError::Arguments(err)) => {
             err.exit();
         }
         Err(err) => {

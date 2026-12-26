@@ -1,0 +1,347 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
+
+use super::{LockfileError, Result};
+
+const ALLOWED_LOCKED_FIELDS: &[&str] = &[
+    "type", "owner", "repo", "rev", "narHash", "url", "host", "dir", "ref",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedSource {
+    pub fields: BTreeMap<String, String>,
+}
+
+impl Serialize for LockedSource {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.fields.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LockedSource {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = BTreeMap::<String, Value>::deserialize(deserializer)?;
+        let mut fields = BTreeMap::new();
+        for &key in ALLOWED_LOCKED_FIELDS {
+            if let Some(value) = raw.get(key).and_then(Value::as_str)
+                && !value.is_empty()
+            {
+                fields.insert(key.to_string(), value.to_string());
+            }
+        }
+
+        if !fields.contains_key("type") || !fields.contains_key("narHash") {
+            return Err(serde::de::Error::custom(
+                "locked source must contain non-empty 'type' and 'narHash'",
+            ));
+        }
+
+        match fields.get("type").map(String::as_str) {
+            Some("github" | "gitlab" | "sourcehut") => {
+                for required in ["owner", "repo", "rev"] {
+                    if !fields.contains_key(required) {
+                        return Err(serde::de::Error::custom(format!(
+                            "locked source must include non-empty '{required}'"
+                        )));
+                    }
+                }
+            }
+            Some("tarball") => {
+                if !fields.contains_key("url") {
+                    return Err(serde::de::Error::custom(
+                        "locked tarball source must include non-empty 'url'",
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        Ok(Self { fields })
+    }
+}
+
+impl LockedSource {
+    pub fn from_json(value: &Value) -> Result<Self> {
+        serde_json::from_value(value.clone())
+            .map_err(|error| LockfileError::Invalid(format!("invalid locked source: {}", error)))
+    }
+
+    pub fn rev(&self) -> Option<&str> {
+        self.fields.get("rev").map(String::as_str)
+    }
+
+    pub fn short_rev(&self) -> &str {
+        match self.rev() {
+            Some(revision) if revision.len() >= 12 => &revision[..12],
+            Some(revision) => revision,
+            None => self
+                .fields
+                .get("narHash")
+                .map(String::as_str)
+                .unwrap_or("unknown"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FlakeLock {
+    raw: Value,
+}
+
+impl FromStr for FlakeLock {
+    type Err = LockfileError;
+
+    fn from_str(content: &str) -> Result<Self> {
+        let raw: Value = serde_json::from_str(content)?;
+        if raw.get("nodes").and_then(Value::as_object).is_none() {
+            return Err(LockfileError::Invalid(
+                "flake.lock: missing 'nodes' object".to_string(),
+            ));
+        }
+        Ok(Self { raw })
+    }
+}
+
+impl FlakeLock {
+    pub fn to_pretty_string(&self) -> String {
+        let mut output =
+            serde_json::to_string_pretty(&self.raw).expect("FlakeLock JSON serialization");
+        output.push('\n');
+        output
+    }
+
+    pub fn root_input_names(&self) -> Vec<String> {
+        let Some(nodes) = self.raw.get("nodes").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let Some(root) = nodes.get("root").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let Some(inputs) = root.get("inputs").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        inputs.keys().cloned().collect()
+    }
+
+    /// Resolves the actual node name for a root input and follows `follows`
+    /// paths and aliases.
+    pub fn resolve_root_input_node(&self, input_name: &str) -> Result<String> {
+        let nodes = self
+            .raw
+            .get("nodes")
+            .and_then(Value::as_object)
+            .ok_or_else(|| LockfileError::Invalid("flake.lock: missing 'nodes'".to_string()))?;
+        let root_inputs = nodes
+            .get("root")
+            .and_then(|value| value.get("inputs"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                LockfileError::Invalid("flake.lock: missing 'nodes.root.inputs'".to_string())
+            })?;
+        let reference = root_inputs.get(input_name).ok_or_else(|| {
+            LockfileError::Invalid(format!("input '{}' not found in flake.lock", input_name))
+        })?;
+        resolve_input_ref(nodes, reference)
+    }
+
+    pub fn root_input_locked(&self, input_name: &str) -> Result<LockedSource> {
+        let node_name = self.resolve_root_input_node(input_name)?;
+        let locked = self
+            .raw
+            .get("nodes")
+            .and_then(|value| value.get(&node_name))
+            .and_then(|value| value.get("locked"))
+            .ok_or_else(|| {
+                LockfileError::Invalid(format!(
+                    "flake.lock: node '{}' for input '{}' has no 'locked' section",
+                    node_name, input_name
+                ))
+            })?;
+        LockedSource::from_json(locked)
+    }
+
+    pub fn root_input_rev(&self, input_name: &str) -> Option<String> {
+        self.root_input_locked(input_name)
+            .ok()
+            .and_then(|locked| locked.rev().map(str::to_string))
+    }
+
+    /// Restores one root input and all transitive nodes reachable from it in
+    /// `baseline`.
+    pub fn restore_input_from(&self, baseline: &FlakeLock, input_name: &str) -> Result<FlakeLock> {
+        let base_nodes = baseline
+            .raw
+            .get("nodes")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                LockfileError::Invalid("baseline flake.lock missing 'nodes'".to_string())
+            })?;
+        let base_root_inputs = base_nodes
+            .get("root")
+            .and_then(|value| value.get("inputs"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                LockfileError::Invalid(
+                    "baseline flake.lock missing 'nodes.root.inputs'".to_string(),
+                )
+            })?;
+        let base_ref = base_root_inputs
+            .get(input_name)
+            .ok_or_else(|| {
+                LockfileError::Invalid(format!(
+                    "input '{}' not found in baseline flake.lock",
+                    input_name
+                ))
+            })?
+            .clone();
+        let start_node = resolve_input_ref(base_nodes, &base_ref)?;
+
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(start_node);
+        while let Some(node_name) = queue.pop_front() {
+            if !seen.insert(node_name.clone()) {
+                continue;
+            }
+            let node = base_nodes.get(&node_name).ok_or_else(|| {
+                LockfileError::Invalid(format!(
+                    "missing node '{}' in baseline flake.lock",
+                    node_name
+                ))
+            })?;
+            if let Some(child_inputs) = node.get("inputs").and_then(Value::as_object) {
+                for child_ref in child_inputs.values() {
+                    if let Some(child_name) = child_ref.as_str()
+                        && !seen.contains(child_name)
+                    {
+                        queue.push_back(child_name.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut updated = self.raw.clone();
+        let current_nodes = updated
+            .as_object_mut()
+            .and_then(|object| object.get_mut("nodes"))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| LockfileError::Invalid("flake.lock missing 'nodes'".to_string()))?;
+        for node_name in &seen {
+            if let Some(base_node) = base_nodes.get(node_name) {
+                current_nodes.insert(node_name.clone(), base_node.clone());
+            }
+        }
+        let current_root_inputs = current_nodes
+            .get_mut("root")
+            .and_then(Value::as_object_mut)
+            .and_then(|object| object.get_mut("inputs"))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| {
+                LockfileError::Invalid("flake.lock missing 'nodes.root.inputs'".to_string())
+            })?;
+        current_root_inputs.insert(input_name.to_string(), base_ref);
+
+        Ok(FlakeLock { raw: updated })
+    }
+}
+
+fn resolve_input_ref(nodes: &Map<String, Value>, reference: &Value) -> Result<String> {
+    if let Some(name) = reference.as_str() {
+        return Ok(name.to_string());
+    }
+    if let Some(path) = reference.as_array() {
+        let mut current_node = "root".to_string();
+        for step in path {
+            let key = step.as_str().ok_or_else(|| {
+                LockfileError::Invalid("flake.lock: non-string follows path step".to_string())
+            })?;
+            let next_ref = nodes
+                .get(&current_node)
+                .and_then(|node| node.get("inputs"))
+                .and_then(|inputs| inputs.get(key))
+                .ok_or_else(|| {
+                    LockfileError::Invalid(format!(
+                        "flake.lock: broken follows reference '{}' from node '{}'",
+                        key, current_node
+                    ))
+                })?;
+            current_node = resolve_input_ref(nodes, next_ref)?;
+        }
+        return Ok(current_node);
+    }
+    Err(LockfileError::Invalid(
+        "flake.lock: invalid input reference type".to_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source_json(source: &str) -> Value {
+        serde_json::from_str(source).expect("valid JSON")
+    }
+
+    #[test]
+    fn validates_git_locked_source_fields() {
+        let missing_rev = source_json(
+            r#"{"type":"github","owner":"nixos","repo":"nixpkgs","narHash":"sha256-a"}"#,
+        );
+        let error = LockedSource::from_json(&missing_rev).expect_err("rev is required");
+        assert!(error.to_string().contains("'rev'"));
+    }
+
+    #[test]
+    fn validates_tarball_locked_source_url() {
+        let missing_url = source_json(r#"{"type":"tarball","narHash":"sha256-a"}"#);
+        let error = LockedSource::from_json(&missing_url).expect_err("url is required");
+        assert!(error.to_string().contains("'url'"));
+    }
+
+    #[test]
+    fn resolves_aliased_nixpkgs_node_and_restores_bfs() {
+        let base_str = r#"{
+          "nodes": {
+            "root": { "inputs": { "nixpkgs": "nixpkgs_3", "other": "other" } },
+            "nixpkgs_3": {
+              "inputs": { "child": "child_a" },
+              "locked": { "type": "github", "owner": "nixos", "repo": "nixpkgs", "rev": "aaaa", "narHash": "sha256-aaa" }
+            },
+            "child_a": { "locked": { "type": "github", "owner": "o", "repo": "r", "rev": "1111", "narHash": "sha256-111" } },
+            "other": { "locked": { "type": "github", "owner": "o", "repo": "other", "rev": "oooo", "narHash": "sha256-ooo" } }
+          },
+          "root": "root",
+          "version": 7
+        }"#;
+        let current_str = r#"{
+          "nodes": {
+            "root": { "inputs": { "nixpkgs": "nixpkgs_3", "other": "other" } },
+            "nixpkgs_3": {
+              "inputs": { "child": "child_a" },
+              "locked": { "type": "github", "owner": "nixos", "repo": "nixpkgs", "rev": "bbbb", "narHash": "sha256-bbb" }
+            },
+            "child_a": { "locked": { "type": "github", "owner": "o", "repo": "r", "rev": "2222", "narHash": "sha256-222" } },
+            "other": { "locked": { "type": "github", "owner": "o", "repo": "other", "rev": "pppp", "narHash": "sha256-ppp" } }
+          },
+          "root": "root",
+          "version": 7
+        }"#;
+        let baseline = FlakeLock::from_str(base_str).expect("valid baseline");
+        let current = FlakeLock::from_str(current_str).expect("valid current");
+        assert_eq!(current.root_input_rev("nixpkgs").as_deref(), Some("bbbb"));
+        let restored = current
+            .restore_input_from(&baseline, "nixpkgs")
+            .expect("restore input");
+        assert_eq!(restored.root_input_rev("nixpkgs").as_deref(), Some("aaaa"));
+        assert_eq!(restored.root_input_rev("other").as_deref(), Some("pppp"));
+    }
+}

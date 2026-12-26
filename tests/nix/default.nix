@@ -147,57 +147,71 @@ let
       basePrev
       basePrev;
 
-  # Evaluate a minimal NixOS module importing nfu.nixosModules.default.
-  evalNixosModule = lib.evalModules {
-    modules = [
-      (
-        { lib, ... }:
+  moduleLockFile = builtins.toFile "nfu-module-test.lock" (builtins.toJSON multiTargetLock);
+
+  evalSystemModule =
+    module:
+    lib.evalModules {
+      specialArgs.inputs.nixpkgs-stable = fakeStableSrc;
+      modules = [
+        (
+          { lib, ... }:
+          {
+            options = {
+              environment.systemPackages = lib.mkOption {
+                type = lib.types.listOf lib.types.package;
+                default = [ ];
+              };
+              nixpkgs.overlays = lib.mkOption {
+                type = lib.types.listOf lib.types.unspecified;
+                default = [ ];
+              };
+              assertions = lib.mkOption {
+                type = lib.types.listOf lib.types.attrs;
+                default = [ ];
+              };
+            };
+            config._module.args.pkgs = pkgs;
+          }
+        )
+        module
         {
-          options = {
-            environment.systemPackages = lib.mkOption {
-              type = lib.types.listOf lib.types.package;
-              default = [ ];
+          programs.nfu = {
+            enable = true;
+            applyOverlay = true;
+            lockFile = moduleLockFile;
+            target = "lambda";
+            buildCommand = [
+              "nix"
+              "build"
+              "--no-link"
+              "--no-update-lock-file"
+              "-L"
+              "{target}"
+            ];
+            inputs = {
+              primary = "nixpkgs";
+              stable = "nixpkgs-stable";
             };
-            nixpkgs.overlays = lib.mkOption {
-              type = lib.types.listOf lib.types.unspecified;
-              default = [ ];
-            };
-            assertions = lib.mkOption {
-              type = lib.types.listOf lib.types.attrs;
-              default = [ ];
+            fallback.remoteCaches = [
+              "https://cache.nixos.org"
+              "https://custom.cachix.org"
+            ];
+            packages = {
+              mode = "explicit";
+              include = [ "hello" ];
             };
           };
-          config._module.args.pkgs = pkgs;
         }
-      )
-      self.nixosModules.default
-      {
-        programs.nfu = {
-          enable = true;
-          buildCommand = [
-            "nix"
-            "build"
-            "--no-link"
-            "--no-update-lock-file"
-            "-L"
-            "{target}"
-          ];
-          inputs = {
-            primary = "nixpkgs";
-            stable = "nixpkgs-stable";
-          };
-          fallback.remoteCaches = [
-            "https://cache.nixos.org"
-            "https://custom.cachix.org"
-          ];
-          packages = {
-            mode = "explicit";
-            include = [ "hello" ];
-          };
-        };
-      }
-    ];
-  };
+      ];
+    };
+
+  evalNixosModule = evalSystemModule self.nixosModules.default;
+  evalDarwinModule = evalSystemModule self.darwinModules.default;
+
+  moduleOverlayApplied = (builtins.head evalNixosModule.config.nixpkgs.overlays) basePrev basePrev;
+
+  darwinOverlayApplied = (builtins.head evalDarwinModule.config.nixpkgs.overlays) basePrev basePrev;
 
   # Evaluate a minimal Home Manager module importing nfu.homeManagerModules.default.
   evalHomeModule = lib.evalModules {
@@ -227,7 +241,10 @@ let
 
   explicitDiscovered = nfuLib.discoverExplicit {
     inherit pkgs;
-    include = [ "hello" ];
+    include = [
+      "hello"
+      "hello"
+    ];
   };
 in
 {
@@ -263,6 +280,28 @@ in
           }
         )).success;
       message = "last-known-good override without narHash must fail pure evaluation validation";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.sanitizeLocked "foo" {
+            type = "github";
+            owner = "NixOS";
+            repo = "nixpkgs";
+            narHash = "sha256-test=";
+          }
+        )).success;
+      message = "a locked GitHub source must include its revision";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.sanitizeLocked "foo" {
+            type = "tarball";
+            narHash = "sha256-test=";
+          }
+        )).success;
+      message = "a locked tarball source must include its URL";
     }
     {
       condition =
@@ -331,8 +370,17 @@ in
             "https://custom.cachix.org"
           ]
         && evalNixosModule.config.programs.nfu._internal.spec.packages.include == [ "hello" ]
+        && evalNixosModule.config.programs.nfu.target == "lambda"
+        && evalNixosModule.config.programs.nfu.applyOverlay == true
+        && moduleOverlayApplied.qutebrowser.name == "qutebrowser-stable"
         && builtins.elem nfuPackage evalNixosModule.config.environment.systemPackages;
       message = "nixosModules.default must export _internal.spec (including buildCommand and remoteCaches) and install nfu package";
+    }
+    {
+      condition =
+        darwinOverlayApplied.qutebrowser.name == "qutebrowser-stable"
+        && builtins.elem nfuPackage evalDarwinModule.config.environment.systemPackages;
+      message = "darwinModules.default must apply the selected target overlay and install nfu";
     }
     {
       condition =

@@ -1,8 +1,10 @@
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -129,6 +131,10 @@ case "$sub" in
         exit 0
         ;;
       update)
+        if [ "$(read_flag block-update)" = "1" ]; then
+          printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
+          exec sleep 60
+        fi
         next_lock="$STATE_DIR/next-flake.lock"
         if [ -f "$next_lock" ]; then
           cp "$next_lock" flake.lock
@@ -175,7 +181,7 @@ case "$sub" in
       printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev"
       exit 0
     fi
-    if echo "$all_args" | grep -q "nixosConfigurations.lambda" && echo "$all_args" | grep -q "tagOverlay"; then
+    if echo "$all_args" | grep -q "nixosConfigurations.lambda" && echo "$all_args" | grep -q "mkTagOverlay"; then
       rev="$(cur_rev)"
       printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev"
       exit 0
@@ -257,7 +263,12 @@ case "$sub" in
       # Actual full or package build
       rule_key="$rev:$src"
       rule="$(read_flag "build-$rule_key" "ok")"
-      if [ "$rule" = "fail" ]; then
+      if [ "$rule" = "network" ]; then
+        echo "checking substituter for $rule_key"
+        echo "error: unable to download narinfo: Couldn't resolve host name (6)" >&2
+        echo "build ended without a cache result" >&2
+        exit 1
+      elif [ "$rule" = "fail" ]; then
         echo "error: build failed for $rule_key" >&2
         exit 1
       fi
@@ -308,16 +319,20 @@ exit 1
         String::from_utf8_lossy(&out.stdout).to_string()
     }
 
-    fn run_nfu(&self, args: &[&str]) -> Output {
+    fn nfu_command(&self, args: &[&str]) -> Command {
         let bin = env!("CARGO_BIN_EXE_nfu");
         let old_path = std::env::var("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", self.bin_dir.display(), old_path);
-        Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .current_dir(&self.repo_dir)
             .env("PATH", new_path)
-            .args(args)
-            .output()
-            .expect("run nfu")
+            .args(args);
+        command
+    }
+
+    fn run_nfu(&self, args: &[&str]) -> Output {
+        self.nfu_command(args).output().expect("run nfu")
     }
 
     fn read_nfu_lock(&self) -> String {
@@ -558,7 +573,10 @@ fn retry_handles_external_lock_and_discovers_recovery_without_history() {
     h.set_state("rule-rev-broken:stable", "cache-miss");
 
     let out = h.run_nfu(&["retry"]);
-    assert!(!out.status.success(), "retry should fail when all origins fail");
+    assert!(
+        !out.status.success(),
+        "retry should fail when all origins fail"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("Verified recovery baseline found"));
     assert!(stderr.contains("git worktree add --detach"));
@@ -605,6 +623,112 @@ fn network_error_and_local_module_error_abort_without_fallback() {
     let err_mod = String::from_utf8_lossy(&out_mod.stderr);
     assert!(err_mod.to_ascii_lowercase().contains("local module"));
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
+}
+
+#[test]
+fn verbose_build_in_pipe_preserves_network_diagnostic_and_aborts_fallback() {
+    let h = TestHarness::new("verbose-network");
+    let head = h.git(&["rev-parse", "HEAD"]);
+    h.git(&["update-ref", "refs/nfu/validated/lambda", head.trim()]);
+    h.set_next_flake_lock("rev-N", "sha256-hash-N=", "other-N");
+    h.set_state("rule-rev-N:primary", "cache-miss");
+    h.set_state("build-rev-N:primary", "network");
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        config_path,
+        config.replace("prefer_binary_cache = true", "prefer_binary_cache = false"),
+    )
+    .unwrap();
+    h.git(&["commit", "-am", "test: permit local builds"]);
+
+    let before = h.read_flake_lock();
+    let out = h.run_nfu(&["update", "-v"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stderr.contains("network error building"), "{stderr}");
+    assert!(
+        stderr.contains("Couldn't resolve host name (6)"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("checking substituter for rev-N:primary"),
+        "{stdout}"
+    );
+    assert!(!stderr.contains("Probing fallback"), "{stderr}");
+    assert_eq!(h.read_flake_lock(), before);
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+
+    let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
+    assert!(log.contains("Classification: NetworkInconclusive"), "{log}");
+    assert!(log.contains("Couldn't resolve host name (6)"), "{log}");
+    assert!(log.contains("build ended without a cache result"), "{log}");
+    assert!(
+        log.contains("checking substituter for rev-N:primary"),
+        "{log}"
+    );
+}
+
+#[test]
+fn sigint_and_sigterm_cleanup_the_isolated_worktree() {
+    for signal in ["-INT", "-TERM"] {
+        let h = TestHarness::new("interrupt");
+        h.set_state("block-update", "1");
+        let mut child = h
+            .nfu_command(&["plan", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let marker = h.state_dir.join("active-worktree");
+        let start = Instant::now();
+        let worktree = loop {
+            if let Ok(path) = fs::read_to_string(&marker)
+                && !path.trim().is_empty()
+            {
+                break PathBuf::from(path.trim());
+            }
+            if start.elapsed() > Duration::from_secs(10) || child.try_wait().unwrap().is_some() {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "isolated worktree was not created: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("nfu did not exit after {signal}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains("interrupt"), "{stderr}");
+        assert!(
+            !worktree.parent().unwrap().exists(),
+            "{} still exists",
+            worktree.display()
+        );
+        assert!(
+            !h.git(&["worktree", "list", "--porcelain"])
+                .contains("nfu-worktree-")
+        );
+    }
 }
 
 #[test]

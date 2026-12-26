@@ -1,0 +1,278 @@
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use super::flake_lock::LockedSource;
+use super::{LockfileError, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverrideReason {
+    CacheMiss,
+    #[default]
+    BuildFailure,
+    EvalFailure,
+}
+
+impl OverrideReason {
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::CacheMiss => "Cache miss",
+            Self::BuildFailure => "Build failure",
+            Self::EvalFailure => "Eval failure",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source")]
+pub enum OverrideSource {
+    #[serde(rename = "input")]
+    Input { input: String },
+    #[serde(rename = "last-known-good")]
+    LastKnownGood {
+        locked: LockedSource,
+        #[serde(
+            rename = "approvedCommit",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        approved_commit: Option<String>,
+    },
+}
+
+impl OverrideSource {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Input { input } => input.clone(),
+            Self::LastKnownGood { locked, .. } => {
+                format!("last-known-good ({})", locked.short_rev())
+            }
+        }
+    }
+
+    pub fn short_label(&self) -> &str {
+        match self {
+            Self::Input { input } => {
+                if input == "nixpkgs-stable" {
+                    "stable"
+                } else {
+                    input.as_str()
+                }
+            }
+            Self::LastKnownGood { .. } => "last-known-good",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverrideEntry {
+    #[serde(flatten)]
+    pub source: OverrideSource,
+    #[serde(default)]
+    pub reason: OverrideReason,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_nixpkgs_rev: Option<String>,
+}
+
+impl OverrideEntry {
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.reason == other.reason && self.detail == other.detail
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NfuLock {
+    version: i64,
+    overrides: BTreeMap<String, OverrideEntry>,
+    targets: BTreeMap<String, BTreeMap<String, OverrideEntry>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RawTargetOverrides {
+    #[serde(default)]
+    overrides: BTreeMap<String, OverrideEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RawNfuLock {
+    #[serde(default)]
+    overrides: BTreeMap<String, OverrideEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    targets: BTreeMap<String, RawTargetOverrides>,
+    #[serde(default)]
+    version: i64,
+}
+
+impl FromStr for NfuLock {
+    type Err = LockfileError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let parsed: RawNfuLock = serde_json::from_str(raw)?;
+        let targets = parsed
+            .targets
+            .into_iter()
+            .map(|(name, target)| (name, target.overrides))
+            .collect();
+        Self::new(parsed.version, parsed.overrides, targets)
+    }
+}
+
+impl NfuLock {
+    pub fn new(
+        version: i64,
+        overrides: BTreeMap<String, OverrideEntry>,
+        targets: BTreeMap<String, BTreeMap<String, OverrideEntry>>,
+    ) -> Result<Self> {
+        if version != 1 {
+            return Err(LockfileError::Invalid(format!(
+                "nfu.lock: unsupported version {} (expected 1)",
+                version
+            )));
+        }
+        Ok(Self {
+            version,
+            overrides,
+            targets,
+        })
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            version: 1,
+            overrides: BTreeMap::new(),
+            targets: BTreeMap::new(),
+        }
+    }
+
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+
+    pub fn global_overrides(&self) -> &BTreeMap<String, OverrideEntry> {
+        &self.overrides
+    }
+
+    pub fn target_overrides(&self, target: &str) -> Option<&BTreeMap<String, OverrideEntry>> {
+        self.targets.get(target)
+    }
+
+    pub fn effective_overrides(&self, target: &str) -> BTreeMap<String, OverrideEntry> {
+        let mut merged = self.overrides.clone();
+        if let Some(target_overrides) = self.target_overrides(target) {
+            for (package, entry) in target_overrides {
+                merged.insert(package.clone(), entry.clone());
+            }
+        }
+        merged
+    }
+
+    pub fn set_overrides_for_target(
+        &mut self,
+        target: &str,
+        multi_target: bool,
+        new_overrides: BTreeMap<String, OverrideEntry>,
+    ) {
+        if multi_target {
+            // Multi-target reevaluation is zero-trust: a legacy global map must
+            // never leak into a target-specific result.
+            self.overrides.clear();
+            if new_overrides.is_empty() {
+                self.targets.remove(target);
+            } else {
+                self.targets.insert(target.to_string(), new_overrides);
+            }
+        } else {
+            self.overrides = new_overrides;
+            self.targets.clear();
+        }
+    }
+
+    pub fn to_pretty_string(&self) -> String {
+        let raw = RawNfuLock {
+            overrides: self.overrides.clone(),
+            targets: self
+                .targets
+                .iter()
+                .map(|(name, overrides)| {
+                    (
+                        name.clone(),
+                        RawTargetOverrides {
+                            overrides: overrides.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            version: self.version(),
+        };
+        let mut output = serde_json::to_string_pretty(&raw).expect("NfuLock JSON serialization");
+        output.push('\n');
+        output
+    }
+
+    pub fn semantic_overrides_eq(
+        old: &BTreeMap<String, OverrideEntry>,
+        new: &BTreeMap<String, OverrideEntry>,
+    ) -> bool {
+        if old.len() != new.len() {
+            return false;
+        }
+        old.iter().all(|(package, old_entry)| {
+            new.get(package)
+                .is_some_and(|new_entry| old_entry.semantic_eq(new_entry))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input_override(input: &str) -> OverrideEntry {
+        OverrideEntry {
+            source: OverrideSource::Input {
+                input: input.to_string(),
+            },
+            reason: OverrideReason::CacheMiss,
+            detail: String::new(),
+            candidate_nixpkgs_rev: None,
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_schema() {
+        let mut lock = NfuLock::empty();
+        assert_eq!(
+            lock.to_pretty_string(),
+            "{\n  \"overrides\": {},\n  \"version\": 1\n}\n"
+        );
+        let mut overrides = BTreeMap::new();
+        overrides.insert("qutebrowser".to_string(), input_override("nixpkgs-stable"));
+        lock.set_overrides_for_target("", false, overrides);
+        let reparsed = NfuLock::from_str(&lock.to_pretty_string()).expect("valid nfu.lock");
+        assert_eq!(lock, reparsed);
+    }
+
+    #[test]
+    fn multi_target_set_clears_global_legacy_overrides() {
+        let mut global = BTreeMap::new();
+        global.insert("legacy".to_string(), input_override("nixpkgs-stable"));
+        let mut lock = NfuLock::new(1, global, BTreeMap::new()).expect("valid lock");
+        let mut target = BTreeMap::new();
+        target.insert("current".to_string(), input_override("nixpkgs-stable"));
+        lock.set_overrides_for_target("lambda", true, target.clone());
+        assert!(lock.global_overrides().is_empty());
+        assert_eq!(lock.effective_overrides("lambda"), target);
+    }
+
+    #[test]
+    fn invalid_version_is_rejected_by_constructor() {
+        let error =
+            NfuLock::new(2, BTreeMap::new(), BTreeMap::new()).expect_err("unsupported version");
+        assert!(error.to_string().contains("unsupported version 2"));
+    }
+}
