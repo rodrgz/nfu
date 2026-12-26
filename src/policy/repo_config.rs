@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -119,21 +118,6 @@ pub enum PackageMode {
     Auto,
 }
 
-impl FromStr for PackageMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value {
-            "explicit" => Ok(Self::Explicit),
-            "auto" => Ok(Self::Auto),
-            other => Err(format!(
-                "invalid package mode '{}'; expected explicit or auto",
-                other
-            )),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PackagePolicyOverride {
     #[serde(default, alias = "allowLocalBuild")]
@@ -206,21 +190,66 @@ struct RawTomlInputs {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct RawTomlFallback {
+pub(super) struct RawFallback {
     enable: Option<bool>,
+    #[serde(alias = "preferBinaryCache")]
     prefer_binary_cache: Option<bool>,
+    #[serde(alias = "allowStable")]
     allow_stable: Option<bool>,
+    #[serde(alias = "allowLastKnownGood")]
     allow_last_known_good: Option<bool>,
+    #[serde(alias = "remoteCacheCheck")]
     remote_cache_check: Option<bool>,
+    #[serde(alias = "remoteCaches")]
     remote_caches: Option<Vec<String>>,
 }
 
+impl RawFallback {
+    pub(super) fn apply_to(self, target: &mut FallbackConfig) {
+        if let Some(value) = self.enable {
+            target.enable = value;
+        }
+        if let Some(value) = self.prefer_binary_cache {
+            target.prefer_binary_cache = value;
+        }
+        if let Some(value) = self.allow_stable {
+            target.allow_stable = value;
+        }
+        if let Some(value) = self.allow_last_known_good {
+            target.allow_last_known_good = value;
+        }
+        if let Some(value) = self.remote_cache_check {
+            target.remote_cache_check = value;
+        }
+        if let Some(value) = self.remote_caches {
+            target.remote_caches = value;
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
-struct RawTomlPackages {
+pub(super) struct RawPackages {
     mode: Option<PackageMode>,
     include: Option<Vec<String>>,
     exclude: Option<Vec<String>>,
     policy: Option<BTreeMap<String, PackagePolicyOverride>>,
+}
+
+impl RawPackages {
+    pub(super) fn apply_to(self, target: &mut PackagesConfig) {
+        if let Some(mode) = self.mode {
+            target.mode = mode;
+        }
+        if let Some(include) = self.include {
+            target.include = include;
+        }
+        if let Some(exclude) = self.exclude {
+            target.exclude = exclude;
+        }
+        if let Some(policy) = self.policy {
+            target.policy = policy;
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -245,9 +274,9 @@ struct RawRepoConfig {
     #[serde(default)]
     inputs: RawTomlInputs,
     #[serde(default)]
-    fallback: RawTomlFallback,
+    fallback: RawFallback,
     #[serde(default)]
-    packages: RawTomlPackages,
+    packages: RawPackages,
     targets: Option<BTreeMap<String, RawTomlTarget>>,
 }
 
@@ -281,38 +310,10 @@ impl RepoConfig {
         }
 
         let mut fallback = FallbackConfig::default();
-        if let Some(value) = parsed.fallback.enable {
-            fallback.enable = value;
-        }
-        if let Some(value) = parsed.fallback.prefer_binary_cache {
-            fallback.prefer_binary_cache = value;
-        }
-        if let Some(value) = parsed.fallback.allow_stable {
-            fallback.allow_stable = value;
-        }
-        if let Some(value) = parsed.fallback.allow_last_known_good {
-            fallback.allow_last_known_good = value;
-        }
-        if let Some(value) = parsed.fallback.remote_cache_check {
-            fallback.remote_cache_check = value;
-        }
-        if let Some(value) = parsed.fallback.remote_caches {
-            fallback.remote_caches = value;
-        }
+        parsed.fallback.apply_to(&mut fallback);
 
         let mut packages = PackagesConfig::default();
-        if let Some(mode) = parsed.packages.mode {
-            packages.mode = mode;
-        }
-        if let Some(include) = parsed.packages.include {
-            packages.include = include;
-        }
-        if let Some(exclude) = parsed.packages.exclude {
-            packages.exclude = exclude;
-        }
-        if let Some(policy) = parsed.packages.policy {
-            packages.policy = policy;
-        }
+        parsed.packages.apply_to(&mut packages);
 
         let raw_targets = parsed.targets.ok_or_else(|| {
             PolicyError::Invalid("nfu.toml: missing [targets.<name>] section".to_string())
@@ -409,6 +410,14 @@ lock_file = "nfu.lock"
 primary = "nixpkgs"
 stable = "nixpkgs-stable"
 
+[fallback]
+enable = false
+prefer_binary_cache = false
+allow_stable = false
+allow_last_known_good = false
+remote_cache_check = true
+remote_caches = ["https://cache.nixos.org"]
+
 [targets."erik@lambda"]
 type = "home-manager"
 attr = "homeConfigurations.\"erik@lambda\""
@@ -426,6 +435,15 @@ allow_local_build = true
         assert_eq!(
             config.targets["erik@lambda"].target_type,
             TargetType::HomeManager
+        );
+        assert!(!config.fallback.enable);
+        assert!(!config.fallback.prefer_binary_cache);
+        assert!(!config.fallback.allow_stable);
+        assert!(!config.fallback.allow_last_known_good);
+        assert!(config.fallback.remote_cache_check);
+        assert_eq!(
+            config.fallback.remote_caches,
+            vec!["https://cache.nixos.org".to_string()]
         );
         assert_eq!(config.packages.include.len(), 2);
         assert_eq!(

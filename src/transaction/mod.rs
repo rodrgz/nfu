@@ -3,7 +3,6 @@ mod plan;
 mod promote;
 mod retry;
 mod rollback;
-mod status;
 #[cfg(test)]
 mod tests;
 mod update;
@@ -184,6 +183,34 @@ struct Candidate<'a> {
 }
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
+    pub(crate) fn status(&self, opts: &StatusOptions) -> Result<StatusReport> {
+        let repo = self.repo;
+        let config = self.load_config()?;
+        let target = config.select_target(opts.target.as_deref())?;
+        let lock_path = repo.root().join(&config.lock_file);
+        let nfu_lock = self.load_nfu_lock(&lock_path)?;
+
+        let validated_commit = repo.get_validated_commit(&target.name);
+        let last_successful_build = self
+            .history
+            .latest_for_target(&target.name)?
+            .map(|r| r.validated_at);
+        let failure_path = self.diagnostics.path();
+        let last_failure_log = if failure_path.exists() {
+            Some(failure_path.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        Ok(StatusReport {
+            target: target.name.clone(),
+            validated_commit,
+            last_successful_build,
+            active_overrides: nfu_lock.effective_overrides(&target.name),
+            last_failure_log,
+        })
+    }
+
     fn load_config(&self) -> Result<RepoConfig> {
         let path = self.repo.root().join("nfu.toml");
         let raw = self.read_required(&path).map_err(|e| {
@@ -230,23 +257,14 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         worktree: &G::Worktree,
         candidate: Candidate<'_>,
     ) -> std::result::Result<CandidateEvalResult, EvalDiag> {
-        let Candidate {
-            config,
-            target,
-            flake_lock,
-            base_head,
-            ephemeral_baseline,
-            dry_run_only,
-            verbose,
-        } = candidate;
-        let worktree_lock_path = worktree.path().join(&config.lock_file);
+        let worktree_lock_path = worktree.path().join(&candidate.config.lock_file);
         let worktree_lock = self
             .load_nfu_lock(&worktree_lock_path)
             .unwrap_or_else(|_| NfuLock::empty());
         let write_lock = |lock: &NfuLock| {
             self.repo
                 .write_file(&worktree_lock_path, &lock.to_pretty_string())
-                .and_then(|()| worktree.ensure_tracked_in_worktree(&config.lock_file))
+                .and_then(|()| worktree.ensure_tracked_in_worktree(&candidate.config.lock_file))
                 .map_err(|err| {
                     let kind = if err.is_interrupted() {
                         EvalFailureKind::Interrupted
@@ -257,7 +275,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 })
         };
         let discover_baseline = |policy: &crate::policy::EffectivePolicy| {
-            let baseline = self.repo.create_worktree(base_head).map_err(|err| {
+            let baseline = self.repo.create_worktree(candidate.base_head).map_err(|err| {
                 let kind = if err.is_interrupted() {
                     EvalFailureKind::Interrupted
                 } else {
@@ -265,34 +283,38 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 };
                 EvalDiag::from_error(err, kind)
             })?;
-            let base_policy =
-                match resolve_effective_policy(self.nix, baseline.path(), config, target) {
-                    Ok(base_policy) => base_policy,
-                    Err(err) if err.aborts_resolution() => {
-                        return Err(baseline_discovery_error(err));
-                    }
-                    Err(_) => policy.clone(),
-                };
-            discover_packages(self.nix, baseline.path(), target, &base_policy)
+            let base_policy = match resolve_effective_policy(
+                self.nix,
+                baseline.path(),
+                candidate.config,
+                candidate.target,
+            ) {
+                Ok(base_policy) => base_policy,
+                Err(err) if err.aborts_resolution() => {
+                    return Err(baseline_discovery_error(err));
+                }
+                Err(_) => policy.clone(),
+            };
+            discover_packages(self.nix, baseline.path(), candidate.target, &base_policy)
                 .map_err(baseline_discovery_error)
         };
         let history = promote::BaselineOverlayHistory {
             base: self.history,
-            ephemeral: ephemeral_baseline,
+            ephemeral: candidate.ephemeral_baseline,
         };
         evaluate_candidate_in_worktree(EvaluationContext {
             nix: self.nix,
             history: &history,
             observer: self.observer,
             worktree: worktree.path(),
-            config,
-            target,
-            candidate_flake_lock: flake_lock,
+            config: candidate.config,
+            target: candidate.target,
+            candidate_flake_lock: candidate.flake_lock,
             worktree_lock,
             write_lock: &write_lock,
             discover_baseline: &discover_baseline,
-            dry_run_only,
-            verbose,
+            dry_run_only: candidate.dry_run_only,
+            verbose: candidate.verbose,
         })
     }
 

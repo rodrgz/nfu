@@ -1,18 +1,11 @@
 //! Approved-build ledger and its in-memory lookup index.
 
-use std::path::PathBuf;
-
 use crate::lockfile::LockedSource;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
-    #[error("failed to {action} '{path}': {source}")]
-    Io {
-        action: &'static str,
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
+    #[error(transparent)]
+    Fs(#[from] crate::shared::fs_atomic::FsError),
 
     #[error("JSON parse/serialize error: {0}")]
     Json(#[from] serde_json::Error),

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use thiserror::Error;
 
@@ -6,13 +6,6 @@ use crate::shared::{fs_atomic::FsError, process::ProcessError, run_lock::RunLock
 
 #[derive(Debug, Error)]
 pub(crate) enum GitError {
-    #[error("failed to {action} '{path}': {source}")]
-    Io {
-        action: &'static str,
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
     #[error("git command interrupted by signal")]
     Interrupted,
     #[error("failed to start git: {0}")]
@@ -34,14 +27,6 @@ pub(crate) enum GitError {
 impl GitError {
     pub(crate) fn is_interrupted(&self) -> bool {
         matches!(self, Self::Interrupted)
-    }
-
-    pub(crate) fn io(action: &'static str, path: impl AsRef<Path>, source: std::io::Error) -> Self {
-        Self::Io {
-            action,
-            path: path.as_ref().to_path_buf(),
-            source,
-        }
     }
 }
 

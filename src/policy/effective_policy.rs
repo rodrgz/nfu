@@ -1,11 +1,9 @@
-use std::collections::BTreeMap;
-
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::repo_config::{
-    FallbackConfig, InputsConfig, PackageMode, PackagePolicyOverride, PackagesConfig,
-    RawBuildCommand, RepoConfig,
+    FallbackConfig, InputsConfig, PackagesConfig, RawBuildCommand, RawFallback, RawPackages,
+    RepoConfig,
 };
 use super::{PolicyError, Result};
 
@@ -38,26 +36,6 @@ struct RawNixInputs {
     stable: Option<Option<String>>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawNixFallback {
-    enable: Option<bool>,
-    prefer_binary_cache: Option<bool>,
-    allow_stable: Option<bool>,
-    allow_last_known_good: Option<bool>,
-    remote_cache_check: Option<bool>,
-    remote_caches: Option<Vec<String>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawNixPackages {
-    mode: Option<PackageMode>,
-    include: Option<Vec<String>>,
-    exclude: Option<Vec<String>>,
-    policy: Option<BTreeMap<String, PackagePolicyOverride>>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawNixSpec {
@@ -65,9 +43,9 @@ struct RawNixSpec {
     #[serde(default)]
     inputs: RawNixInputs,
     #[serde(default)]
-    fallback: RawNixFallback,
+    fallback: RawFallback,
     #[serde(default)]
-    packages: RawNixPackages,
+    packages: RawPackages,
 }
 
 impl EffectivePolicy {
@@ -95,38 +73,10 @@ impl EffectivePolicy {
         }
 
         let mut fallback = base.fallback.clone();
-        if let Some(value) = parsed.fallback.enable {
-            fallback.enable = value;
-        }
-        if let Some(value) = parsed.fallback.prefer_binary_cache {
-            fallback.prefer_binary_cache = value;
-        }
-        if let Some(value) = parsed.fallback.allow_stable {
-            fallback.allow_stable = value;
-        }
-        if let Some(value) = parsed.fallback.allow_last_known_good {
-            fallback.allow_last_known_good = value;
-        }
-        if let Some(value) = parsed.fallback.remote_cache_check {
-            fallback.remote_cache_check = value;
-        }
-        if let Some(caches) = parsed.fallback.remote_caches {
-            fallback.remote_caches = caches;
-        }
+        parsed.fallback.apply_to(&mut fallback);
 
         let mut packages = PackagesConfig::default();
-        if let Some(mode) = parsed.packages.mode {
-            packages.mode = mode;
-        }
-        if let Some(include) = parsed.packages.include {
-            packages.include = include;
-        }
-        if let Some(exclude) = parsed.packages.exclude {
-            packages.exclude = exclude;
-        }
-        if let Some(policy) = parsed.packages.policy {
-            packages.policy = policy;
-        }
+        parsed.packages.apply_to(&mut packages);
 
         Ok(Self {
             from_nix_module: true,
@@ -186,7 +136,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{RepoConfig, TargetType};
+    use crate::policy::{PackageMode, TargetType};
 
     #[test]
     fn nix_spec_overrides_null_stable_and_build_command() {
@@ -201,7 +151,14 @@ attr = "nixosConfigurations.host"
         let spec = serde_json::json!({
             "buildCommand": "nom",
             "inputs": { "primary": "nixpkgs", "stable": null },
-            "fallback": { "remoteCacheCheck": true, "remoteCaches": ["https://cache.nixos.org"] },
+            "fallback": {
+                "enable": false,
+                "preferBinaryCache": false,
+                "allowStable": false,
+                "allowLastKnownGood": false,
+                "remoteCacheCheck": true,
+                "remoteCaches": ["https://cache.nixos.org"]
+            },
             "packages": { "mode": "auto", "exclude": ["fish"] }
         });
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).expect("valid spec");
@@ -216,6 +173,15 @@ attr = "nixosConfigurations.host"
                 "--no-update-lock-file".to_string(),
                 "{target}".to_string(),
             ])
+        );
+        assert!(!policy.fallback.enable);
+        assert!(!policy.fallback.prefer_binary_cache);
+        assert!(!policy.fallback.allow_stable);
+        assert!(!policy.fallback.allow_last_known_good);
+        assert!(policy.fallback.remote_cache_check);
+        assert_eq!(
+            policy.fallback.remote_caches,
+            vec!["https://cache.nixos.org".to_string()]
         );
         assert_eq!(policy.packages.mode, PackageMode::Auto);
         assert_eq!(policy.packages.exclude, vec!["fish".to_string()]);

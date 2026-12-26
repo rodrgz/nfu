@@ -35,15 +35,9 @@ impl ProbeContext<'_> {
         pkg: &ManagedPackage,
         source_label: &str,
     ) -> Result<ProbeOutcome, EvalDiag> {
-        let Self {
-            nix,
-            wt_path,
-            policy,
-            dry_run_only,
-            verbose,
-            observer,
-        } = *self;
-        let dry_res = nix.dry_run_installables(wt_path, &[installable.to_string()]);
+        let dry_res = self
+            .nix
+            .dry_run_installables(self.wt_path, &[installable.to_string()]);
         let plan = match dry_res {
             Ok(p) => p,
             Err(e) if e.aborts_resolution() => {
@@ -66,16 +60,19 @@ impl ProbeContext<'_> {
             }
         };
 
-        let non_trivial_builds = nix.filter_non_trivial_drvs(&plan.will_be_built);
+        let non_trivial_builds = self.nix.filter_non_trivial_drvs(&plan.will_be_built);
 
         if non_trivial_builds.is_empty() {
-            if policy.fallback.remote_cache_check {
-                let caches = if policy.fallback.remote_caches.is_empty() {
-                    nix.configured_substituters(wt_path)
+            if self.policy.fallback.remote_cache_check {
+                let caches = if self.policy.fallback.remote_caches.is_empty() {
+                    self.nix.configured_substituters(self.wt_path)
                 } else {
-                    policy.fallback.remote_caches.clone()
+                    self.policy.fallback.remote_caches.clone()
                 };
-                match nix.remote_caches_have_closure(wt_path, installable, &caches) {
+                match self
+                    .nix
+                    .remote_caches_have_closure(self.wt_path, installable, &caches)
+                {
                     Ok(true) => return Ok(ProbeOutcome::Passed),
                     Ok(false) => {
                         return Ok(ProbeOutcome::Failed {
@@ -117,7 +114,7 @@ impl ProbeContext<'_> {
         }
 
         // Non-trivial derivations need to be built locally.
-        let must_have_binary = policy.fallback.prefer_binary_cache && !pkg.allow_local_build;
+        let must_have_binary = self.policy.fallback.prefer_binary_cache && !pkg.allow_local_build;
         if must_have_binary {
             let drvs = drv_short_names(&non_trivial_builds, 4);
             return Ok(ProbeOutcome::Failed {
@@ -131,22 +128,22 @@ impl ProbeContext<'_> {
         }
 
         // In `nfu plan` (dry-run), skip downloading/compiling large unfree packages locally.
-        if dry_run_only {
+        if self.dry_run_only {
             return Ok(ProbeOutcome::PlannedLocalBuild);
         }
 
         // Local build is permitted: actually build it with --no-link to prove it succeeds!
-        if verbose {
-            observer.emit(RunEvent::Verbose(&format!(
+        if self.verbose {
+            self.observer.emit(RunEvent::Verbose(&format!(
                 "Building '{}' ({}) locally (allowLocalBuild = true)...",
                 pkg.attr, source_label
             )));
         }
-        match nix.build_no_link(
-            wt_path,
+        match self.nix.build_no_link(
+            self.wt_path,
             installable,
-            policy.build_command.as_deref(),
-            verbose,
+            self.policy.build_command.as_deref(),
+            self.verbose,
         ) {
             Ok(()) => Ok(ProbeOutcome::Passed),
             Err(e) if e.aborts_resolution() => Err(EvalDiag::from_nix(

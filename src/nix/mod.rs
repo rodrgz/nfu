@@ -6,14 +6,13 @@ use serde_json::Value;
 
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
 use crate::resolution::{DryRunPlan, NixFailure, NixFailureKind, NixToolchainPort};
+use crate::shared::process::{CommandOutput, ProcessError, run_command};
 
 mod discovery;
 mod dry_run;
-mod process;
 mod remote_cache;
 
 use dry_run::{is_trivial_local_drv, parse_dry_run_output};
-use process::{CommandOutput, run_command_streaming_or_captured};
 use remote_cache::RemoteCacheMemo;
 
 #[derive(Debug)]
@@ -36,78 +35,51 @@ impl NixCliAdapter {
         Self::default()
     }
 
-    pub(crate) fn run_raw_command(
+    pub(crate) fn run_raw_command<S: AsRef<str>>(
         &self,
         cwd: &Path,
-        args: &[String],
+        args: &[S],
         stream_output: bool,
     ) -> Result<CommandOutput, NixFailure> {
-        run_command_streaming_or_captured(cwd, "nix", args, stream_output)
+        run_process(cwd, "nix", args, stream_output)
     }
 
-    pub(crate) fn eval_json_impl(
+    pub(crate) fn eval_json(
         &self,
         cwd: &Path,
         installable: &str,
         apply: Option<&str>,
     ) -> Result<Value, NixFailure> {
-        let mut args = vec![
-            "eval".to_string(),
-            "--json".to_string(),
-            "--no-update-lock-file".to_string(),
-            installable.to_string(),
-        ];
+        let mut args = vec!["eval", "--json", "--no-update-lock-file", installable];
         if let Some(expression) = apply {
-            args.push("--apply".to_string());
-            args.push(expression.to_string());
+            args.push("--apply");
+            args.push(expression);
         }
-        let command = format!("nix {}", args.join(" "));
+        let command = format_command("nix", &args);
         let output = self.run_raw_command(cwd, &args, false)?;
-        let (stdout, _) = check_command_output(&command, &output)?;
+        let (stdout, _) = check_command_output(&command, &output, None)?;
         serde_json::from_str(&stdout)
             .map_err(|error| parse_failure(&command, stdout, error.to_string()))
-    }
-
-    pub(crate) fn eval_raw_impl(
-        &self,
-        cwd: &Path,
-        installable: &str,
-    ) -> Result<String, NixFailure> {
-        let args = vec![
-            "eval".to_string(),
-            "--raw".to_string(),
-            "--no-update-lock-file".to_string(),
-            installable.to_string(),
-        ];
-        let command = format!("nix {}", args.join(" "));
-        let output = self.run_raw_command(cwd, &args, false)?;
-        let (stdout, _) = check_command_output(&command, &output)?;
-        Ok(stdout.trim().to_string())
     }
 }
 
 impl NixToolchainPort for NixCliAdapter {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure> {
-        let args = vec![
-            "flake".to_string(),
-            "show".to_string(),
-            "--json".to_string(),
-            "--no-update-lock-file".to_string(),
-            ".".to_string(),
-        ];
-        let command = format!("nix {}", args.join(" "));
+        let args = ["flake", "show", "--json", "--no-update-lock-file", "."];
+        let command = format_command("nix", &args);
         let output = self.run_raw_command(cwd, &args, false)?;
-        let (stdout, _) = check_command_output(&command, &output)?;
+        let (stdout, _) = check_command_output(&command, &output, None)?;
         serde_json::from_str(&stdout)
             .map_err(|error| parse_failure(&command, stdout, error.to_string()))
     }
 
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure> {
-        let mut args = vec!["flake".to_string(), "update".to_string()];
-        args.extend(inputs.iter().cloned());
-        let command = format!("nix {}", args.join(" "));
+        let mut args = Vec::with_capacity(2 + inputs.len());
+        args.extend(["flake", "update"]);
+        args.extend(inputs.iter().map(String::as_str));
+        let command = format_command("nix", &args);
         let output = self.run_raw_command(cwd, &args, false)?;
-        check_command_output(&command, &output).map(|_| ())
+        check_command_output(&command, &output, None).map(|_| ())
     }
 
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
@@ -115,19 +87,13 @@ impl NixToolchainPort for NixCliAdapter {
             .target_type
             .pkgs_attr_root(&target.attr, target.pkgs_attr.as_deref())
         {
-            self.eval_raw_impl(cwd, &format!("{}.hello.drvPath", pkgs_root))?;
+            self.eval_raw(cwd, &format!("{pkgs_root}.hello.drvPath"))?;
             Ok(())
         } else {
-            let args = vec![
-                "flake".to_string(),
-                "metadata".to_string(),
-                "--json".to_string(),
-                "--no-update-lock-file".to_string(),
-                ".".to_string(),
-            ];
-            let command = format!("nix {}", args.join(" "));
+            let args = ["flake", "metadata", "--json", "--no-update-lock-file", "."];
+            let command = format_command("nix", &args);
             let output = self.run_raw_command(cwd, &args, false)?;
-            check_command_output(&command, &output).map(|_| ())
+            check_command_output(&command, &output, None).map(|_| ())
         }
     }
 
@@ -139,33 +105,31 @@ impl NixToolchainPort for NixCliAdapter {
         let Some(spec_attr) = target.target_type.spec_installable(&target.attr) else {
             return Ok(None);
         };
-        let args = vec![
-            "eval".to_string(),
-            "--json".to_string(),
-            "--no-update-lock-file".to_string(),
-            spec_attr,
-        ];
-        let command = format!("nix {}", args.join(" "));
+        let args = ["eval", "--json", "--no-update-lock-file", spec_attr.as_str()];
+        let command = format_command("nix", &args);
         let output = self.run_raw_command(cwd, &args, false)?;
-        if let Err(error) = check_command_output(&command, &output) {
-            if error.kind == NixFailureKind::NetworkInconclusive
-                || error.kind == NixFailureKind::Interrupted
-            {
+        let stdout = match check_command_output(&command, &output, None) {
+            Ok((stdout, _)) => stdout,
+            Err(error) => {
+                if error.kind == NixFailureKind::NetworkInconclusive
+                    || error.kind == NixFailureKind::Interrupted
+                {
+                    return Err(error);
+                }
+                let lower = error.stderr.to_ascii_lowercase();
+                if lower.contains("does not provide attribute")
+                    || lower.contains("attribute 'nfu' missing")
+                    || lower.contains("attribute '_internal' missing")
+                    || lower.contains("attribute 'programs' missing")
+                {
+                    return Ok(None);
+                }
                 return Err(error);
             }
-            let lower = output.stderr.to_ascii_lowercase();
-            if lower.contains("does not provide attribute")
-                || lower.contains("attribute 'nfu' missing")
-                || lower.contains("attribute '_internal' missing")
-                || lower.contains("attribute 'programs' missing")
-            {
-                return Ok(None);
-            }
-            return Err(error);
-        }
-        serde_json::from_str(&output.stdout)
+        };
+        serde_json::from_str(&stdout)
             .map(Some)
-            .map_err(|error| parse_failure(&command, output.stdout, error.to_string()))
+            .map_err(|error| parse_failure(&command, stdout, error.to_string()))
     }
 
     fn discover_packages_via_module(
@@ -173,7 +137,7 @@ impl NixToolchainPort for NixCliAdapter {
         cwd: &Path,
         target: &TargetConfig,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        self.discover_packages_via_module_impl(cwd, target)
+        discovery::discover_packages_via_module(self, cwd, target)
     }
 
     fn discover_packages_auto_standalone(
@@ -183,7 +147,7 @@ impl NixToolchainPort for NixCliAdapter {
         primary_input: &str,
         packages_cfg: &PackagesConfig,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        self.discover_packages_auto_standalone_impl(cwd, target, primary_input, packages_cfg)
+        discovery::discover_packages_auto_standalone(self, cwd, target, primary_input, packages_cfg)
     }
 
     fn resolve_explicit_packages(
@@ -192,11 +156,15 @@ impl NixToolchainPort for NixCliAdapter {
         target: &TargetConfig,
         packages_cfg: &PackagesConfig,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        self.resolve_explicit_packages_impl(cwd, target, packages_cfg)
+        discovery::resolve_explicit_packages(self, cwd, target, packages_cfg)
     }
 
     fn eval_raw(&self, cwd: &Path, installable: &str) -> Result<String, NixFailure> {
-        self.eval_raw_impl(cwd, installable)
+        let args = ["eval", "--raw", "--no-update-lock-file", installable];
+        let command = format_command("nix", &args);
+        let output = self.run_raw_command(cwd, &args, false)?;
+        let (stdout, _) = check_command_output(&command, &output, None)?;
+        Ok(stdout.trim().to_string())
     }
 
     fn dry_run_installables(
@@ -207,17 +175,18 @@ impl NixToolchainPort for NixCliAdapter {
         if installables.is_empty() {
             return Ok(DryRunPlan::default());
         }
-        let mut args = vec![
-            "build".to_string(),
-            "--dry-run".to_string(),
-            "--no-update-lock-file".to_string(),
-            "--log-format".to_string(),
-            "raw".to_string(),
-        ];
-        args.extend(installables.iter().cloned());
-        let command = format!("nix {}", args.join(" "));
+        let mut args = Vec::with_capacity(5 + installables.len());
+        args.extend([
+            "build",
+            "--dry-run",
+            "--no-update-lock-file",
+            "--log-format",
+            "raw",
+        ]);
+        args.extend(installables.iter().map(String::as_str));
+        let command = format_command("nix", &args);
         let output = self.run_raw_command(cwd, &args, false)?;
-        let (_, stderr) = check_command_output(&command, &output)?;
+        let (_, stderr) = check_command_output(&command, &output, None)?;
         Ok(parse_dry_run_output(&stderr))
     }
 
@@ -225,14 +194,15 @@ impl NixToolchainPort for NixCliAdapter {
         let mut urls = Vec::new();
         let mut seen = BTreeSet::new();
         for key in ["substituters", "extra-substituters"] {
-            let args = vec!["config".to_string(), "show".to_string(), key.to_string()];
+            let args = ["config", "show", key];
             let Ok(output) = self.run_raw_command(cwd, &args, false) else {
                 continue;
             };
             if !output.status.success() {
                 continue;
             }
-            for token in output.stdout.split_whitespace() {
+            let stdout = output.stdout_lossy();
+            for token in stdout.split_whitespace() {
                 if !token.is_empty() && seen.insert(token.to_string()) {
                     urls.push(token.to_string());
                 }
@@ -250,7 +220,7 @@ impl NixToolchainPort for NixCliAdapter {
         installable: &str,
         store_urls: &[String],
     ) -> Result<bool, NixFailure> {
-        self.remote_caches_have_closure_impl(cwd, installable, store_urls)
+        remote_cache::remote_caches_have_closure(self, cwd, installable, store_urls)
     }
 
     fn build_no_link(
@@ -261,20 +231,16 @@ impl NixToolchainPort for NixCliAdapter {
         stream_output: bool,
     ) -> Result<(), NixFailure> {
         let (bin, args) = resolve_build_invocation(build_command, installable, stream_output);
-        let output = run_command_streaming_or_captured(cwd, &bin, &args, stream_output)?;
-        let command = format!("{} {}", bin, args.join(" "));
-        check_command_output(&command, &output).map(|_| ())
+        let output = run_process(cwd, &bin, &args, stream_output)?;
+        let command = format_command(&bin, &args);
+        check_command_output(&command, &output, None).map(|_| ())
     }
 
     fn flake_check(&self, cwd: &Path, stream_output: bool) -> Result<(), NixFailure> {
-        let args = vec![
-            "flake".to_string(),
-            "check".to_string(),
-            "--no-update-lock-file".to_string(),
-        ];
-        let output = run_command_streaming_or_captured(cwd, "nix", &args, stream_output)?;
-        let command = format!("nix {}", args.join(" "));
-        check_command_output(&command, &output).map(|_| ())
+        let args = ["flake", "check", "--no-update-lock-file"];
+        let output = self.run_raw_command(cwd, &args, stream_output)?;
+        let command = format_command("nix", &args);
+        check_command_output(&command, &output, None).map(|_| ())
     }
 
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String> {
@@ -285,7 +251,49 @@ impl NixToolchainPort for NixCliAdapter {
     }
 }
 
-pub(crate) fn is_network_error_text(text: &str) -> bool {
+fn run_process<S: AsRef<str>>(
+    cwd: &Path,
+    bin: &str,
+    args: &[S],
+    stream_output: bool,
+) -> Result<CommandOutput, NixFailure> {
+    run_command(cwd, bin, args.iter().map(S::as_ref), stream_output)
+        .map_err(|error| process_error_to_failure(bin, args, error))
+}
+
+fn process_error_to_failure<S: AsRef<str>>(
+    bin: &str,
+    args: &[S],
+    error: ProcessError,
+) -> NixFailure {
+    let command = format_command(bin, args);
+    let (kind, summary) = match error {
+        ProcessError::Interrupted { .. } => (
+            NixFailureKind::Interrupted,
+            "execution interrupted".to_string(),
+        ),
+        other => (NixFailureKind::EvalOrBuildFailure, other.to_string()),
+    };
+    NixFailure {
+        kind,
+        command,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: summary.clone(),
+        summary,
+    }
+}
+
+pub(crate) fn format_command<S: AsRef<str>>(bin: &str, args: &[S]) -> String {
+    let mut command = bin.to_string();
+    for arg in args {
+        command.push(' ');
+        command.push_str(arg.as_ref());
+    }
+    command
+}
+
+fn is_network_error_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
         "unable to download",
@@ -312,34 +320,41 @@ pub(crate) fn is_network_error_text(text: &str) -> bool {
 pub(crate) fn check_command_output(
     command: &str,
     output: &CommandOutput,
+    fallback_summary: Option<&str>,
 ) -> Result<(String, String), NixFailure> {
-    let combined = format!("{}\n{}", output.stdout, output.stderr);
+    let stdout = output.stdout_lossy();
+    let stderr = output.stderr_lossy();
+    let combined = format!("{stdout}\n{stderr}");
     if is_network_error_text(&combined) {
+        let summary = first_meaningful_line(&stderr)
+            .or_else(|| fallback_summary.map(str::to_string))
+            .unwrap_or_else(|| "network or binary cache error".to_string());
         return Err(NixFailure {
             kind: NixFailureKind::NetworkInconclusive,
             command: command.to_string(),
             exit_code: output.status.code(),
-            stdout: output.stdout.clone(),
-            stderr: output.stderr.clone(),
-            summary: first_meaningful_line(&output.stderr)
-                .unwrap_or_else(|| "network or binary cache error".to_string()),
+            stdout,
+            stderr,
+            summary,
         });
     }
     if !output.status.success() {
+        let summary = first_meaningful_line(&stderr)
+            .or_else(|| fallback_summary.map(str::to_string))
+            .unwrap_or_else(|| format!("command exited with {:?}", output.status.code()));
         return Err(NixFailure {
             kind: NixFailureKind::EvalOrBuildFailure,
             command: command.to_string(),
             exit_code: output.status.code(),
-            stdout: output.stdout.clone(),
-            stderr: output.stderr.clone(),
-            summary: first_meaningful_line(&output.stderr)
-                .unwrap_or_else(|| format!("command exited with {:?}", output.status.code())),
+            stdout,
+            stderr,
+            summary,
         });
     }
-    Ok((output.stdout.clone(), output.stderr.clone()))
+    Ok((stdout, stderr))
 }
 
-pub(crate) fn first_meaningful_line(text: &str) -> Option<String> {
+fn first_meaningful_line(text: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("error:") || trimmed.starts_with("warning: unable to download") {
@@ -352,7 +367,7 @@ pub(crate) fn first_meaningful_line(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(crate) fn parse_failure(command: &str, stdout: String, summary: String) -> NixFailure {
+fn parse_failure(command: &str, stdout: String, summary: String) -> NixFailure {
     NixFailure {
         kind: NixFailureKind::EvalOrBuildFailure,
         command: command.to_string(),

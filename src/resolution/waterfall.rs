@@ -37,48 +37,44 @@ pub(crate) struct EvaluationContext<'a> {
 pub(crate) fn evaluate_candidate_in_worktree(
     context: EvaluationContext<'_>,
 ) -> Result<CandidateEvalResult, EvalDiag> {
-    let EvaluationContext {
-        nix,
-        history,
-        observer,
-        worktree,
-        config,
-        target,
-        candidate_flake_lock,
-        mut worktree_lock,
-        write_lock,
-        discover_baseline,
-        dry_run_only,
-        verbose,
-    } = context;
+    let mut worktree_lock = context.worktree_lock;
 
     // Empty this target's overrides before evaluating any package.
-    worktree_lock.set_overrides_for_target(&target.name, config.is_multi_target(), BTreeMap::new());
-    write_lock(&worktree_lock)?;
+    worktree_lock.set_overrides_for_target(
+        &context.target.name,
+        context.config.is_multi_target(),
+        BTreeMap::new(),
+    );
+    (context.write_lock)(&worktree_lock)?;
 
-    nix.preflight_target_eval(worktree, target).map_err(|e| {
-        EvalDiag::from_nix(
-            e,
-            "inconclusive network error during evaluation",
-            "local module or flake evaluation error",
-            EvalFailureKind::LocalModule,
-        )
-    })?;
+    context
+        .nix
+        .preflight_target_eval(context.worktree, context.target)
+        .map_err(|e| {
+            EvalDiag::from_nix(
+                e,
+                "inconclusive network error during evaluation",
+                "local module or flake evaluation error",
+                EvalFailureKind::LocalModule,
+            )
+        })?;
 
-    let policy = resolve_effective_policy(nix, worktree, config, target).map_err(|e| {
-        EvalDiag::from_nix(
-            e,
-            "network error reading policy",
-            "local module error reading programs.nfu policy",
-            EvalFailureKind::LocalModule,
-        )
-    })?;
+    let policy =
+        resolve_effective_policy(context.nix, context.worktree, context.config, context.target)
+            .map_err(|e| {
+                EvalDiag::from_nix(
+                    e,
+                    "network error reading policy",
+                    "local module error reading programs.nfu policy",
+                    EvalFailureKind::LocalModule,
+                )
+            })?;
 
-    observer.emit(RunEvent::Status(&format!(
+    context.observer.emit(RunEvent::Status(&format!(
         "Discovering managed packages for '{}'...",
-        target.name
+        context.target.name
     )));
-    let packages = match discover_packages(nix, worktree, target, &policy) {
+    let packages = match discover_packages(context.nix, context.worktree, context.target, &policy) {
         Ok(pkgs) => pkgs,
         Err(e) if e.aborts_resolution() => {
             return Err(EvalDiag::from_nix(
@@ -88,9 +84,12 @@ pub(crate) fn evaluate_candidate_in_worktree(
                 EvalFailureKind::LocalModule,
             ));
         }
-        Err(candidate_error) => match discover_baseline(&policy) {
+        Err(candidate_error) => match (context.discover_baseline)(&policy) {
             Ok(base_pkgs) if !base_pkgs.is_empty() => probe_baseline_packages_in_candidate(
-                nix, worktree, target, &base_pkgs,
+                context.nix,
+                context.worktree,
+                context.target,
+                &base_pkgs,
             )
             .map_err(|e| {
                 EvalDiag::from_nix(
@@ -128,19 +127,26 @@ pub(crate) fn evaluate_candidate_in_worktree(
         });
     }
 
-    let candidate_primary_rev = candidate_flake_lock.root_input_rev(&policy.inputs.primary);
+    let candidate_primary_rev = context
+        .candidate_flake_lock
+        .root_input_rev(&policy.inputs.primary);
 
     // 5. Single batched dry-run for all evaluable packages on the primary channel.
-    observer.emit(RunEvent::Status(&format!(
+    context.observer.emit(RunEvent::Status(&format!(
         "Querying binary cache for {} managed package(s)...",
         packages.len()
     )));
     let mut batch_installables = Vec::new();
     for pkg in &packages {
         if pkg.eval_ok {
-            let inst = target
+            let inst = context
+                .target
                 .target_type
-                .pkg_installable(&target.attr, target.pkgs_attr.as_deref(), &pkg.check_attr)
+                .pkg_installable(
+                    &context.target.attr,
+                    context.target.pkgs_attr.as_deref(),
+                    &pkg.check_attr,
+                )
                 .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
             batch_installables.push(inst);
         }
@@ -149,7 +155,10 @@ pub(crate) fn evaluate_candidate_in_worktree(
     let (batch_plan, batch_failed_eval) = if batch_installables.is_empty() {
         (DryRunPlan::default(), false)
     } else {
-        match nix.dry_run_installables(worktree, &batch_installables) {
+        match context
+            .nix
+            .dry_run_installables(context.worktree, &batch_installables)
+        {
             Ok(plan) => (plan, false),
             Err(e) if e.aborts_resolution() => {
                 return Err(EvalDiag::from_nix(
@@ -160,7 +169,9 @@ pub(crate) fn evaluate_candidate_in_worktree(
                 ));
             }
             Err(e) => {
-                nix.preflight_target_eval(worktree, target)
+                context
+                    .nix
+                    .preflight_target_eval(context.worktree, context.target)
                     .map_err(|preflight_err| {
                         EvalDiag::from_nix(
                             preflight_err,
@@ -169,8 +180,8 @@ pub(crate) fn evaluate_candidate_in_worktree(
                             EvalFailureKind::LocalModule,
                         )
                     })?;
-                if verbose {
-                    observer.emit(RunEvent::Verbose(&format!(
+                if context.verbose {
+                    context.observer.emit(RunEvent::Verbose(&format!(
                         "batch dry-run failed ({}); isolating per-package probes...",
                         e.summary
                     )));
@@ -180,9 +191,11 @@ pub(crate) fn evaluate_candidate_in_worktree(
         }
     };
 
-    let non_trivial_batch = nix.filter_non_trivial_drvs(&batch_plan.will_be_built);
-    if verbose && !batch_failed_eval && !batch_installables.is_empty() {
-        observer.emit(RunEvent::Verbose(&format!(
+    let non_trivial_batch = context
+        .nix
+        .filter_non_trivial_drvs(&batch_plan.will_be_built);
+    if context.verbose && !batch_failed_eval && !batch_installables.is_empty() {
+        context.observer.emit(RunEvent::Verbose(&format!(
             "batch dry-run: {} total drv(s), {} non-trivial drv(s), {} path(s) to fetch",
             batch_plan.will_be_built.len(),
             non_trivial_batch.len(),
@@ -201,29 +214,34 @@ pub(crate) fn evaluate_candidate_in_worktree(
     let mut selected_overrides: BTreeMap<String, OverrideEntry> = BTreeMap::new();
     let mut planned_local_builds: Vec<String> = Vec::new();
     let probe = ProbeContext {
-        nix,
-        wt_path: worktree,
+        nix: context.nix,
+        wt_path: context.worktree,
         policy: &policy,
-        dry_run_only,
-        verbose,
-        observer,
+        dry_run_only: context.dry_run_only,
+        verbose: context.verbose,
+        observer: context.observer,
     };
     let write_probe_override = |entry: Option<(String, OverrideEntry)>| {
         let mut lock = worktree_lock.clone();
         lock.set_overrides_for_target(
-            &target.name,
-            config.is_multi_target(),
+            &context.target.name,
+            context.config.is_multi_target(),
             entry.into_iter().collect(),
         );
-        write_lock(&lock)
+        (context.write_lock)(&lock)
     };
 
     for pkg in &packages {
         check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Interrupted))?;
 
-        let inst = target
+        let inst = context
+            .target
             .target_type
-            .pkg_installable(&target.attr, target.pkgs_attr.as_deref(), &pkg.check_attr)
+            .pkg_installable(
+                &context.target.attr,
+                context.target.pkgs_attr.as_deref(),
+                &pkg.check_attr,
+            )
             .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
 
         let primary_needs_probe = !pkg.eval_ok
@@ -270,7 +288,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
                 detail,
                 log,
             } => {
-                observer.emit(RunEvent::Status(&format!(
+                context.observer.emit(RunEvent::Status(&format!(
                     "Probing fallback for '{}' ({})...",
                     pkg.attr, detail
                 )));
@@ -295,8 +313,8 @@ pub(crate) fn evaluate_candidate_in_worktree(
 
             match probe.probe_package_candidate(&inst, pkg, stable_input)? {
                 outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
-                    if verbose {
-                        observer.emit(RunEvent::Verbose(&format!(
+                    if context.verbose {
+                        context.observer.emit(RunEvent::Verbose(&format!(
                             "  -> '{}' resolved via {}",
                             pkg.attr, stable_input
                         )));
@@ -311,8 +329,8 @@ pub(crate) fn evaluate_candidate_in_worktree(
                     continue;
                 }
                 ProbeOutcome::Failed { detail, log, .. } => {
-                    if verbose {
-                        observer.emit(RunEvent::Verbose(&format!(
+                    if context.verbose {
+                        context.observer.emit(RunEvent::Verbose(&format!(
                             "  -> '{}' failed on {}: {}",
                             pkg.attr, stable_input, detail
                         )));
@@ -325,8 +343,9 @@ pub(crate) fn evaluate_candidate_in_worktree(
 
         // Fallback Step 4: Last-known-good primary nixpkgs revision for this specific package
         if policy.fallback.allow_last_known_good {
-            let lkg = history
-                .last_working_primary(&target.name, &pkg.attr)
+            let lkg = context
+                .history
+                .last_working_primary(&context.target.name, &pkg.attr)
                 .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
 
             if let Some(lkg_rec) = lkg {
@@ -351,8 +370,8 @@ pub(crate) fn evaluate_candidate_in_worktree(
                     &format!("last-known-good ({})", lkg_rec.locked.short_rev()),
                 )? {
                     outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
-                        if verbose {
-                            observer.emit(RunEvent::Verbose(&format!(
+                        if context.verbose {
+                            context.observer.emit(RunEvent::Verbose(&format!(
                                 "  -> '{}' resolved via last-known-good ({})",
                                 pkg.attr,
                                 lkg_rec.locked.short_rev()
@@ -399,11 +418,11 @@ pub(crate) fn evaluate_candidate_in_worktree(
 
     // Write final minimal overrides into the worktree nfu.lock before Step 4 full validation.
     worktree_lock.set_overrides_for_target(
-        &target.name,
-        config.is_multi_target(),
+        &context.target.name,
+        context.config.is_multi_target(),
         selected_overrides.clone(),
     );
-    write_lock(&worktree_lock)?;
+    (context.write_lock)(&worktree_lock)?;
 
     Ok(CandidateEvalResult {
         policy,

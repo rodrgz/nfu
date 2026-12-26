@@ -5,6 +5,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use super::GitError;
+use crate::shared::fs_atomic::FsError;
 use crate::transaction::workspace::WorktreeHandle;
 
 pub struct WorktreeGuard {
@@ -32,14 +33,20 @@ impl WorktreeGuard {
             let destination = self.path.join(relative);
             if source.exists() {
                 if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|error| GitError::io("create directory", parent, error))?;
+                    fs::create_dir_all(parent).map_err(|error| {
+                        GitError::Filesystem(FsError::new("create directory", parent, error))
+                    })?;
                 }
-                fs::copy(&source, &destination)
-                    .map_err(|error| GitError::io("copy into worktree", &source, error))?;
+                fs::copy(&source, &destination).map_err(|error| {
+                    GitError::Filesystem(FsError::new("copy into worktree", &source, error))
+                })?;
             } else if destination.exists() {
                 fs::remove_file(&destination).map_err(|error| {
-                    GitError::io("mirror deletion in worktree", &destination, error)
+                    GitError::Filesystem(FsError::new(
+                        "mirror deletion in worktree",
+                        &destination,
+                        error,
+                    ))
                 })?;
             }
         }

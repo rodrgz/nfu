@@ -12,7 +12,7 @@ static SIGNAL_HANDLERS_INSTALLED: Once = Once::new();
 #[error("operation interrupted by signal")]
 pub struct Interrupted;
 
-/// Installs handlers for `SIGINT` e `SIGTERM`.
+/// Installs handlers for `SIGINT` and `SIGTERM`.
 pub fn install_signal_handlers() {
     SIGNAL_HANDLERS_INSTALLED.call_once(|| {
         // The first signal allows cleanup. A second exits immediately with
@@ -34,11 +34,4 @@ pub fn check_interrupted() -> Result<(), Interrupted> {
     } else {
         Ok(())
     }
-}
-
-/// Clears the interruption flag between signal tests.
-#[cfg(test)]
-#[allow(dead_code, reason = "available to tests that inject signals")]
-pub fn reset_interrupted_for_tests() {
-    INTERRUPTED.store(false, Ordering::SeqCst);
 }

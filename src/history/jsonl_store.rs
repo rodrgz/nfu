@@ -4,6 +4,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::shared::fs_atomic::FsError;
+
 use super::{
     ApprovedBuildRecord, HistoryError, HistoryLedgerPort, LastKnownGood, PackageSource, Result,
 };
@@ -62,71 +64,9 @@ impl JsonlHistoryStore {
     }
 
     pub fn ensure_dir(&self) -> Result<()> {
-        fs::create_dir_all(&self.meta_dir).map_err(|source| HistoryError::Io {
-            action: "create metadata directory",
-            path: self.meta_dir.clone(),
-            source,
-        })
-    }
-
-    /// Append a record and update an already-loaded index in place.
-    pub fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()> {
-        self.ensure_dir()?;
-        let path = self.history_path();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|source| HistoryError::Io {
-                action: "open",
-                path: path.clone(),
-                source,
-            })?;
-        let line = serde_json::to_string(record)?;
-        writeln!(file, "{}", line).map_err(|source| HistoryError::Io {
-            action: "write",
-            path: path.clone(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| HistoryError::Io {
-            action: "fsync",
-            path: path.clone(),
-            source,
-        })?;
-
-        if let Some(index) = self.index.get_mut().as_mut() {
-            index.insert(record.clone());
-        }
+        fs::create_dir_all(&self.meta_dir)
+            .map_err(|source| FsError::new("create metadata directory", &self.meta_dir, source))?;
         Ok(())
-    }
-
-    pub fn last_working_primary(
-        &self,
-        target: &str,
-        package: &str,
-    ) -> Result<Option<LastKnownGood>> {
-        self.ensure_loaded()?;
-        Ok(self
-            .index
-            .borrow()
-            .as_ref()
-            .expect("history index loaded")
-            .primary_by_target_package
-            .get(target)
-            .and_then(|packages| packages.get(package))
-            .cloned())
-    }
-
-    pub fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>> {
-        self.ensure_loaded()?;
-        Ok(self
-            .index
-            .borrow()
-            .as_ref()
-            .expect("history index loaded")
-            .latest_by_target
-            .get(target)
-            .cloned())
     }
 
     fn ensure_loaded(&self) -> Result<()> {
@@ -138,11 +78,8 @@ impl JsonlHistoryStore {
             *self.index.borrow_mut() = Some(HistoryIndex::default());
             return Ok(());
         }
-        let raw = fs::read_to_string(&path).map_err(|source| HistoryError::Io {
-            action: "read",
-            path: path.clone(),
-            source,
-        })?;
+        let raw =
+            fs::read_to_string(&path).map_err(|source| FsError::new("read", &path, source))?;
         let mut records = Vec::new();
         for (index, line) in raw.lines().enumerate() {
             let trimmed = line.trim();
@@ -165,16 +102,49 @@ impl JsonlHistoryStore {
 }
 
 impl HistoryLedgerPort for JsonlHistoryStore {
+    /// Append a record and update an already-loaded index in place.
     fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()> {
-        self.append(record)
+        self.ensure_dir()?;
+        let path = self.history_path();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|source| FsError::new("open", &path, source))?;
+        let line = serde_json::to_string(record)?;
+        writeln!(file, "{}", line).map_err(|source| FsError::new("write", &path, source))?;
+        file.sync_all()
+            .map_err(|source| FsError::new("fsync", &path, source))?;
+
+        if let Some(index) = self.index.get_mut().as_mut() {
+            index.insert(record.clone());
+        }
+        Ok(())
     }
 
     fn last_working_primary(&self, target: &str, package: &str) -> Result<Option<LastKnownGood>> {
-        JsonlHistoryStore::last_working_primary(self, target, package)
+        self.ensure_loaded()?;
+        Ok(self
+            .index
+            .borrow()
+            .as_ref()
+            .expect("history index loaded")
+            .primary_by_target_package
+            .get(target)
+            .and_then(|packages| packages.get(package))
+            .cloned())
     }
 
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>> {
-        JsonlHistoryStore::latest_for_target(self, target)
+        self.ensure_loaded()?;
+        Ok(self
+            .index
+            .borrow()
+            .as_ref()
+            .expect("history index loaded")
+            .latest_by_target
+            .get(target)
+            .cloned())
     }
 }
 
@@ -275,5 +245,33 @@ mod tests {
             parsed.packages["hello"].source,
             PackageSource::LastKnownGood
         );
+    }
+
+    #[test]
+    fn rejects_corrupt_or_incomplete_jsonl_line() {
+        let valid_line =
+            serde_json::to_string(&record(PackageSource::Primary, "hello")).expect("serialize");
+
+        for (content, expected_line) in [
+            (format!("{valid_line}\n{{not-json\n"), "line 2"),
+            (r#"{"schemaVersion":1,"target":"lambda"}"#.to_string(), "line 1"),
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let store = JsonlHistoryStore::new(temp.path());
+            store.ensure_dir().expect("ensure dir");
+            fs::write(store.history_path(), content).expect("write corrupt history");
+
+            let error = store
+                .latest_for_target("lambda")
+                .expect_err("corrupt or incomplete JSONL must fail");
+            assert!(
+                matches!(
+                    &error,
+                    HistoryError::Invalid(msg)
+                        if msg.contains("corrupt JSONL") && msg.contains(expected_line)
+                ),
+                "unexpected error: {error:?}"
+            );
+        }
     }
 }

@@ -4,21 +4,19 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-/// Errors from reading or atomically replacing files.
+/// Errors from filesystem operations.
 #[derive(Debug, Error)]
-pub enum FsError {
-    #[error("failed to {action} '{path}': {source}")]
-    Io {
-        action: &'static str,
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
+#[error("failed to {action} '{path}': {source}")]
+pub(crate) struct FsError {
+    action: &'static str,
+    path: PathBuf,
+    #[source]
+    source: std::io::Error,
 }
 
 impl FsError {
-    pub fn io(action: &'static str, path: impl AsRef<Path>, source: std::io::Error) -> Self {
-        Self::Io {
+    pub(crate) fn new(action: &'static str, path: impl AsRef<Path>, source: std::io::Error) -> Self {
+        Self {
             action,
             path: path.as_ref().to_path_buf(),
             source,
@@ -30,12 +28,12 @@ impl FsError {
 ///
 /// The temporary file is synced before the rename and inherits the permissions
 /// of an existing destination.
-pub fn atomic_write_bytes(dest: &Path, content: &[u8]) -> Result<(), FsError> {
+pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsError> {
     let parent = dest
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| FsError::io("create directory", parent, error))?;
+    fs::create_dir_all(parent).map_err(|error| FsError::new("create directory", parent, error))?;
 
     let target_permissions = fs::metadata(dest)
         .ok()
@@ -44,41 +42,36 @@ pub fn atomic_write_bytes(dest: &Path, content: &[u8]) -> Result<(), FsError> {
     let mut temporary = tempfile::Builder::new()
         .prefix(".nfu.tmp.")
         .tempfile_in(parent)
-        .map_err(|error| FsError::io("create temporary file in", parent, error))?;
+        .map_err(|error| FsError::new("create temporary file in", parent, error))?;
     temporary
-        .write_all(content)
-        .map_err(|error| FsError::io("write temporary file", temporary.path(), error))?;
+        .write_all(content.as_bytes())
+        .map_err(|error| FsError::new("write temporary file", temporary.path(), error))?;
     temporary
         .as_file()
         .sync_all()
-        .map_err(|error| FsError::io("sync temporary file", temporary.path(), error))?;
+        .map_err(|error| FsError::new("sync temporary file", temporary.path(), error))?;
 
     if let Some(permissions) = target_permissions {
         temporary
             .as_file()
             .set_permissions(permissions)
             .map_err(|error| {
-                FsError::io("set temporary file permissions", temporary.path(), error)
+                FsError::new("set temporary file permissions", temporary.path(), error)
             })?;
     }
 
     temporary
         .persist(dest)
-        .map_err(|error| FsError::io("replace atomically", dest, error.error))?;
+        .map_err(|error| FsError::new("replace atomically", dest, error.error))?;
     Ok(())
 }
 
-/// Text variant of [`atomic_write_bytes`].
-pub fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsError> {
-    atomic_write_bytes(dest, content.as_bytes())
-}
-
 /// Returns the BLAKE3 hash for an existing file.
-pub fn file_hash(path: &Path) -> Result<Option<blake3::Hash>, FsError> {
+pub(crate) fn file_hash(path: &Path) -> Result<Option<blake3::Hash>, FsError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(blake3::hash(&bytes))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(FsError::io("read", path, error)),
+        Err(error) => Err(FsError::new("read", path, error)),
     }
 }
 

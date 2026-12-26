@@ -201,79 +201,73 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
     pub(super) fn promote_validated_result(
         &mut self,
-        promotion: Promotion<'_, G::Snapshot>,
+        mut promotion: Promotion<'_, G::Snapshot>,
     ) -> Result<RunReport> {
-        let Promotion {
-            config,
-            target,
-            snapshot,
-            old_nfu_lock,
-            old_overrides,
-            candidate_bytes,
-            candidate_lock,
-            eval,
-            input_diffs,
-            no_commit,
-            has_unrelated_dirty,
-            baseline_ref_updated,
-            action,
-            mut notes,
-        } = promotion;
-
         check_interrupted().map_err(|_| TransactionError::Interrupted)?;
         let repo = self.repo;
-        let base_head = repo.snapshot_head(snapshot);
+        let base_head = repo.snapshot_head(promotion.snapshot);
         let flake_path = repo.root().join("flake.lock");
         let current_flake = self.read_required(&flake_path)?;
-        let flake_lock_changed = current_flake != candidate_bytes;
+        let flake_lock_changed = current_flake != promotion.candidate_bytes;
         let commit_flake_lock = flake_lock_changed || repo.is_file_dirty("flake.lock")?;
-        let overrides_changed =
-            !NfuLock::semantic_overrides_eq(old_overrides, &eval.selected_overrides);
+        let overrides_changed = !NfuLock::semantic_overrides_eq(
+            promotion.old_overrides,
+            &promotion.eval.selected_overrides,
+        );
 
-        let nfu_lock_path = repo.root().join(&config.lock_file);
+        let nfu_lock_path = repo.root().join(&promotion.config.lock_file);
         let current_nfu_lock = repo.read_file(&nfu_lock_path)?;
-        let mut new_nfu_lock = old_nfu_lock.clone();
+        let mut new_nfu_lock = promotion.old_nfu_lock.clone();
         let should_write_nfu_lock = commit_flake_lock
             || overrides_changed
             || current_nfu_lock.is_none()
-            || (config.is_multi_target() && !old_nfu_lock.global_overrides().is_empty());
+            || (promotion.config.is_multi_target()
+                && !promotion.old_nfu_lock.global_overrides().is_empty());
         if should_write_nfu_lock {
             new_nfu_lock.set_overrides_for_target(
-                &target.name,
-                config.is_multi_target(),
-                eval.selected_overrides.clone(),
+                &promotion.target.name,
+                promotion.config.is_multi_target(),
+                promotion.eval.selected_overrides.clone(),
             );
         }
         let new_nfu_bytes = new_nfu_lock.to_pretty_string();
         let nfu_lock_changed =
             should_write_nfu_lock && current_nfu_lock.as_deref() != Some(new_nfu_bytes.as_str());
         let commit_nfu_lock = nfu_lock_changed
-            || !repo.is_tracked(&config.lock_file)
-            || repo.is_file_dirty(&config.lock_file)?;
+            || !repo.is_tracked(&promotion.config.lock_file)
+            || repo.is_file_dirty(&promotion.config.lock_file)?;
 
         let mut files_to_commit = Vec::new();
         if commit_flake_lock {
             files_to_commit.push("flake.lock");
         }
         if commit_nfu_lock {
-            files_to_commit.push(config.lock_file.as_str());
+            files_to_commit.push(promotion.config.lock_file.as_str());
         }
 
-        let should_commit = !no_commit && !has_unrelated_dirty && !files_to_commit.is_empty();
-        let should_update_ref = !no_commit
-            && !has_unrelated_dirty
+        let should_commit =
+            !promotion.no_commit && !promotion.has_unrelated_dirty && !files_to_commit.is_empty();
+        let should_update_ref = !promotion.no_commit
+            && !promotion.has_unrelated_dirty
             && (should_commit
-                || repo.get_validated_commit(&target.name).as_deref() != Some(base_head));
+                || repo
+                    .get_validated_commit(&promotion.target.name)
+                    .as_deref()
+                    != Some(base_head));
         let primary_locked = should_update_ref
-            .then(|| candidate_lock.root_input_locked(&eval.policy.inputs.primary))
+            .then(|| {
+                promotion
+                    .candidate_lock
+                    .root_input_locked(&promotion.eval.policy.inputs.primary)
+            })
             .transpose()?;
 
         // Check the snapshot after reads and Git queries, just before the first mutation.
         let outcome = write_lock_pair(
             repo,
-            Some(snapshot),
-            &config.lock_file,
-            flake_lock_changed.then_some(candidate_bytes),
+            Some(promotion.snapshot),
+            &promotion.config.lock_file,
+            flake_lock_changed.then_some(promotion.candidate_bytes),
             nfu_lock_changed.then_some(new_nfu_bytes.as_str()),
         )?;
 
@@ -290,38 +284,43 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         if let Some(primary_locked) = primary_locked {
             let commit = committed_sha.as_deref().unwrap_or(base_head);
             self.history.append(&build_history_record(
-                &target.name,
+                &promotion.target.name,
                 commit,
-                &eval.policy.inputs.primary,
+                &promotion.eval.policy.inputs.primary,
                 primary_locked,
-                &eval.packages,
-                &eval.selected_overrides,
+                &promotion.eval.packages,
+                &promotion.eval.selected_overrides,
             ))?;
-            repo.update_validated_ref(&target.name, commit)?;
+            repo.update_validated_ref(&promotion.target.name, commit)?;
         }
 
-        append_empty_packages_warning(eval, &mut notes);
-        if no_commit {
-            notes.push(format!(
+        append_empty_packages_warning(promotion.eval, &mut promotion.notes);
+        if promotion.no_commit {
+            promotion.notes.push(format!(
                 "--no-commit: validated ref ({}) was left unchanged.",
-                workspace::validated_ref_name(&target.name)
+                workspace::validated_ref_name(&promotion.target.name)
             ));
-        } else if !has_unrelated_dirty && !should_commit {
-            notes.push("No lock or override changes to commit.".to_string());
+        } else if !promotion.has_unrelated_dirty && !should_commit {
+            promotion
+                .notes
+                .push("No lock or override changes to commit.".to_string());
         }
 
         Ok(RunReport {
-            action: action.to_string(),
-            target: target.name.clone(),
-            input_diffs,
-            transitions: diff_transitions(old_overrides, &eval.selected_overrides),
-            active_overrides: eval.selected_overrides.clone(),
+            action: promotion.action.to_string(),
+            target: promotion.target.name.clone(),
+            input_diffs: promotion.input_diffs,
+            transitions: diff_transitions(
+                promotion.old_overrides,
+                &promotion.eval.selected_overrides,
+            ),
+            active_overrides: promotion.eval.selected_overrides.clone(),
             flake_lock_changed: commit_flake_lock,
             nfu_lock_changed: commit_nfu_lock,
             promoted: outcome.flake_written || outcome.nfu_written || committed_sha.is_some(),
             committed_sha,
-            validated_ref_updated: should_update_ref || baseline_ref_updated,
-            notes,
+            validated_ref_updated: should_update_ref || promotion.baseline_ref_updated,
+            notes: promotion.notes,
         })
     }
 }

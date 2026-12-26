@@ -3,10 +3,9 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::resolution::{NixFailure, NixFailureKind};
+use crate::resolution::{NixFailure, NixFailureKind, NixToolchainPort};
 
-use super::process::CommandOutput;
-use super::{NixCliAdapter, first_meaningful_line, is_network_error_text};
+use super::{NixCliAdapter, check_command_output, format_command};
 
 pub(crate) const DEFAULT_REMOTE_CACHE: &str = "https://cache.nixos.org";
 
@@ -16,183 +15,159 @@ pub(crate) struct RemoteCacheMemo {
     pub path_info: BTreeMap<(String, String), Option<Vec<String>>>,
 }
 
-impl NixCliAdapter {
-    pub(crate) fn remote_caches_have_closure_impl(
-        &self,
-        cwd: &Path,
-        installable: &str,
-        store_urls: &[String],
-    ) -> Result<bool, NixFailure> {
-        let urls: Vec<String> = if store_urls.is_empty() {
-            vec![DEFAULT_REMOTE_CACHE.to_string()]
-        } else {
-            store_urls.to_vec()
-        };
+pub(crate) fn remote_caches_have_closure(
+    adapter: &NixCliAdapter,
+    cwd: &Path,
+    installable: &str,
+    store_urls: &[String],
+) -> Result<bool, NixFailure> {
+    let urls: Vec<String> = if store_urls.is_empty() {
+        vec![DEFAULT_REMOTE_CACHE.to_string()]
+    } else {
+        store_urls.to_vec()
+    };
 
-        let out_path = self.eval_raw_impl(cwd, &format!("{}.outPath", installable))?;
+    let out_path = adapter.eval_raw(cwd, &format!("{installable}.outPath"))?;
 
-        // Fast path: a complete closure in one cache.  A memo hit means this
-        // package's closure was already proven available in this execution.
-        for url in &urls {
-            if self
-                .remote_cache_memo
-                .borrow()
-                .recursive_ok
-                .contains(&(url.clone(), out_path.clone()))
-            {
-                return Ok(true);
-            }
-
-            let args = vec![
-                "path-info".to_string(),
-                "--recursive".to_string(),
-                "--store".to_string(),
-                url.clone(),
-                out_path.clone(),
-            ];
-            let out = self.run_raw_command(cwd, &args, false)?;
-            if let Err(error) = check_remote_output(&args, &out, url) {
-                if error.kind == NixFailureKind::NetworkInconclusive {
-                    return Err(error);
-                }
-            } else {
-                self.remote_cache_memo
-                    .borrow_mut()
-                    .recursive_ok
-                    .insert((url.clone(), out_path.clone()));
-                return Ok(true);
-            }
-        }
-
-        if urls.len() <= 1 {
-            return Ok(false);
-        }
-
-        // Split-cache closure BFS: each store path is queried at most once per
-        // cache during this run, even when several packages share dependencies.
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut frontier = vec![out_path];
-        while !frontier.is_empty() {
-            let unresolved: Vec<String> = frontier
-                .drain(..)
-                .filter(|path| visited.insert(path.clone()))
-                .collect();
-            if unresolved.is_empty() {
-                break;
-            }
-
-            let mut unresolved = unresolved;
-            let mut next_refs = BTreeSet::new();
-            for url in &urls {
-                if unresolved.is_empty() {
-                    break;
-                }
-                let query_paths =
-                    uncached_paths(&self.remote_cache_memo.borrow(), url, &unresolved);
-                if !query_paths.is_empty() {
-                    self.query_and_memoize_paths(cwd, url, &query_paths)?;
-                }
-
-                let mut found = BTreeSet::new();
-                for path in &unresolved {
-                    let key = (url.clone(), path.clone());
-                    if let Some(Some(refs)) = self.remote_cache_memo.borrow().path_info.get(&key) {
-                        found.insert(path.clone());
-                        next_refs.extend(refs.iter().cloned());
-                    }
-                }
-                unresolved.retain(|path| !found.contains(path));
-            }
-
-            if !unresolved.is_empty() {
-                return Ok(false);
-            }
-            frontier.extend(next_refs);
-        }
-        Ok(true)
-    }
-
-    fn query_and_memoize_paths(
-        &self,
-        cwd: &Path,
-        store_url: &str,
-        paths: &[String],
-    ) -> Result<(), NixFailure> {
-        let use_json_format = self.supports_json_format.get();
-        let mut args = build_path_info_args(store_url, paths, use_json_format);
-        let mut out = self.run_raw_command(cwd, &args, false)?;
-        if !out.status.success()
-            && use_json_format
-            && is_unrecognised_json_format_error(&out.stderr)
+    // Fast path: a complete closure in one cache.  A memo hit means this
+    // package's closure was already proven available in this execution.
+    for url in &urls {
+        if adapter
+            .remote_cache_memo
+            .borrow()
+            .recursive_ok
+            .contains(&(url.clone(), out_path.clone()))
         {
-            self.supports_json_format.set(false);
-            args = build_path_info_args(store_url, paths, false);
-            out = self.run_raw_command(cwd, &args, false)?;
+            return Ok(true);
         }
 
-        let parsed = parse_path_info(&out.stdout);
-        if let Err(error) = check_remote_output(&args, &out, store_url) {
+        let args = [
+            "path-info",
+            "--recursive",
+            "--store",
+            url.as_str(),
+            out_path.as_str(),
+        ];
+        let command = format_command("nix", &args);
+        let fallback = format!("remote binary cache '{url}' query failed");
+        let out = adapter.run_raw_command(cwd, &args, false)?;
+        if let Err(error) = check_command_output(&command, &out, Some(&fallback)) {
             if error.kind == NixFailureKind::NetworkInconclusive {
                 return Err(error);
             }
-            if parsed.is_none() && !is_missing_path_error(&out.stderr) {
-                return Err(error);
-            }
+        } else {
+            adapter
+                .remote_cache_memo
+                .borrow_mut()
+                .recursive_ok
+                .insert((url.clone(), out_path.clone()));
+            return Ok(true);
+        }
+    }
+
+    if urls.len() <= 1 {
+        return Ok(false);
+    }
+
+    // Split-cache closure BFS: each store path is queried at most once per
+    // cache during this run, even when several packages share dependencies.
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut frontier = vec![out_path];
+    while !frontier.is_empty() {
+        let unresolved: Vec<String> = frontier
+            .drain(..)
+            .filter(|path| visited.insert(path.clone()))
+            .collect();
+        if unresolved.is_empty() {
+            break;
         }
 
-        let parsed = parsed.unwrap_or_default();
-        let mut memo = self.remote_cache_memo.borrow_mut();
-        for path in paths {
-            memo.path_info.insert(
-                (store_url.to_string(), path.clone()),
-                parsed.get(path).cloned(),
-            );
+        let mut unresolved = unresolved;
+        let mut next_refs = BTreeSet::new();
+        for url in &urls {
+            if unresolved.is_empty() {
+                break;
+            }
+            let query_paths = uncached_paths(&adapter.remote_cache_memo.borrow(), url, &unresolved);
+            if !query_paths.is_empty() {
+                query_and_memoize_paths(adapter, cwd, url, &query_paths)?;
+            }
+
+            let mut found = BTreeSet::new();
+            for path in &unresolved {
+                let key = (url.clone(), path.clone());
+                if let Some(Some(refs)) = adapter.remote_cache_memo.borrow().path_info.get(&key) {
+                    found.insert(path.clone());
+                    next_refs.extend(refs.iter().cloned());
+                }
+            }
+            unresolved.retain(|path| !found.contains(path));
         }
-        Ok(())
+
+        if !unresolved.is_empty() {
+            return Ok(false);
+        }
+        frontier.extend(next_refs);
     }
+    Ok(true)
 }
 
-fn check_remote_output(
-    args: &[String],
-    out: &CommandOutput,
+fn query_and_memoize_paths(
+    adapter: &NixCliAdapter,
+    cwd: &Path,
     store_url: &str,
+    paths: &[String],
 ) -> Result<(), NixFailure> {
-    let command = format!("nix {}", args.join(" "));
-    let combined = format!("{}\n{}", out.stdout, out.stderr);
-    if is_network_error_text(&combined) {
-        return Err(NixFailure {
-            kind: NixFailureKind::NetworkInconclusive,
-            command,
-            exit_code: out.status.code(),
-            stdout: out.stdout.clone(),
-            stderr: out.stderr.clone(),
-            summary: first_meaningful_line(&out.stderr)
-                .unwrap_or_else(|| format!("remote binary cache '{}' query failed", store_url)),
-        });
+    let use_json_format = adapter.supports_json_format.get();
+    let mut args = build_path_info_args(store_url, paths, use_json_format);
+    let mut out = adapter.run_raw_command(cwd, &args, false)?;
+    if !out.status.success()
+        && use_json_format
+        && is_unrecognised_json_format_error(&out.stderr_lossy())
+    {
+        adapter.supports_json_format.set(false);
+        args = build_path_info_args(store_url, paths, false);
+        out = adapter.run_raw_command(cwd, &args, false)?;
     }
-    if !out.status.success() {
-        return Err(NixFailure {
-            kind: NixFailureKind::EvalOrBuildFailure,
-            command,
-            exit_code: out.status.code(),
-            stdout: out.stdout.clone(),
-            stderr: out.stderr.clone(),
-            summary: first_meaningful_line(&out.stderr)
-                .unwrap_or_else(|| format!("remote binary cache '{}' query failed", store_url)),
-        });
+
+    let command = format_command("nix", &args);
+    let fallback = format!("remote binary cache '{store_url}' query failed");
+    let parsed = match check_command_output(&command, &out, Some(&fallback)) {
+        Ok((stdout, _)) => parse_path_info(&stdout).unwrap_or_default(),
+        Err(error) => {
+            if error.kind == NixFailureKind::NetworkInconclusive {
+                return Err(error);
+            }
+            let parsed = parse_path_info(&error.stdout);
+            if parsed.is_none() && !is_missing_path_error(&error.stderr) {
+                return Err(error);
+            }
+            parsed.unwrap_or_default()
+        }
+    };
+
+    let mut memo = adapter.remote_cache_memo.borrow_mut();
+    for path in paths {
+        memo.path_info.insert(
+            (store_url.to_string(), path.clone()),
+            parsed.get(path).cloned(),
+        );
     }
     Ok(())
 }
 
-fn build_path_info_args(store_url: &str, paths: &[String], use_json_format: bool) -> Vec<String> {
-    let mut args = vec!["path-info".to_string(), "--json".to_string()];
+fn build_path_info_args<'a>(
+    store_url: &'a str,
+    paths: &'a [String],
+    use_json_format: bool,
+) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(4 + usize::from(use_json_format) * 2 + paths.len());
+    args.extend(["path-info", "--json"]);
     if use_json_format {
-        args.push("--json-format".to_string());
-        args.push("1".to_string());
+        args.extend(["--json-format", "1"]);
     }
-    args.push("--store".to_string());
-    args.push(store_url.to_string());
-    args.extend(paths.iter().cloned());
+    args.extend(["--store", store_url]);
+    args.extend(paths.iter().map(String::as_str));
     args
 }
 
@@ -326,9 +301,9 @@ mod tests {
 
         let paths = vec!["/nix/store/root".to_string()];
         let with_flag = build_path_info_args("https://cache.example", &paths, true);
-        assert!(with_flag.contains(&"--json-format".to_string()));
+        assert!(with_flag.contains(&"--json-format"));
         let without_flag = build_path_info_args("https://cache.example", &paths, false);
-        assert!(!without_flag.contains(&"--json-format".to_string()));
+        assert!(!without_flag.contains(&"--json-format"));
         assert!(NixCliAdapter::new().supports_json_format.get());
     }
 

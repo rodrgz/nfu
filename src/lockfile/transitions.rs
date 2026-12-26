@@ -86,3 +86,129 @@ pub fn diff_transitions(
     }
     output
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lockfile::{LockedSource, OverrideReason, OverrideSource};
+
+    fn entry(source: OverrideSource, reason: OverrideReason, detail: &str) -> OverrideEntry {
+        OverrideEntry {
+            source,
+            reason,
+            detail: detail.to_string(),
+            candidate_nixpkgs_rev: None,
+        }
+    }
+
+    fn lkg_source(rev: &str) -> OverrideSource {
+        OverrideSource::LastKnownGood {
+            locked: LockedSource {
+                fields: BTreeMap::from([
+                    ("type".to_string(), "github".to_string()),
+                    ("owner".to_string(), "nixos".to_string()),
+                    ("repo".to_string(), "nixpkgs".to_string()),
+                    ("rev".to_string(), rev.to_string()),
+                    ("narHash".to_string(), "sha256-abc".to_string()),
+                ]),
+            },
+            approved_commit: Some("deadbeef".to_string()),
+        }
+    }
+
+    #[test]
+    fn diff_transitions_covers_all_kinds_and_reason_fallback() {
+        let stable = OverrideSource::Input {
+            input: "nixpkgs-stable".to_string(),
+        };
+        let lkg = lkg_source("0123456789abcdef");
+
+        let old = BTreeMap::from([
+            (
+                "kept-default".to_string(),
+                entry(stable.clone(), OverrideReason::CacheMiss, "old detail"),
+            ),
+            (
+                "kept-detail".to_string(),
+                entry(stable.clone(), OverrideReason::BuildFailure, ""),
+            ),
+            (
+                "removed".to_string(),
+                entry(stable.clone(), OverrideReason::EvalFailure, "broken eval"),
+            ),
+            (
+                "switched".to_string(),
+                entry(stable.clone(), OverrideReason::CacheMiss, ""),
+            ),
+        ]);
+        let new = BTreeMap::from([
+            (
+                "kept-default".to_string(),
+                entry(stable.clone(), OverrideReason::CacheMiss, ""),
+            ),
+            (
+                "kept-detail".to_string(),
+                entry(stable.clone(), OverrideReason::BuildFailure, "still failing"),
+            ),
+            (
+                "opened-default".to_string(),
+                entry(stable, OverrideReason::EvalFailure, ""),
+            ),
+            (
+                "opened-detail".to_string(),
+                entry(lkg.clone(), OverrideReason::BuildFailure, "compile error"),
+            ),
+            (
+                "switched".to_string(),
+                entry(lkg, OverrideReason::BuildFailure, "stable also failed"),
+            ),
+        ]);
+
+        let transitions = diff_transitions(&old, &new);
+        assert_eq!(transitions.len(), 6);
+
+        assert_eq!(transitions[0].package, "kept-default");
+        assert_eq!(transitions[0].kind, TransitionKind::Kept);
+        assert_eq!(transitions[0].from, "nixpkgs-stable");
+        assert_eq!(transitions[0].to, "nixpkgs-stable");
+        assert_eq!(transitions[0].reason, "Cache miss");
+
+        assert_eq!(transitions[1].package, "kept-detail");
+        assert_eq!(transitions[1].kind, TransitionKind::Kept);
+        assert_eq!(transitions[1].from, "nixpkgs-stable");
+        assert_eq!(transitions[1].to, "nixpkgs-stable");
+        assert_eq!(transitions[1].reason, "still failing");
+
+        assert_eq!(transitions[2].package, "opened-default");
+        assert_eq!(transitions[2].kind, TransitionKind::Opened);
+        assert_eq!(transitions[2].from, "primary");
+        assert_eq!(transitions[2].to, "nixpkgs-stable");
+        assert_eq!(transitions[2].reason, "Eval failure");
+
+        assert_eq!(transitions[3].package, "opened-detail");
+        assert_eq!(transitions[3].kind, TransitionKind::Opened);
+        assert_eq!(transitions[3].from, "primary");
+        assert_eq!(transitions[3].to, "last-known-good (0123456789ab)");
+        assert_eq!(transitions[3].reason, "compile error");
+
+        assert_eq!(transitions[4].package, "removed");
+        assert_eq!(transitions[4].kind, TransitionKind::Removed);
+        assert_eq!(transitions[4].from, "nixpkgs-stable");
+        assert_eq!(transitions[4].to, "primary");
+        assert_eq!(
+            transitions[4].reason,
+            "primary package passes validation again"
+        );
+
+        assert_eq!(transitions[5].package, "switched");
+        assert_eq!(transitions[5].kind, TransitionKind::Switched);
+        assert_eq!(transitions[5].from, "nixpkgs-stable");
+        assert_eq!(transitions[5].to, "last-known-good (0123456789ab)");
+        assert_eq!(transitions[5].reason, "stable also failed");
+    }
+
+    #[test]
+    fn diff_transitions_empty_maps_returns_empty() {
+        assert!(diff_transitions(&BTreeMap::new(), &BTreeMap::new()).is_empty());
+    }
+}

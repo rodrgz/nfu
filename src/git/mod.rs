@@ -2,17 +2,63 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::shared::fs_atomic;
+use crate::shared::fs_atomic::{self, FsError};
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
 use crate::shared::run_lock::RunLock;
 use crate::shared::signal;
 use crate::transaction::workspace::{GitError, GitWorkspacePort, validated_ref_name};
 
-mod snapshot;
 mod worktree;
 
-pub use snapshot::BaseSnapshot;
 pub use worktree::WorktreeGuard;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseSnapshot {
+    head_sha: String,
+    flake_lock_hash: Option<blake3::Hash>,
+    nfu_lock_hash: Option<blake3::Hash>,
+}
+
+impl BaseSnapshot {
+    pub fn capture(repository: &GitCliAdapter, lock_file: &str) -> Result<Self, GitError> {
+        Ok(Self {
+            head_sha: repository.head_sha()?,
+            flake_lock_hash: fs_atomic::file_hash(&repository.root().join("flake.lock"))?,
+            nfu_lock_hash: fs_atomic::file_hash(&repository.root().join(lock_file))?,
+        })
+    }
+
+    pub fn verify_intact(
+        &self,
+        repository: &GitCliAdapter,
+        lock_file: &str,
+    ) -> Result<(), GitError> {
+        repository.ensure_index_clean()?;
+        let current = Self::capture(repository, lock_file)?;
+        if current.head_sha != self.head_sha {
+            return Err(GitError::Message(format!(
+                "base repository HEAD changed concurrently ({} -> {}); aborting promotion to avoid overwriting changes",
+                &self.head_sha[..self.head_sha.len().min(8)],
+                &current.head_sha[..current.head_sha.len().min(8)]
+            )));
+        }
+        if current.flake_lock_hash != self.flake_lock_hash {
+            return Err(GitError::Message(
+                "flake.lock changed concurrently while validating; aborting promotion".to_owned(),
+            ));
+        }
+        if current.nfu_lock_hash != self.nfu_lock_hash {
+            return Err(GitError::Message(format!(
+                "{lock_file} changed concurrently while validating; aborting promotion"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn head(&self) -> &str {
+        &self.head_sha
+    }
+}
 
 /// Git CLI adapter for a repository containing a flake.
 #[derive(Debug, Clone)]
@@ -161,7 +207,7 @@ impl GitWorkspacePort for GitCliAdapter {
         let specification = format!("{revision}:{relative_path}");
         let output = self.run_git(&["show", &specification])?;
         if output.status.success() {
-            Ok(Some(String::from_utf8_lossy(&output.stdout).to_string()))
+            Ok(Some(output.stdout_lossy()))
         } else {
             Ok(None)
         }
@@ -241,7 +287,9 @@ impl GitWorkspacePort for GitCliAdapter {
         let temporary = tempfile::Builder::new()
             .prefix("nfu-worktree-")
             .tempdir()
-            .map_err(|error| GitError::io("create temporary worktree directory", ".", error))?;
+            .map_err(|error| {
+                GitError::Filesystem(FsError::new("create temporary worktree directory", ".", error))
+            })?;
         let worktree_path = temporary.path().join("wt");
         let path_string = worktree_path.to_string_lossy().to_string();
         let result =
@@ -278,7 +326,7 @@ impl GitWorkspacePort for GitCliAdapter {
         match fs::read_to_string(&resolved) {
             Ok(content) => Ok(Some(content)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(GitError::io("read", resolved, error)),
+            Err(error) => Err(GitError::Filesystem(FsError::new("read", resolved, error))),
         }
     }
 
@@ -302,8 +350,7 @@ impl GitWorkspacePort for GitCliAdapter {
 
 pub fn run_git(cwd: &Path, args: &[&str]) -> Result<CommandOutput, GitError> {
     signal::check_interrupted().map_err(|_| GitError::Interrupted)?;
-    let arguments: Vec<String> = args.iter().map(|argument| (*argument).to_owned()).collect();
-    run_command(cwd, "git", &arguments, false).map_err(map_process_error)
+    run_command(cwd, "git", args, false).map_err(map_process_error)
 }
 
 pub fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
@@ -311,7 +358,7 @@ pub fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
     if !output.status.success() {
         return Err(command_failed(args, &output));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(output.stdout_lossy())
 }
 
 fn command_failed(args: &[&str], output: &CommandOutput) -> GitError {

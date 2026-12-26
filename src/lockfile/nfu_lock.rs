@@ -92,19 +92,32 @@ pub struct NfuLock {
     targets: BTreeMap<String, BTreeMap<String, OverrideEntry>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct RawTargetOverrides {
     #[serde(default)]
     overrides: BTreeMap<String, OverrideEntry>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct RawNfuLock {
     #[serde(default)]
     overrides: BTreeMap<String, OverrideEntry>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     targets: BTreeMap<String, RawTargetOverrides>,
     #[serde(default)]
+    version: i64,
+}
+
+#[derive(Serialize)]
+struct RawTargetOverridesRef<'a> {
+    overrides: &'a BTreeMap<String, OverrideEntry>,
+}
+
+#[derive(Serialize)]
+struct RawNfuLockRef<'a> {
+    overrides: &'a BTreeMap<String, OverrideEntry>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    targets: BTreeMap<&'a str, RawTargetOverridesRef<'a>>,
     version: i64,
 }
 
@@ -149,21 +162,13 @@ impl NfuLock {
         }
     }
 
-    pub fn version(&self) -> i64 {
-        self.version
-    }
-
     pub fn global_overrides(&self) -> &BTreeMap<String, OverrideEntry> {
         &self.overrides
     }
 
-    pub fn target_overrides(&self, target: &str) -> Option<&BTreeMap<String, OverrideEntry>> {
-        self.targets.get(target)
-    }
-
     pub fn effective_overrides(&self, target: &str) -> BTreeMap<String, OverrideEntry> {
         let mut merged = self.overrides.clone();
-        if let Some(target_overrides) = self.target_overrides(target) {
+        if let Some(target_overrides) = self.targets.get(target) {
             for (package, entry) in target_overrides {
                 merged.insert(package.clone(), entry.clone());
             }
@@ -193,21 +198,14 @@ impl NfuLock {
     }
 
     pub fn to_pretty_string(&self) -> String {
-        let raw = RawNfuLock {
-            overrides: self.overrides.clone(),
+        let raw = RawNfuLockRef {
+            overrides: &self.overrides,
             targets: self
                 .targets
                 .iter()
-                .map(|(name, overrides)| {
-                    (
-                        name.clone(),
-                        RawTargetOverrides {
-                            overrides: overrides.clone(),
-                        },
-                    )
-                })
+                .map(|(name, overrides)| (name.as_str(), RawTargetOverridesRef { overrides }))
                 .collect(),
-            version: self.version(),
+            version: self.version,
         };
         let mut output = serde_json::to_string_pretty(&raw).expect("NfuLock JSON serialization");
         output.push('\n');
@@ -267,6 +265,10 @@ mod tests {
         lock.set_overrides_for_target("lambda", true, target.clone());
         assert!(lock.global_overrides().is_empty());
         assert_eq!(lock.effective_overrides("lambda"), target);
+        assert_eq!(
+            NfuLock::from_str(&lock.to_pretty_string()).expect("valid multi-target nfu.lock"),
+            lock
+        );
     }
 
     #[test]

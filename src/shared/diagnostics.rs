@@ -1,21 +1,6 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use thiserror::Error;
-
 use super::fs_atomic::{self, FsError};
-
-#[derive(Debug, Error)]
-pub enum DiagnosticError {
-    #[error(transparent)]
-    Filesystem(#[from] FsError),
-    #[error("failed to create diagnostic directory '{path}': {source}")]
-    Directory {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-}
 
 /// Stores the most recent failure diagnostic.
 pub struct DiagnosticLog {
@@ -33,15 +18,7 @@ impl DiagnosticLog {
         self.meta_dir.join("last-failure.log")
     }
 
-    pub fn ensure_dir(&self) -> Result<(), DiagnosticError> {
-        fs::create_dir_all(&self.meta_dir).map_err(|source| DiagnosticError::Directory {
-            path: self.meta_dir.clone(),
-            source,
-        })
-    }
-
-    pub fn write(&self, content: &str) -> Result<PathBuf, DiagnosticError> {
-        self.ensure_dir()?;
+    pub(crate) fn write(&self, content: &str) -> Result<PathBuf, FsError> {
         let path = self.path();
         fs_atomic::atomic_write_file(&path, content)?;
         Ok(path)
@@ -50,6 +27,8 @@ impl DiagnosticLog {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

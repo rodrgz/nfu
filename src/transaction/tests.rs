@@ -260,14 +260,20 @@ impl HistoryLedgerPort for EmptyHistory {
     }
 }
 
+type NixResult<T> = std::result::Result<T, NixFailure>;
+
 #[derive(Default)]
 struct MockNix<'a> {
     files: Option<&'a RefCell<BTreeMap<String, String>>>,
     updated_flake_lock: Option<String>,
     flake_update_error: Option<NixFailureKind>,
-    dry_runs: RefCell<VecDeque<std::result::Result<DryRunPlan, NixFailure>>>,
-    flake_checks: RefCell<VecDeque<std::result::Result<(), NixFailure>>>,
-    builds: RefCell<VecDeque<std::result::Result<(), NixFailure>>>,
+    dry_runs: RefCell<VecDeque<NixResult<DryRunPlan>>>,
+    flake_checks: RefCell<VecDeque<NixResult<()>>>,
+    builds: RefCell<VecDeque<NixResult<()>>>,
+}
+
+fn queue<T, const N: usize>(items: [T; N]) -> RefCell<VecDeque<T>> {
+    RefCell::new(VecDeque::from(items))
 }
 
 fn nix_failure(kind: NixFailureKind) -> NixFailure {
@@ -281,7 +287,7 @@ fn nix_failure(kind: NixFailureKind) -> NixFailure {
     }
 }
 
-fn cache_miss() -> std::result::Result<DryRunPlan, NixFailure> {
+fn cache_miss() -> NixResult<DryRunPlan> {
     Ok(DryRunPlan {
         will_be_built: vec![TEST_DRV.to_string()],
         ..Default::default()
@@ -289,11 +295,11 @@ fn cache_miss() -> std::result::Result<DryRunPlan, NixFailure> {
 }
 
 impl NixToolchainPort for MockNix<'_> {
-    fn flake_show_json(&self, _: &Path) -> std::result::Result<serde_json::Value, NixFailure> {
+    fn flake_show_json(&self, _: &Path) -> NixResult<serde_json::Value> {
         Ok(serde_json::Value::Null)
     }
 
-    fn flake_update(&self, cwd: &Path, _: &[String]) -> std::result::Result<(), NixFailure> {
+    fn flake_update(&self, cwd: &Path, _: &[String]) -> NixResult<()> {
         if let Some(kind) = self.flake_update_error {
             return Err(nix_failure(kind));
         }
@@ -306,11 +312,7 @@ impl NixToolchainPort for MockNix<'_> {
         Ok(())
     }
 
-    fn preflight_target_eval(
-        &self,
-        _: &Path,
-        _: &TargetConfig,
-    ) -> std::result::Result<(), NixFailure> {
+    fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> NixResult<()> {
         Ok(())
     }
 
@@ -318,7 +320,7 @@ impl NixToolchainPort for MockNix<'_> {
         &self,
         _: &Path,
         _: &TargetConfig,
-    ) -> std::result::Result<Option<serde_json::Value>, NixFailure> {
+    ) -> NixResult<Option<serde_json::Value>> {
         Ok(None)
     }
 
@@ -326,7 +328,7 @@ impl NixToolchainPort for MockNix<'_> {
         &self,
         _: &Path,
         _: &TargetConfig,
-    ) -> std::result::Result<Vec<ManagedPackage>, NixFailure> {
+    ) -> NixResult<Vec<ManagedPackage>> {
         unreachable!()
     }
 
@@ -336,7 +338,7 @@ impl NixToolchainPort for MockNix<'_> {
         _: &TargetConfig,
         _: &str,
         _: &PackagesConfig,
-    ) -> std::result::Result<Vec<ManagedPackage>, NixFailure> {
+    ) -> NixResult<Vec<ManagedPackage>> {
         unreachable!()
     }
 
@@ -345,7 +347,7 @@ impl NixToolchainPort for MockNix<'_> {
         _: &Path,
         _: &TargetConfig,
         _: &PackagesConfig,
-    ) -> std::result::Result<Vec<ManagedPackage>, NixFailure> {
+    ) -> NixResult<Vec<ManagedPackage>> {
         Ok(vec![ManagedPackage {
             attr: "firefox".to_string(),
             check_attr: "firefox".to_string(),
@@ -356,15 +358,11 @@ impl NixToolchainPort for MockNix<'_> {
         }])
     }
 
-    fn eval_raw(&self, _: &Path, _: &str) -> std::result::Result<String, NixFailure> {
+    fn eval_raw(&self, _: &Path, _: &str) -> NixResult<String> {
         Ok(TEST_DRV.to_string())
     }
 
-    fn dry_run_installables(
-        &self,
-        _: &Path,
-        _: &[String],
-    ) -> std::result::Result<DryRunPlan, NixFailure> {
+    fn dry_run_installables(&self, _: &Path, _: &[String]) -> NixResult<DryRunPlan> {
         self.dry_runs
             .borrow_mut()
             .pop_front()
@@ -375,26 +373,15 @@ impl NixToolchainPort for MockNix<'_> {
         vec!["https://cache.nixos.org".to_string()]
     }
 
-    fn remote_caches_have_closure(
-        &self,
-        _: &Path,
-        _: &str,
-        _: &[String],
-    ) -> std::result::Result<bool, NixFailure> {
+    fn remote_caches_have_closure(&self, _: &Path, _: &str, _: &[String]) -> NixResult<bool> {
         Ok(true)
     }
 
-    fn build_no_link(
-        &self,
-        _: &Path,
-        _: &str,
-        _: Option<&[String]>,
-        _: bool,
-    ) -> std::result::Result<(), NixFailure> {
+    fn build_no_link(&self, _: &Path, _: &str, _: Option<&[String]>, _: bool) -> NixResult<()> {
         self.builds.borrow_mut().pop_front().unwrap_or(Ok(()))
     }
 
-    fn flake_check(&self, _: &Path, _: bool) -> std::result::Result<(), NixFailure> {
+    fn flake_check(&self, _: &Path, _: bool) -> NixResult<()> {
         self.flake_checks.borrow_mut().pop_front().unwrap_or(Ok(()))
     }
 
@@ -403,13 +390,29 @@ impl NixToolchainPort for MockNix<'_> {
     }
 }
 
+fn base_flake() -> String {
+    FLAKE_LOCK.replace("candidate", "base")
+}
+
+fn deps<'a>(
+    repo: &'a MemoryWorkspace,
+    nix: &'a dyn NixToolchainPort,
+    history: &'a mut dyn HistoryLedgerPort,
+    diagnostics: &'a DiagnosticLog,
+) -> TransactionDeps<'a, MemoryWorkspace> {
+    TransactionDeps {
+        repo,
+        nix,
+        history,
+        observer: &TestObserver,
+        diagnostics,
+    }
+}
+
 fn workspace(snapshot_intact: bool, fail_nfu_write: bool) -> MemoryWorkspace {
     MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
-            (
-                "/base/flake.lock".to_string(),
-                FLAKE_LOCK.replace("candidate", "base"),
-            ),
+            ("/base/flake.lock".to_string(), base_flake()),
             ("/base/nfu.lock".to_string(), "{}".to_string()),
         ])),
         snapshot_intact,
@@ -419,7 +422,6 @@ fn workspace(snapshot_intact: bool, fail_nfu_write: bool) -> MemoryWorkspace {
 }
 
 fn rollback_workspace(fail_nfu_write: bool, fail_flake_restore: bool) -> MemoryWorkspace {
-    let base_flake = FLAKE_LOCK.replace("candidate", "base");
     let base_nfu = NfuLock::empty().to_pretty_string();
     MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
@@ -435,7 +437,7 @@ fn rollback_workspace(fail_nfu_write: bool, fail_flake_restore: bool) -> MemoryW
         commit_changed: vec!["flake.lock".to_string(), "nfu.lock".to_string()],
         has_parent: true,
         commit_files: BTreeMap::from([
-            (("HEAD^".to_string(), "flake.lock".to_string()), base_flake),
+            (("HEAD^".to_string(), "flake.lock".to_string()), base_flake()),
             (("HEAD^".to_string(), "nfu.lock".to_string()), base_nfu),
         ]),
         ..Default::default()
@@ -464,6 +466,31 @@ fn run_workspace(head: &str, flake_lock: &str, validated: Option<&str>) -> Memor
     }
 }
 
+fn retry_workspace() -> MemoryWorkspace {
+    let empty_nfu = NfuLock::empty().to_pretty_string();
+    let mut repo = run_workspace("head2222", FLAKE_LOCK, None);
+    repo.recent_commits = vec!["head2222".to_string(), "prior1111".to_string()];
+    repo.commit_files.insert(
+        ("prior1111".to_string(), "flake.lock".to_string()),
+        base_flake(),
+    );
+    repo.commit_files.insert(
+        ("prior1111".to_string(), "nfu.lock".to_string()),
+        empty_nfu,
+    );
+    repo
+}
+
+fn run_rollback(repo: &MemoryWorkspace, mode: RollbackMode) -> Result<RollbackReport> {
+    let mut history = EmptyHistory::default();
+    let diagnostics = DiagnosticLog::new(Path::new("/git"));
+    deps(repo, &TestNix::default(), &mut history, &diagnostics).rollback(&RollbackOptions {
+        mode,
+        target: None,
+        no_commit: false,
+    })
+}
+
 fn promote(repo: &MemoryWorkspace, candidate_bytes: &str) -> Result<RunReport> {
     promote_with_history(repo, candidate_bytes, &mut TestHistory::default())
 }
@@ -477,20 +504,14 @@ fn promote_with_history(
     let target = config.select_target(None).unwrap();
     let candidate = candidate_bytes.parse().unwrap();
     let snapshot = "base".to_string();
-    let mut deps = TransactionDeps {
-        repo,
-        nix: &TestNix::default(),
-        history,
-        observer: &TestObserver,
-        diagnostics: &DiagnosticLog::new(Path::new("/git")),
-    };
+    let diagnostics = DiagnosticLog::new(Path::new("/git"));
     let eval = CandidateEvalResult {
         policy: config.fallback_policy(),
         packages: Vec::new(),
         selected_overrides: BTreeMap::new(),
         planned_local_builds: Vec::new(),
     };
-    deps.promote_validated_result(Promotion {
+    deps(repo, &TestNix::default(), history, &diagnostics).promote_validated_result(Promotion {
         config: &config,
         target,
         snapshot: &snapshot,
@@ -558,21 +579,7 @@ fn history_failure_prevents_advancing_validated_ref() {
 fn rollback_all_restores_flake_lock_when_nfu_write_fails() {
     let repo = rollback_workspace(true, false);
     let before = repo.files.borrow().clone();
-    let mut history = EmptyHistory::default();
-    let mut deps = TransactionDeps {
-        repo: &repo,
-        nix: &TestNix::default(),
-        history: &mut history,
-        observer: &TestObserver,
-        diagnostics: &DiagnosticLog::new(Path::new("/git")),
-    };
-    let error = deps
-        .rollback(&RollbackOptions {
-            mode: RollbackMode::All,
-            target: None,
-            no_commit: false,
-        })
-        .unwrap_err();
+    let error = run_rollback(&repo, RollbackMode::All).unwrap_err();
     assert!(matches!(error, TransactionError::Workspace(_)));
     assert!(error.to_string().contains("failed to write nfu.lock"));
     assert_eq!(*repo.files.borrow(), before);
@@ -586,21 +593,7 @@ fn rollback_all_restores_flake_lock_when_nfu_write_fails() {
 #[test]
 fn rollback_all_preserves_both_errors_when_restore_also_fails() {
     let repo = rollback_workspace(true, true);
-    let mut history = EmptyHistory::default();
-    let mut deps = TransactionDeps {
-        repo: &repo,
-        nix: &TestNix::default(),
-        history: &mut history,
-        observer: &TestObserver,
-        diagnostics: &DiagnosticLog::new(Path::new("/git")),
-    };
-    let error = deps
-        .rollback(&RollbackOptions {
-            mode: RollbackMode::All,
-            target: None,
-            no_commit: false,
-        })
-        .unwrap_err();
+    let error = run_rollback(&repo, RollbackMode::All).unwrap_err();
     assert!(matches!(error, TransactionError::RestoreFlakeLock { .. }));
     let message = error.to_string();
     assert!(message.contains("failed to write nfu.lock"));
@@ -616,21 +609,7 @@ fn rollback_all_preserves_both_errors_when_restore_also_fails() {
 fn rollback_input_nixpkgs_restores_flake_lock_when_nfu_write_fails() {
     let repo = rollback_workspace(true, false);
     let before = repo.files.borrow().clone();
-    let mut history = EmptyHistory::default();
-    let mut deps = TransactionDeps {
-        repo: &repo,
-        nix: &TestNix::default(),
-        history: &mut history,
-        observer: &TestObserver,
-        diagnostics: &DiagnosticLog::new(Path::new("/git")),
-    };
-    let error = deps
-        .rollback(&RollbackOptions {
-            mode: RollbackMode::Input("nixpkgs".to_string()),
-            target: None,
-            no_commit: false,
-        })
-        .unwrap_err();
+    let error = run_rollback(&repo, RollbackMode::Input("nixpkgs".to_string())).unwrap_err();
     assert!(matches!(error, TransactionError::Workspace(_)));
     assert!(error.to_string().contains("failed to write nfu.lock"));
     assert_eq!(*repo.files.borrow(), before);
@@ -643,31 +622,23 @@ fn rollback_input_nixpkgs_restores_flake_lock_when_nfu_write_fails() {
 
 #[test]
 fn update_no_commit_uses_in_memory_baseline_without_persisting_ref_or_history() {
-    let base_flake = FLAKE_LOCK.replace("candidate", "base");
-    let repo = run_workspace("base1111", &base_flake, None);
+    let repo = run_workspace("base1111", &base_flake(), None);
     let nix = MockNix {
         files: Some(&repo.files),
         updated_flake_lock: Some(FLAKE_LOCK.to_string()),
-        dry_runs: RefCell::new(VecDeque::from([
+        dry_runs: queue([
             cache_miss(),
             cache_miss(),
             cache_miss(),
             Ok(DryRunPlan::default()),
-        ])),
+        ]),
         ..Default::default()
     };
     let mut history = EmptyHistory::default();
     let temp = tempfile::tempdir().unwrap();
     let diagnostics = DiagnosticLog::new(temp.path());
-    let mut deps = TransactionDeps {
-        repo: &repo,
-        nix: &nix,
-        history: &mut history,
-        observer: &TestObserver,
-        diagnostics: &diagnostics,
-    };
 
-    let report = deps
+    let report = deps(&repo, &nix, &mut history, &diagnostics)
         .update(&UpdateOptions {
             target: None,
             inputs: Vec::new(),
@@ -701,39 +672,18 @@ fn update_no_commit_uses_in_memory_baseline_without_persisting_ref_or_history() 
 
 #[test]
 fn retry_no_commit_recovery_guidance_leaves_ref_and_history_unchanged() {
-    let base_flake = FLAKE_LOCK.replace("candidate", "base");
-    let empty_nfu = NfuLock::empty().to_pretty_string();
-    let mut repo = run_workspace("head2222", FLAKE_LOCK, None);
-    repo.recent_commits = vec!["head2222".to_string(), "prior1111".to_string()];
-    repo.commit_files.insert(
-        ("prior1111".to_string(), "flake.lock".to_string()),
-        base_flake,
-    );
-    repo.commit_files.insert(
-        ("prior1111".to_string(), "nfu.lock".to_string()),
-        empty_nfu,
-    );
+    let repo = retry_workspace();
     let nix = MockNix {
-        dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
-        flake_checks: RefCell::new(VecDeque::from([
-            Err(nix_failure(NixFailureKind::EvalOrBuildFailure)),
-            Ok(()),
-        ])),
-        builds: RefCell::new(VecDeque::from([Ok(())])),
+        dry_runs: queue([Ok(DryRunPlan::default())]),
+        flake_checks: queue([Err(nix_failure(NixFailureKind::EvalOrBuildFailure)), Ok(())]),
+        builds: queue([Ok(())]),
         ..Default::default()
     };
     let mut history = EmptyHistory::default();
     let temp = tempfile::tempdir().unwrap();
     let diagnostics = DiagnosticLog::new(temp.path());
-    let mut deps = TransactionDeps {
-        repo: &repo,
-        nix: &nix,
-        history: &mut history,
-        observer: &TestObserver,
-        diagnostics: &diagnostics,
-    };
 
-    let error = deps
+    let error = deps(&repo, &nix, &mut history, &diagnostics)
         .retry(&RetryOptions {
             target: None,
             no_commit: true,
@@ -754,66 +704,9 @@ fn retry_no_commit_recovery_guidance_leaves_ref_and_history_unchanged() {
 
 #[test]
 fn interrupted_plan_returns_interrupted_without_touching_failure_log() {
-    let base_flake = FLAKE_LOCK.replace("candidate", "base");
     let temp = tempfile::tempdir().unwrap();
     let diagnostics = DiagnosticLog::new(temp.path());
-
-    let repo = run_workspace("base1111", &base_flake, Some("base1111"));
-    let nix = MockNix {
-        flake_update_error: Some(NixFailureKind::Interrupted),
-        ..Default::default()
-    };
-    let mut history = EmptyHistory::default();
-    let mut deps = TransactionDeps {
-        repo: &repo,
-        nix: &nix,
-        history: &mut history,
-        observer: &TestObserver,
-        diagnostics: &diagnostics,
-    };
-    let err = deps
-        .plan(&PlanOptions {
-            target: None,
-            inputs: Vec::new(),
-            verbose: false,
-        })
-        .unwrap_err();
-    assert!(matches!(err, TransactionError::Interrupted));
-    assert!(!diagnostics.path().exists());
-
-    let nix_eval = MockNix {
-        dry_runs: RefCell::new(VecDeque::from([Err(nix_failure(
-            NixFailureKind::Interrupted,
-        ))])),
-        ..Default::default()
-    };
-    let mut deps = TransactionDeps {
-        repo: &repo,
-        nix: &nix_eval,
-        history: &mut history,
-        observer: &TestObserver,
-        diagnostics: &diagnostics,
-    };
-    let err = deps
-        .plan(&PlanOptions {
-            target: None,
-            inputs: Vec::new(),
-            verbose: false,
-        })
-        .unwrap_err();
-    assert!(matches!(err, TransactionError::Interrupted));
-    assert!(!diagnostics.path().exists());
-}
-
-#[test]
-fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
-    let base_flake = FLAKE_LOCK.replace("candidate", "base");
-    let temp = tempfile::tempdir().unwrap();
-    let diagnostics = DiagnosticLog::new(temp.path());
-    let sentinel = "previous failure log\n";
-    diagnostics.write(sentinel).unwrap();
-
-    let repo = run_workspace("base1111", &base_flake, Some("base1111"));
+    let repo = run_workspace("base1111", &base_flake(), Some("base1111"));
     let mut history = EmptyHistory::default();
 
     for nix in [
@@ -822,27 +715,48 @@ fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
             ..Default::default()
         },
         MockNix {
-            dry_runs: RefCell::new(VecDeque::from([Err(nix_failure(
-                NixFailureKind::Interrupted,
-            ))])),
-            ..Default::default()
-        },
-        MockNix {
-            dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
-            flake_checks: RefCell::new(VecDeque::from([Err(nix_failure(
-                NixFailureKind::Interrupted,
-            ))])),
+            dry_runs: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
             ..Default::default()
         },
     ] {
-        let mut deps = TransactionDeps {
-            repo: &repo,
-            nix: &nix,
-            history: &mut history,
-            observer: &TestObserver,
-            diagnostics: &diagnostics,
-        };
-        let err = deps
+        let err = deps(&repo, &nix, &mut history, &diagnostics)
+            .plan(&PlanOptions {
+                target: None,
+                inputs: Vec::new(),
+                verbose: false,
+            })
+            .unwrap_err();
+        assert!(matches!(err, TransactionError::Interrupted));
+        assert!(!diagnostics.path().exists());
+    }
+}
+
+#[test]
+fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let diagnostics = DiagnosticLog::new(temp.path());
+    let sentinel = "previous failure log\n";
+    diagnostics.write(sentinel).unwrap();
+
+    let repo = run_workspace("base1111", &base_flake(), Some("base1111"));
+    let mut history = EmptyHistory::default();
+
+    for nix in [
+        MockNix {
+            flake_update_error: Some(NixFailureKind::Interrupted),
+            ..Default::default()
+        },
+        MockNix {
+            dry_runs: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
+            ..Default::default()
+        },
+        MockNix {
+            dry_runs: queue([Ok(DryRunPlan::default())]),
+            flake_checks: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
+            ..Default::default()
+        },
+    ] {
+        let err = deps(&repo, &nix, &mut history, &diagnostics)
             .update(&UpdateOptions {
                 target: None,
                 inputs: Vec::new(),
@@ -857,53 +771,32 @@ fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
 
 #[test]
 fn interrupted_retry_returns_interrupted_without_overwriting_failure_log() {
-    let base_flake = FLAKE_LOCK.replace("candidate", "base");
-    let empty_nfu = NfuLock::empty().to_pretty_string();
     let temp = tempfile::tempdir().unwrap();
     let diagnostics = DiagnosticLog::new(temp.path());
     let sentinel = "previous failure log\n";
     diagnostics.write(sentinel).unwrap();
 
-    let mut repo = run_workspace("head2222", FLAKE_LOCK, None);
-    repo.recent_commits = vec!["head2222".to_string(), "prior1111".to_string()];
-    repo.commit_files.insert(
-        ("prior1111".to_string(), "flake.lock".to_string()),
-        base_flake,
-    );
-    repo.commit_files.insert(
-        ("prior1111".to_string(), "nfu.lock".to_string()),
-        empty_nfu,
-    );
+    let repo = retry_workspace();
     let mut history = EmptyHistory::default();
+    let opts = RetryOptions {
+        target: None,
+        no_commit: false,
+        verbose: false,
+    };
 
     for nix in [
         MockNix {
-            dry_runs: RefCell::new(VecDeque::from([Err(nix_failure(
-                NixFailureKind::Interrupted,
-            ))])),
+            dry_runs: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
             ..Default::default()
         },
         MockNix {
-            dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
-            flake_checks: RefCell::new(VecDeque::from([Err(nix_failure(
-                NixFailureKind::Interrupted,
-            ))])),
+            dry_runs: queue([Ok(DryRunPlan::default())]),
+            flake_checks: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
             ..Default::default()
         },
     ] {
-        let mut deps = TransactionDeps {
-            repo: &repo,
-            nix: &nix,
-            history: &mut history,
-            observer: &TestObserver,
-            diagnostics: &diagnostics,
-        };
-        let err = deps
-            .retry(&RetryOptions {
-                target: None,
-                no_commit: false,
-                verbose: false,
-            })
+        let err = deps(&repo, &nix, &mut history, &diagnostics)
+            .retry(&opts)
             .unwrap_err();
         assert!(matches!(err, TransactionError::Interrupted));
         assert_eq!(std::fs::read_to_string(diagnostics.path()).unwrap(), sentinel);
@@ -911,26 +804,15 @@ fn interrupted_retry_returns_interrupted_without_overwriting_failure_log() {
 
     // Interruption during recovery guidance also propagates TransactionError::Interrupted.
     let nix_recovery = MockNix {
-        dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
-        flake_checks: RefCell::new(VecDeque::from([
+        dry_runs: queue([Ok(DryRunPlan::default())]),
+        flake_checks: queue([
             Err(nix_failure(NixFailureKind::EvalOrBuildFailure)),
             Err(nix_failure(NixFailureKind::Interrupted)),
-        ])),
+        ]),
         ..Default::default()
     };
-    let mut deps = TransactionDeps {
-        repo: &repo,
-        nix: &nix_recovery,
-        history: &mut history,
-        observer: &TestObserver,
-        diagnostics: &diagnostics,
-    };
-    let err = deps
-        .retry(&RetryOptions {
-            target: None,
-            no_commit: false,
-            verbose: false,
-        })
+    let err = deps(&repo, &nix_recovery, &mut history, &diagnostics)
+        .retry(&opts)
         .unwrap_err();
     assert!(matches!(err, TransactionError::Interrupted));
 }

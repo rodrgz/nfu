@@ -1,4 +1,6 @@
+use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -26,6 +28,16 @@ pub struct CommandOutput {
     pub stderr: Vec<u8>,
 }
 
+impl CommandOutput {
+    pub fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    pub fn stderr_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProcessError {
     #[error("failed to start '{program}': {source}")]
@@ -46,12 +58,25 @@ pub enum ProcessError {
     ReaderPanicked { program: String },
 }
 
+fn io_err(program: &str, source: io::Error) -> ProcessError {
+    ProcessError::Io {
+        program: program.to_owned(),
+        source,
+    }
+}
+
+fn interrupted(program: &str) -> ProcessError {
+    ProcessError::Interrupted {
+        program: program.to_owned(),
+    }
+}
+
 /// Runs a signal-aware command. Streaming inherits the terminal or tees
 /// redirected output so it remains available for diagnostics.
 pub fn run_command(
     cwd: &Path,
     program: &str,
-    args: &[String],
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     stream_output: bool,
 ) -> Result<CommandOutput, ProcessError> {
     let mode = if !stream_output {
@@ -68,13 +93,11 @@ pub fn run_command(
 pub fn run_command_with_mode(
     cwd: &Path,
     program: &str,
-    args: &[String],
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     mode: OutputMode,
 ) -> Result<CommandOutput, ProcessError> {
     if signal::is_interrupted() {
-        return Err(ProcessError::Interrupted {
-            program: program.to_owned(),
-        });
+        return Err(interrupted(program));
     }
     let mut command = Command::new(program);
     command.current_dir(cwd).args(args);
@@ -116,9 +139,7 @@ pub fn run_command_with_mode(
             // its PID/PGID again on interruption.
             while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
                 if signal::is_interrupted() {
-                    return Err(ProcessError::Interrupted {
-                        program: program.to_owned(),
-                    });
+                    return Err(interrupted(program));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
@@ -139,40 +160,70 @@ pub fn run_command_with_mode(
 
 type Reader = thread::JoinHandle<Result<Vec<u8>, io::Error>>;
 
+#[derive(Clone, Copy)]
+enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
+impl StreamKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+
+    fn write_and_flush(self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Stdout => write_and_flush(&mut io::stdout().lock(), bytes),
+            Self::Stderr => write_and_flush(&mut io::stderr().lock(), bytes),
+        }
+    }
+}
+
+fn write_and_flush(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    output.write_all(bytes)?;
+    output.flush()
+}
+
 fn spawn_readers(
     child: &mut Child,
     tee: bool,
     program: &str,
 ) -> Result<(Reader, Reader), ProcessError> {
-    let stdout = child.stdout.take().ok_or_else(|| ProcessError::Io {
-        program: program.to_owned(),
-        source: io::Error::new(io::ErrorKind::BrokenPipe, "stdout was not connected"),
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| ProcessError::Io {
-        program: program.to_owned(),
-        source: io::Error::new(io::ErrorKind::BrokenPipe, "stderr was not connected"),
-    })?;
-
-    let stdout_program = program.to_owned();
-    let stdout_reader = thread::Builder::new()
-        .name(format!("nfu-{program}-stdout"))
-        .spawn(move || read_stream(stdout, tee, true))
-        .map_err(|source| ProcessError::Io {
-            program: stdout_program,
-            source,
-        })?;
-    let stderr_program = program.to_owned();
-    let stderr_reader = thread::Builder::new()
-        .name(format!("nfu-{program}-stderr"))
-        .spawn(move || read_stream(stderr, tee, false))
-        .map_err(|source| ProcessError::Io {
-            program: stderr_program,
-            source,
-        })?;
-    Ok((stdout_reader, stderr_reader))
+    let stdout = spawn_reader(child.stdout.take(), StreamKind::Stdout, tee, program)?;
+    let stderr = spawn_reader(child.stderr.take(), StreamKind::Stderr, tee, program)?;
+    Ok((stdout, stderr))
 }
 
-fn read_stream<R: Read>(mut reader: R, mut tee: bool, stdout: bool) -> Result<Vec<u8>, io::Error> {
+fn spawn_reader<R: Read + Send + 'static>(
+    stream: Option<R>,
+    kind: StreamKind,
+    tee: bool,
+    program: &str,
+) -> Result<Reader, ProcessError> {
+    let stream_name = kind.name();
+    let reader = stream.ok_or_else(|| {
+        io_err(
+            program,
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("{stream_name} was not connected"),
+            ),
+        )
+    })?;
+    thread::Builder::new()
+        .name(format!("nfu-{program}-{stream_name}"))
+        .spawn(move || read_stream(reader, tee, kind))
+        .map_err(|source| io_err(program, source))
+}
+
+fn read_stream<R: Read>(
+    mut reader: R,
+    mut tee: bool,
+    kind: StreamKind,
+) -> Result<Vec<u8>, io::Error> {
     let mut captured = Vec::new();
     let mut chunk = [0_u8; 8 * 1024];
 
@@ -188,18 +239,7 @@ fn read_stream<R: Read>(mut reader: R, mut tee: bool, stdout: bool) -> Result<Ve
         captured.extend_from_slice(&chunk[..count]);
         if tee {
             // Continue capturing even if the downstream consumer closes its pipe.
-            let forwarded = if stdout {
-                let mut output = io::stdout().lock();
-                output
-                    .write_all(&chunk[..count])
-                    .and_then(|()| output.flush())
-            } else {
-                let mut output = io::stderr().lock();
-                output
-                    .write_all(&chunk[..count])
-                    .and_then(|()| output.flush())
-            };
-            tee = forwarded.is_ok();
+            tee = kind.write_and_flush(&chunk[..count]).is_ok();
         }
     }
     Ok(captured)
@@ -207,10 +247,7 @@ fn read_stream<R: Read>(mut reader: R, mut tee: bool, stdout: bool) -> Result<Ve
 
 fn join_reader(reader: Reader, program: &str) -> Result<Vec<u8>, ProcessError> {
     match reader.join() {
-        Ok(result) => result.map_err(|source| ProcessError::Io {
-            program: program.to_owned(),
-            source,
-        }),
+        Ok(result) => result.map_err(|source| io_err(program, source)),
         Err(_) => Err(ProcessError::ReaderPanicked {
             program: program.to_owned(),
         }),
@@ -228,16 +265,12 @@ fn wait_for_exit(
         if signal::is_interrupted() {
             terminate_child(child, private_process_group);
             let _ = child.wait();
-            return Err(ProcessError::Interrupted {
-                program: program.to_owned(),
-            });
+            return Err(interrupted(program));
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if signal::is_interrupted() {
-                    return Err(ProcessError::Interrupted {
-                        program: program.to_owned(),
-                    });
+                    return Err(interrupted(program));
                 }
                 return Ok(status);
             }
@@ -247,19 +280,13 @@ fn wait_for_exit(
             Err(source) => {
                 terminate_child(child, private_process_group);
                 let _ = child.wait();
-                return Err(ProcessError::Io {
-                    program: program.to_owned(),
-                    source,
-                });
+                return Err(io_err(program, source));
             }
         }
     }
 }
 
-#[cfg(unix)]
 fn configure_process_group(command: &mut Command, private_process_group: bool) {
-    use std::os::unix::process::CommandExt;
-
     if private_process_group {
         // A private group lets captured/tee commands clean descendants. An
         // inherited TTY intentionally keeps the foreground group unchanged so
@@ -268,10 +295,6 @@ fn configure_process_group(command: &mut Command, private_process_group: bool) {
     }
 }
 
-#[cfg(not(unix))]
-fn configure_process_group(_command: &mut Command, _private_process_group: bool) {}
-
-#[cfg(unix)]
 fn terminate_child(child: &mut Child, private_process_group: bool) {
     if private_process_group
         && let Ok(pid) = libc::pid_t::try_from(child.id())
@@ -286,20 +309,11 @@ fn terminate_child(child: &mut Child, private_process_group: bool) {
     let _ = child.kill();
 }
 
-#[cfg(not(unix))]
-fn terminate_child(child: &mut Child, _private_process_group: bool) {
-    let _ = child.kill();
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
 
     use super::*;
-
-    fn shell_args(script: &str) -> Vec<String> {
-        vec!["-c".to_owned(), script.to_owned()]
-    }
 
     #[test]
     fn captures_stdout_and_stderr_without_blocking() {
@@ -307,7 +321,7 @@ mod tests {
         let output = run_command_with_mode(
             temp.path(),
             "sh",
-            &shell_args("printf out; printf err >&2"),
+            ["-c", "printf out; printf err >&2"],
             OutputMode::Captured,
         )
         .expect("command output");
@@ -323,7 +337,7 @@ mod tests {
         let output = run_command_with_mode(
             temp.path(),
             "sh",
-            &shell_args("printf out; printf err >&2"),
+            ["-c", "printf out; printf err >&2"],
             OutputMode::Tee,
         )
         .expect("command output");
@@ -363,7 +377,7 @@ mod tests {
             ]),
         };
 
-        let captured = read_stream(reader, false, true).expect("captured bytes");
+        let captured = read_stream(reader, false, StreamKind::Stdout).expect("captured bytes");
         assert_eq!(captured, b"hello world");
     }
 
@@ -382,13 +396,9 @@ mod tests {
                 i=$((i + 1))
             done
         "#;
-        let output = run_command_with_mode(
-            temp.path(),
-            "sh",
-            &shell_args(script),
-            OutputMode::Captured,
-        )
-        .expect("command output");
+        let output =
+            run_command_with_mode(temp.path(), "sh", ["-c", script], OutputMode::Captured)
+                .expect("command output");
 
         let expected_len = 140 * 1024;
         assert!(output.status.success());
