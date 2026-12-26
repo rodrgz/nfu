@@ -4,6 +4,7 @@ use super::*;
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn init(&mut self, opts: &InitOptions) -> Result<InitReport> {
         let repo = self.repo;
+        let _run_lock = repo.acquire_run_lock()?;
         let toml_path = repo.root().join("nfu.toml");
         let lock_path = repo.root().join("nfu.lock");
 
@@ -123,7 +124,7 @@ allow_last_known_good = true
                 Err(BaselineError::Fatal(err)) => return Err(err),
                 Err(BaselineError::Network(msg)) | Err(BaselineError::Failed(msg)) => {
                     return Err(TransactionError::Failure(format!(
-                        "baseline validation failed: {}",
+                        "baseline validation failed (nfu.toml and nfu.lock were written and kept on disk): {}",
                         msg
                     )));
                 }
@@ -203,27 +204,50 @@ fn detect_flake_target(
                 ("homeConfigurations", TargetType::HomeManager),
             ];
             let mut available = Vec::new();
+            let mut section_error: Option<String> = None;
             for (section, kind) in sections {
                 let Some(outputs) = show.get(section).and_then(|value| value.as_object()) else {
                     continue;
                 };
-                // Some Nix versions report an opaque section as { "type": "unknown" }.
-                if outputs.get("type").is_some_and(|value| value.is_string()) {
-                    continue;
-                }
-                for name in outputs.keys().filter(|name| !name.is_empty()) {
+                // Real Nix reports non-NixOS sections such as homeConfigurations and
+                // darwinConfigurations as opaque { "type": "unknown" } in `flake show`.
+                let names: Vec<String> = if outputs
+                    .get("type")
+                    .is_some_and(|value| value.is_string())
+                {
+                    match nix.flake_attr_names(repo_root, section) {
+                        Ok(names) => names,
+                        Err(err) if err.kind == crate::resolution::NixFailureKind::Interrupted => {
+                            return Err(TransactionError::Interrupted);
+                        }
+                        Err(err) => {
+                            if section_error.is_none() {
+                                section_error = Some(format!(
+                                    "Target discovery failed for {section}: {}",
+                                    err.summary
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    outputs.keys().cloned().collect()
+                };
+                for name in names.into_iter().filter(|name| !name.is_empty()) {
                     if preferred.is_none_or(|requested| name == requested) {
                         return Ok(DetectedTarget {
                             name: name.clone(),
                             kind,
-                            attr: format_attr(section, name),
+                            attr: format_attr(section, &name),
                             warning: None,
                         });
                     }
-                    available.push(name.as_str());
+                    available.push(name);
                 }
             }
-            if let Some(name) = preferred {
+            if let Some(error) = section_error {
+                error
+            } else if let Some(name) = preferred {
                 let names = if available.is_empty() {
                     "none".into()
                 } else {
@@ -232,8 +256,9 @@ fn detect_flake_target(
                 return Err(TransactionError::Failure(format!(
                     "unknown target '{name}' (available targets: {names}). Check nix flake show --json."
                 )));
+            } else {
+                "No supported target found".to_string()
             }
-            "No supported target found".to_string()
         }
         Err(err) if err.kind == crate::resolution::NixFailureKind::Interrupted => {
             return Err(TransactionError::Interrupted);

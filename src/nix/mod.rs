@@ -73,13 +73,41 @@ impl NixToolchainPort for NixCliAdapter {
             .map_err(|error| parse_failure(&command, stdout, error.to_string()))
     }
 
+    fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure> {
+        let installable = format!(".#{attr}");
+        let value = self.eval_json(cwd, &installable, Some("builtins.attrNames"))?;
+        serde_json::from_value(value).map_err(|error| {
+            parse_failure(
+                &format!(
+                    "nix eval --json --no-update-lock-file {installable} --apply builtins.attrNames"
+                ),
+                String::new(),
+                error.to_string(),
+            )
+        })
+    }
+
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure> {
-        let mut args = Vec::with_capacity(2 + inputs.len());
+        let mut args = Vec::with_capacity(3 + inputs.len());
         args.extend(["flake", "update"]);
-        args.extend(inputs.iter().map(String::as_str));
+        if !inputs.is_empty() {
+            args.push("--");
+            args.extend(inputs.iter().map(String::as_str));
+        }
         let command = format_command("nix", &args);
         let output = self.run_raw_command(cwd, &args, false)?;
-        check_command_output(&command, &output, None).map(|_| ())
+        let (stdout, stderr) = check_command_output(&command, &output, None)?;
+        if let Some(warning) = unmatched_flake_input_warning(&stderr) {
+            return Err(NixFailure {
+                kind: NixFailureKind::EvalOrBuildFailure,
+                command,
+                exit_code: output.status.code(),
+                stdout,
+                stderr,
+                summary: warning,
+            });
+        }
+        Ok(())
     }
 
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
@@ -355,15 +383,35 @@ pub(crate) fn check_command_output(
 }
 
 fn first_meaningful_line(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("error:") || trimmed.starts_with("warning: unable to download") {
-            return Some(trimmed.to_string());
-        }
+    if let Some(warning) = text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("warning: unable to download"))
+    {
+        return Some(warning.to_string());
+    }
+    if let Some(error) = text.lines().map(str::trim).rev().find(|line| {
+        line.strip_prefix("error:")
+            .is_some_and(|rest| !rest.trim().is_empty())
+    }) {
+        return Some(error.to_string());
     }
     text.lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| !line.is_empty() && *line != "error:")
+        .or_else(|| text.lines().map(str::trim).find(|line| !line.is_empty()))
+        .map(str::to_string)
+}
+
+fn unmatched_flake_input_warning(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("does not match any input of this flake")
+                || (lower.contains("input '") && lower.contains("does not exist"))
+        })
         .map(str::to_string)
 }
 
@@ -463,5 +511,45 @@ mod tests {
     fn escapes_embedded_nix_source() {
         let escaped = nix_string("a\"b\\c\n${value}");
         assert_eq!(escaped, "\"a\\\"b\\\\c\\n\\${value}\"");
+    }
+
+    #[test]
+    fn extracts_root_cause_from_multiline_nix_error() {
+        let trace = "\
+error:
+       … while evaluating the attribute '_module.args'
+         at /nix/store/abc-source/nixos/lib/eval-config.nix:112:16:
+
+       error: The option `programs.nfu.fallback.allowStable' does not exist.
+
+       Did you mean `programs.nfu.fallback.allowSecondary'?
+";
+        assert_eq!(
+            first_meaningful_line(trace).as_deref(),
+            Some("error: The option `programs.nfu.fallback.allowStable' does not exist.")
+        );
+        assert_eq!(
+            first_meaningful_line("error: legacy single-line error\n").as_deref(),
+            Some("error: legacy single-line error")
+        );
+        assert_eq!(
+            first_meaningful_line(
+                "error:\nwarning: unable to download 'https://cache.nixos.org/a': timeout\n"
+            )
+            .as_deref(),
+            Some("warning: unable to download 'https://cache.nixos.org/a': timeout")
+        );
+    }
+
+    #[test]
+    fn detects_unmatched_flake_input_warning() {
+        assert_eq!(
+            unmatched_flake_input_warning(
+                "warning: 'bogus' does not match any input of this flake\n"
+            )
+            .as_deref(),
+            Some("warning: 'bogus' does not match any input of this flake")
+        );
+        assert!(unmatched_flake_input_warning("warning: updating lock file\n").is_none());
     }
 }

@@ -23,6 +23,10 @@ impl DiagnosticLog {
         fs_atomic::atomic_write_file(&path, content)?;
         Ok(path)
     }
+
+    pub(crate) fn clear(&self) {
+        let _ = std::fs::remove_file(self.path());
+    }
 }
 
 #[cfg(test)]
@@ -43,5 +47,8 @@ mod tests {
             fs::read_to_string(path).expect("read diagnostic"),
             "actual stderr\n"
         );
+        log.clear();
+        assert!(!log.path().exists());
+        log.clear();
     }
 }

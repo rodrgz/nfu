@@ -133,10 +133,27 @@ case "$sub" in
     case "$sub2" in
       show)
         if [ -f "$STATE_DIR/show-error" ]; then exit 1; fi
+        if [ -f "$STATE_DIR/show-opaque-home" ]; then
+          printf '{{"nixosConfigurations":{{"lambda":{{"type":"nixos-configuration"}}}},"homeConfigurations":{{"type":"unknown"}}}}\n'
+          exit 0
+        fi
         printf '{{"nixosConfigurations":{{"lambda":{{}}}},"homeConfigurations":{{"home":{{}}}}}}\n'
         exit 0
         ;;
       update)
+        if [ -f "$STATE_DIR/check-update-inputs" ] && [ "$#" -gt 0 ]; then
+          if [ "$1" != "--" ]; then
+            echo "fake nix: expected -- separator before inputs" >&2
+            exit 99
+          fi
+          shift
+          for inp in "$@"; do
+            if [ "$inp" = "nonexistent-foo" ]; then
+              echo "warning: 'nonexistent-foo' does not match any input of this flake" >&2
+              exit 0
+            fi
+          done
+        fi
         if [ -f "$STATE_DIR/inspect-overlay" ]; then
           name=' configuração
 .nix '
@@ -171,6 +188,10 @@ case "$sub" in
     ;;
   eval)
     all_args="$*"
+    if echo "$all_args" | grep -q ".#homeConfigurations" && echo "$all_args" | grep -q "builtins.attrNames"; then
+      printf '["erik@generic","erik@lambda"]\n'
+      exit 0
+    fi
     if echo "$all_args" | grep -q ".outPath"; then
       rev="$(cur_rev)"
       src="$(qb_override_source)"
@@ -1405,4 +1426,210 @@ fn cli_help_and_json_keep_usage_errors_separate() {
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("-V"));
+    let out = h.run_nfu(&["rollback", "--to-validated", "--no-commit"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn cyclic_follows_in_flake_lock_fails_cleanly_without_worktree_leak() {
+    let h = TestHarness::new("cyclic-follows");
+    fs::write(
+        h.repo_dir.join("flake.lock"),
+        r#"{
+  "nodes": {
+    "root": { "inputs": { "a": ["b"], "b": ["a"] } }
+  },
+  "root": "root",
+  "version": 7
+}
+"#,
+    )
+    .unwrap();
+    let out = h.run_nfu(&["plan", "--input", "a"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cyclic follows")
+            || String::from_utf8_lossy(&out.stderr).contains("not found in flake.lock"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(h.git(&["worktree", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn plan_and_update_reject_flag_like_and_nonexistent_inputs() {
+    let h = TestHarness::new("input-validation");
+    h.set_state("check-update-inputs", "1");
+
+    for args in [
+        vec!["plan", "--input=--version"],
+        vec!["plan", "--input", ""],
+        vec!["update", "--input=--help"],
+    ] {
+        let out = h.run_nfu(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("invalid input name"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let out = h.run_nfu(&["plan", "--input", "nonexistent-foo"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("'nonexistent-foo' does not match any input of this flake"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn init_discovers_opaque_home_configurations_and_quotes_recovery_commands() {
+    let h = TestHarness::new("opaque-home-init");
+    h.set_state("show-opaque-home", "1");
+
+    let out = h.run_nfu(&[
+        "init",
+        "--force",
+        "--target",
+        "erik@lambda",
+        "--mode",
+        "explicit",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["target"], "erik@lambda");
+    assert_eq!(report["type"], "home-manager");
+    assert_eq!(report["attr"], "homeConfigurations.\"erik@lambda\"");
+    assert!(report["discoveryWarning"].is_null());
+
+    // Verify permissions on newly created files honor umask (not stuck at 0600).
+    fs::remove_file(h.repo_dir.join("nfu.toml")).unwrap();
+    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
+    let out = h.run_nfu(&["init", "--target", "erik@lambda", "--mode", "explicit"]);
+    assert!(out.status.success());
+    let mode_toml = fs::metadata(h.repo_dir.join("nfu.toml"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let mode_lock = fs::metadata(h.repo_dir.join("nfu.lock"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode_toml, mode_lock);
+    assert_ne!(mode_toml & 0o044, 0, "expected readable mode, got {mode_toml:o}");
+
+    // Verify rollback --to-validated shell-quotes quoted Nix attributes.
+    let head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    h.git(&["update-ref", "refs/nfu/validated/erik@lambda", &head]);
+    let rb = h.run_nfu(&["rollback", "--to-validated", "--json"]);
+    assert!(
+        rb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    let rb_json: serde_json::Value = serde_json::from_slice(&rb.stdout).unwrap();
+    let build_cmd = rb_json["recoveryCommands"][1].as_str().unwrap();
+    assert!(
+        build_cmd.contains("'/tmp/nfu-recovery-")
+            && build_cmd.contains("#homeConfigurations.\"erik@lambda\".activationPackage'"),
+        "expected shell-quoted installable, got: {build_cmd}"
+    );
+}
+
+#[test]
+fn init_respects_run_lock_and_rejects_empty_input_and_toml_symlink() {
+    let h = TestHarness::new("init-lock-and-validation");
+
+    // 1. init --force must fail when another instance holds run.lock.
+    let lock_dir = h.repo_dir.join(".git/nfu");
+    fs::create_dir_all(&lock_dir).unwrap();
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_dir.join("run.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+    let out = h.run_nfu(&["init", "--force"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("another nfu instance is already running"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(lock_file);
+
+    // 2. nfu.lock with empty source="input" must fail status.
+    let orig_lock = h.read_nfu_lock();
+    fs::write(
+        h.repo_dir.join("nfu.lock"),
+        r#"{"version":1,"overrides":{"hello":{"source":"input","input":""}}}"#,
+    )
+    .unwrap();
+    let out = h.run_nfu(&["status"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("non-empty 'input'"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::write(h.repo_dir.join("nfu.lock"), &orig_lock).unwrap();
+
+    // 3. Symlinked nfu.toml must be rejected in load_config (status).
+    let ext_toml = h.root.join("external.toml");
+    fs::copy(h.repo_dir.join("nfu.toml"), &ext_toml).unwrap();
+    fs::remove_file(h.repo_dir.join("nfu.toml")).unwrap();
+    symlink(&ext_toml, h.repo_dir.join("nfu.toml")).unwrap();
+    let out = h.run_nfu(&["status"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("symbolic links are not allowed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn successful_update_clears_stale_failure_diagnostic_and_rollback_recovers_deleted_flake_lock() {
+    let h = TestHarness::new("diag-and-deleted-lock");
+
+    // Seed a stale diagnostic log via a failed update.
+    h.set_state("fail-local-module", "1");
+    let failed = h.run_nfu(&["plan"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(h.repo_dir.join(".git/nfu/last-failure.log").exists());
+
+    // Subsequent successful update must clear last-failure.log.
+    h.clear_state("fail-local-module");
+    h.set_next_flake_lock("rev-OK", "sha256-hash-OK=", "other-OK");
+    let ok = h.run_nfu(&["update"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(!h.repo_dir.join(".git/nfu/last-failure.log").exists());
+
+    // Deleting tracked flake.lock can be recovered with `nfu rollback`.
+    let expected = h.read_flake_lock();
+    fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
+    let rb = h.run_nfu(&["rollback"]);
+    assert!(
+        rb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    assert_eq!(h.read_flake_lock(), expected);
 }

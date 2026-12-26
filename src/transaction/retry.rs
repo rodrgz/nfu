@@ -162,9 +162,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         if let Some(sha) = self.validated_commit(&target.name)? {
             let short = short_sha(&sha);
+            let build_target = shell_quote(&format!("/tmp/nfu-recovery-{}#{}", short, build_suffix));
             out.push_str(&format!(
-                "Last validated commit for '{}': {}\nBuild it in a separate worktree without modifying your working directory:\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",
-                target.name, sha, short, sha, short, build_suffix
+                "Last validated commit for '{}': {}\nBuild it in a separate worktree without modifying your working directory:\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file {}\n",
+                target.name, sha, short, sha, build_target
             ));
             return Ok(out);
         }
@@ -185,21 +186,22 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             match self.confirm_baseline_build(config, target, &sha, verbose) {
                 Ok(record) => {
                     let short = short_sha(&sha);
+                    let build_target =
+                        shell_quote(&format!("/tmp/nfu-recovery-{}#{}", short, build_suffix));
                     if no_commit {
                         out.push_str(&format!(
-                            "Verified recovery baseline found at {} (--no-commit: validated ref left unchanged):\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",
-                            sha, short, sha, short, build_suffix
+                            "Verified recovery baseline found at {} (--no-commit: validated ref left unchanged):\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file {}\n",
+                            sha, short, sha, build_target
                         ));
                     } else {
                         match self.persist_baseline(&target.name, &record) {
                             Ok(()) => out.push_str(&format!(
-                                "Verified recovery baseline found at {} (recorded in {}):\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}\n",
+                                "Verified recovery baseline found at {} (recorded in {}):\n  git worktree add --detach /tmp/nfu-recovery-{} {}\n  nix build --no-update-lock-file {}\n",
                                 sha,
                                 workspace::validated_ref_name(&target.name),
                                 short,
                                 sha,
-                                short,
-                                build_suffix
+                                build_target
                             )),
                             Err(TransactionError::Interrupted) => {
                                 return Err(TransactionError::Interrupted);

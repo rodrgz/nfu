@@ -239,6 +239,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
     fn load_config(&self) -> Result<RepoConfig> {
         let path = self.repo.root().join("nfu.toml");
+        crate::shared::fs_atomic::check_path(self.repo.root(), Path::new("nfu.toml"))
+            .map_err(workspace::GitError::from)?;
         let raw = self.repo.read_file(&path)?.ok_or_else(|| {
             TransactionError::Failure(format!(
                 "nfu.toml missing in '{}'. Run nfu init there or change to the intended Git flake. The current Git flake takes precedence over $FLAKE.",
@@ -496,4 +498,32 @@ fn compute_input_diffs(old: &FlakeLock, new: &FlakeLock) -> Vec<InputDiff> {
 
 fn short_sha(sha: &str) -> &str {
     &sha[..sha.len().min(8)]
+}
+
+pub(super) fn validate_update_inputs(inputs: &[String]) -> Result<()> {
+    for input in inputs {
+        if input.trim().is_empty() || input.starts_with('-') {
+            return Err(TransactionError::Failure(format!(
+                "invalid input name {input:?}: must be a non-empty flake input name not starting with '-'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn shell_quote(arg: &str) -> String {
+    let is_safe = !arg.is_empty()
+        && !arg.starts_with('#')
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'_' | b'/' | b'-' | b'@' | b':' | b'+' | b'=' | b'#'
+                )
+        });
+    if is_safe {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
 }

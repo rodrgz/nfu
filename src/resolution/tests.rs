@@ -25,6 +25,10 @@ impl NixToolchainPort for TestNix {
         Ok(Value::Null)
     }
 
+    fn flake_attr_names(&self, _: &Path, _: &str) -> Result<Vec<String>, NixFailure> {
+        Ok(Vec::new())
+    }
+
     fn flake_update(&self, _: &Path, _: &[String]) -> Result<(), NixFailure> {
         Ok(())
     }
@@ -309,6 +313,24 @@ fn primary_passes_without_overrides() {
             .is_empty()
     );
     assert_eq!(history.lookups.get(), 0);
+}
+
+#[test]
+fn missing_primary_input_fails_before_discovery_or_probes() {
+    let mut cfg = config(false);
+    cfg.inputs.primary = "missing-primary".to_string();
+    let nix = TestNix::default();
+    let history = TestHistory::default();
+    let err = evaluate_with_config(&nix, &history, cfg, &mut Vec::new())
+        .err()
+        .expect("missing primary input must fail early");
+    assert!(
+        err.headline
+            .contains("input 'missing-primary' not found in flake.lock"),
+        "{}",
+        err.headline
+    );
+    assert_eq!(nix.dry_run_calls.get(), 0);
 }
 
 #[test]

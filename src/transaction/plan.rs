@@ -8,6 +8,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let _run_lock = repo.acquire_run_lock()?;
         let config = self.load_config()?;
         let target = config.select_target(opts.target.as_deref())?;
+        validate_update_inputs(&opts.inputs)?;
 
         self.ensure_flake_lock_present()?;
         let base_head = repo.head_sha()?;

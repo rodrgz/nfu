@@ -222,6 +222,9 @@ mod tests {
     fn clap_rejects_conflicting_rollback_modes() {
         let res = Cli::try_parse_from(["nfu", "rollback", "--all", "--to-validated"]);
         assert!(res.is_err());
+        let res_no_commit =
+            Cli::try_parse_from(["nfu", "rollback", "--to-validated", "--no-commit"]);
+        assert!(res_no_commit.is_err());
     }
 
     #[test]

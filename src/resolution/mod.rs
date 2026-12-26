@@ -61,6 +61,7 @@ pub struct DryRunPlan {
 
 pub trait NixToolchainPort {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure>;
+    fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure>;
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure>;
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure>;
     fn try_eval_module_spec(

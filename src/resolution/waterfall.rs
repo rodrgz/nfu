@@ -74,6 +74,11 @@ pub(crate) fn evaluate_candidate_in_worktree(
         )
     })?;
 
+    context
+        .candidate_flake_lock
+        .root_input_locked(&policy.inputs.primary)
+        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
+
     context.observer.emit(RunEvent::Status(&format!(
         "Discovering managed packages for '{}'...",
         context.target.name

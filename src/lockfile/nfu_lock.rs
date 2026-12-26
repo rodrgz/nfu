@@ -141,6 +141,10 @@ impl NfuLock {
                 version
             )));
         }
+        validate_override_entries("overrides", &overrides)?;
+        for (target, entries) in &targets {
+            validate_override_entries(&format!("targets.{target}.overrides"), entries)?;
+        }
         Ok(Self {
             version,
             overrides,
@@ -185,6 +189,15 @@ impl NfuLock {
 
     pub fn global_overrides(&self) -> &BTreeMap<String, OverrideEntry> {
         &self.overrides
+    }
+
+    pub fn references_input(&self, input_name: &str) -> bool {
+        self.overrides
+            .values()
+            .chain(self.targets.values().flat_map(BTreeMap::values))
+            .any(|entry| {
+                matches!(&entry.source, OverrideSource::Input { input } if input == input_name)
+            })
     }
 
     pub fn effective_overrides(&self, target: &str) -> BTreeMap<String, OverrideEntry> {
@@ -245,6 +258,22 @@ impl NfuLock {
                 .is_some_and(|new_entry| old_entry.semantic_eq(new_entry))
         })
     }
+}
+
+fn validate_override_entries(
+    context: &str,
+    entries: &BTreeMap<String, OverrideEntry>,
+) -> Result<()> {
+    for (name, entry) in entries {
+        if let OverrideSource::Input { input } = &entry.source
+            && input.trim().is_empty()
+        {
+            return Err(LockfileError::Invalid(format!(
+                "nfu.lock: override '{name}' in '{context}' with source 'input' must specify non-empty 'input'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -325,5 +354,17 @@ mod tests {
         let error =
             NfuLock::new(2, BTreeMap::new(), BTreeMap::new()).expect_err("unsupported version");
         assert!(error.to_string().contains("unsupported version 2"));
+    }
+
+    #[test]
+    fn empty_input_override_is_rejected() {
+        for raw in [
+            r#"{"version":1,"overrides":{"hello":{"source":"input","input":""}}}"#,
+            r#"{"version":1,"overrides":{"hello":{"source":"input","input":"   "}}}"#,
+            r#"{"version":1,"overrides":{},"targets":{"lambda":{"overrides":{"hello":{"source":"input","input":""}}}}}"#,
+        ] {
+            let err = NfuLock::from_str(raw).expect_err("empty input must fail");
+            assert!(err.to_string().contains("non-empty 'input'"), "{err}");
+        }
     }
 }

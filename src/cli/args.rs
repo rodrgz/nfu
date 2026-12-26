@@ -131,7 +131,7 @@ pub(super) enum Commands {
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
         /// Write reverted lockfiles in the working tree without creating a commit
-        #[arg(long)]
+        #[arg(long, conflicts_with = "to_validated")]
         no_commit: bool,
         /// Write JSON to stdout on success. Errors go to stderr
         #[arg(long)]

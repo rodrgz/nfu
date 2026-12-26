@@ -303,6 +303,10 @@ impl NixToolchainPort for MockNix<'_> {
         Ok(serde_json::Value::Null)
     }
 
+    fn flake_attr_names(&self, _: &Path, _: &str) -> NixResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     fn flake_update(&self, cwd: &Path, _: &[String]) -> NixResult<()> {
         if let Some(kind) = self.flake_update_error {
             return Err(nix_failure(kind));
@@ -818,4 +822,116 @@ fn interrupted_retry_returns_interrupted_without_overwriting_failure_log() {
         .retry(&opts)
         .unwrap_err();
     assert!(matches!(err, TransactionError::Interrupted));
+}
+
+#[test]
+fn shell_quote_preserves_simple_args_and_quotes_special_characters() {
+    assert_eq!(
+        shell_quote("/tmp/nfu-recovery-2012db85#nixosConfigurations.lambda.config.system.build.toplevel"),
+        "/tmp/nfu-recovery-2012db85#nixosConfigurations.lambda.config.system.build.toplevel"
+    );
+    assert_eq!(
+        shell_quote("/tmp/nfu-recovery-0f6e9d9b#homeConfigurations.\"erik@lambda\".activationPackage"),
+        "'/tmp/nfu-recovery-0f6e9d9b#homeConfigurations.\"erik@lambda\".activationPackage'"
+    );
+    assert_eq!(
+        shell_quote("locks/my file's.lock"),
+        "'locks/my file'\\''s.lock'"
+    );
+}
+
+#[test]
+fn validate_update_inputs_rejects_empty_and_flag_like_values() {
+    assert!(validate_update_inputs(&["nixpkgs".to_string(), "foo/bar".to_string()]).is_ok());
+    for bad in ["", "   ", "-v", "--version", "--option"] {
+        let err = validate_update_inputs(&[bad.to_string()]).expect_err("must reject");
+        assert!(err.to_string().contains("invalid input name"), "{err}");
+    }
+}
+
+#[test]
+fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_drift() {
+    let base_nfu = r#"{
+  "overrides": {
+    "firefox": {
+      "source": "input",
+      "input": "nixpkgs-stable",
+      "reason": "cache-miss"
+    }
+  },
+  "version": 1
+}
+"#;
+    let config_no_secondary = CONFIG_TOML.replace("secondary = \"nixpkgs-stable\"", "secondary = \"\"");
+    let repo = MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([
+            ("/base/nfu.toml".to_string(), config_no_secondary),
+            ("/base/flake.lock".to_string(), FLAKE_LOCK.to_string()),
+            ("/base/nfu.lock".to_string(), NfuLock::empty().to_pretty_string()),
+        ])),
+        snapshot_intact: true,
+        head: "head2222".to_string(),
+        commit_subject: UPDATE_INPUTS_COMMIT_MSG.to_string(),
+        commit_changed: vec!["flake.lock".to_string(), "nfu.lock".to_string()],
+        has_parent: true,
+        commit_files: BTreeMap::from([
+            (
+                ("HEAD^".to_string(), "flake.lock".to_string()),
+                FLAKE_LOCK
+                    .replace(
+                        "\"nixpkgs\": \"nixpkgs\"",
+                        "\"nixpkgs\": \"nixpkgs\", \"nixpkgs-stable\": \"nixpkgs-stable\"",
+                    )
+                    .replace(
+                        "\"nixpkgs\": {",
+                        "\"nixpkgs-stable\": {\"locked\": {\"type\": \"github\", \"owner\": \"NixOS\", \"repo\": \"nixpkgs\", \"rev\": \"stable-old\", \"narHash\": \"sha256-old=\"}}, \"nixpkgs\": {",
+                    ),
+            ),
+            (("HEAD^".to_string(), "nfu.lock".to_string()), base_nfu.to_string()),
+        ]),
+        ..Default::default()
+    };
+    let report = run_rollback(&repo, RollbackMode::Input("nixpkgs-stable".to_string())).unwrap();
+    assert_eq!(report.mode, "committed");
+    assert_eq!(repo.files.borrow()["/base/nfu.lock"], base_nfu);
+}
+
+#[test]
+fn successful_promotion_clears_stale_diagnostic_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let diagnostics = DiagnosticLog::new(temp.path());
+    diagnostics.write("old failure\n").unwrap();
+    assert!(diagnostics.path().exists());
+
+    let repo = workspace(true, false);
+    let config = config(false);
+    let target = config.select_target(None).unwrap();
+    let candidate = FLAKE_LOCK.parse().unwrap();
+    let snapshot = "base".to_string();
+    let eval = CandidateEvalResult {
+        policy: config.fallback_policy(),
+        packages: Vec::new(),
+        selected_overrides: BTreeMap::new(),
+        planned_local_builds: Vec::new(),
+    };
+    let mut history = TestHistory::default();
+    deps(&repo, &TestNix::default(), &mut history, &diagnostics)
+        .promote_validated_result(Promotion {
+            config: &config,
+            target,
+            snapshot: &snapshot,
+            old_nfu_lock: &NfuLock::empty(),
+            old_overrides: &BTreeMap::new(),
+            candidate_bytes: FLAKE_LOCK,
+            candidate_lock: &candidate,
+            eval: &eval,
+            input_diffs: Vec::new(),
+            no_commit: true,
+            has_unrelated_dirty: false,
+            baseline_ref_updated: false,
+            action: "retry",
+            notes: Vec::new(),
+        })
+        .unwrap();
+    assert!(!diagnostics.path().exists());
 }

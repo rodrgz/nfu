@@ -166,6 +166,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .map_err(|e| BaselineError::Failed(e.to_string()))?;
         let policy = resolve_effective_policy(self.nix, wt.path(), config, target)
             .map_err(BaselineError::nix)?;
+        let primary_locked = flake_lock
+            .root_input_locked(&policy.inputs.primary)
+            .map_err(|err| BaselineError::Failed(err.to_string()))?;
         let packages = match discover_packages(self.nix, wt.path(), target, &policy) {
             Ok(packages) => packages,
             Err(err) if err.aborts_resolution() => return Err(BaselineError::nix(err)),
@@ -181,9 +184,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         )
         .map_err(BaselineError::nix)?;
         let overrides = nfu_lock.effective_overrides(&target.name);
-        let primary_locked = flake_lock
-            .root_input_locked(&policy.inputs.primary)
-            .map_err(|err| BaselineError::Failed(err.to_string()))?;
         Ok(build_history_record(
             &target.name,
             commit,
@@ -296,6 +296,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             ))?;
             repo.update_validated_ref(&promotion.target.name, commit)?;
         }
+        self.diagnostics.clear();
 
         append_empty_packages_warning(promotion.eval, &mut promotion.notes);
         if promotion.no_commit {

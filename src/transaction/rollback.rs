@@ -21,28 +21,31 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             let short = short_sha(&sha);
             let build_attr = target.target_type.build_installable(&target.attr);
             let build_suffix = build_attr.strip_prefix(".#").unwrap_or(&build_attr);
+            let build_target = shell_quote(&format!("/tmp/nfu-recovery-{}#{}", short, build_suffix));
             let cmds = vec![
                 format!(
                     "git worktree add --detach /tmp/nfu-recovery-{} {}",
                     short, sha
                 ),
-                format!(
-                    "nix build --no-update-lock-file /tmp/nfu-recovery-{}#{}",
-                    short, build_suffix
-                ),
+                format!("nix build --no-update-lock-file {}", build_target),
             ];
             return Ok(RollbackReport {
                 mode: "to-validated".to_string(),
                 message: format!(
                     "Last validated commit for '{}': {} (working directory left untouched; run the commands below to build it in a separate worktree, or run `git checkout {} -- flake.lock {}` explicitly).",
-                    target.name, sha, sha, config.lock_file
+                    target.name,
+                    sha,
+                    sha,
+                    shell_quote(&config.lock_file)
                 ),
                 committed_sha: None,
                 recovery_commands: cmds,
             });
         }
 
-        self.ensure_flake_lock_present()?;
+        if matches!(opts.mode, RollbackMode::Input(_)) || !repo.is_tracked("flake.lock") {
+            self.ensure_flake_lock_present()?;
+        }
         repo.ensure_index_clean()?;
 
         let snapshot = repo.capture_snapshot(&config.lock_file)?;
@@ -71,9 +74,20 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     })?;
                     let restored = cur_lock.restore_input_from(&base_lock, input_name)?;
                     let restored_str = restored.to_pretty_string();
-                    // If reverting the primary or secondary input, also restore nfu.lock for consistency.
+                    // If reverting the primary/secondary input or any input referenced by overrides,
+                    // also restore nfu.lock for consistency.
+                    let cur_nfu_refs = match self.load_nfu_lock(&repo.root().join(&config.lock_file))
+                    {
+                        Ok(lock) => lock.references_input(input_name),
+                        Err(_) => true,
+                    };
+                    let base_nfu_refs = NfuLock::from_str(&baseline_nfu_raw)
+                        .map(|lock| lock.references_input(input_name))
+                        .unwrap_or(false);
                     let affects_overrides = input_name == &config.inputs.primary
-                        || config.inputs.secondary.as_deref() == Some(input_name.as_str());
+                        || config.inputs.secondary.as_deref() == Some(input_name.as_str())
+                        || cur_nfu_refs
+                        || base_nfu_refs;
                     (
                         Some(restored_str),
                         affects_overrides.then_some(baseline_nfu_raw),
