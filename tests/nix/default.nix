@@ -578,6 +578,15 @@ in
     }
   ];
 
+  nfu-clippy = pkgs.rustPlatform.buildRustPackage {
+    name = "nfu-clippy";
+    inherit (nfuPackage) src cargoDeps;
+    nativeBuildInputs = [ pkgs.clippy ];
+    buildPhase = "cargo clippy --frozen --all-targets -- -D warnings";
+    doCheck = false;
+    installPhase = ''touch "$out"'';
+  };
+
   nfu-cli-smoke = pkgs.runCommand "nfu-cli-smoke" { } ''
     set -eu
     "${nfuPackage}/bin/nfu" --version | grep -q "nfu 0.1.0"
