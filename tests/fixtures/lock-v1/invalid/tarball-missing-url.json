@@ -1,0 +1,12 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "last-known-good",
+      "locked": {
+        "type": "tarball",
+        "narHash": "sha256-tarball="
+      }
+    }
+  },
+  "version": 1
+}

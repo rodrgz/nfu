@@ -1,0 +1,14 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "last-known-good",
+      "locked": {
+        "type": "tarball",
+        "url": "https://example.org/nixpkgs.tar.gz",
+        "narHash": "sha256-tarball="
+      },
+      "reason": "cache-miss"
+    }
+  },
+  "version": 1
+}

@@ -1,0 +1,17 @@
+{
+  "overrides": {
+    "qutebrowser": {
+      "source": "last-known-good",
+      "locked": {
+        "type": "github",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "narHash": "sha256-test-hash-aaaa="
+      },
+      "approvedCommit": "deadbeef",
+      "reason": "build-failure"
+    }
+  },
+  "version": 1
+}

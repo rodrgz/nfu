@@ -1,0 +1,21 @@
+{
+  "overrides": {},
+  "targets": {
+    "lambda": {
+      "overrides": {
+        "qutebrowser": {
+          "source": "release",
+          "locked": {
+            "type": "github",
+            "owner": "NixOS",
+            "repo": "nixpkgs",
+            "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "narHash": "sha256-test-hash-bbbb="
+          },
+          "reason": "cache-miss"
+        }
+      }
+    }
+  },
+  "version": 1
+}

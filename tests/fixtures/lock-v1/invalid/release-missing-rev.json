@@ -1,0 +1,13 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "release",
+      "locked": {
+        "type": "tarball",
+        "url": "https://example.org/nixpkgs.tar.gz",
+        "narHash": "sha256-tarball="
+      }
+    }
+  },
+  "version": 1
+}

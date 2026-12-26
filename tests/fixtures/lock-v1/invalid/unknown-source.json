@@ -1,0 +1,8 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "bogus"
+    }
+  },
+  "version": 1
+}

@@ -409,4 +409,39 @@ mod tests {
             assert!(err.to_string().contains("non-empty 'input'"), "{err}");
         }
     }
+
+    #[test]
+    fn golden_lock_v1_fixtures_match_rust_parser() {
+        use std::fs;
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lock-v1");
+        let valid_entries: Vec<_> = fs::read_dir(root.join("valid"))
+            .expect("valid fixture directory")
+            .map(|entry| entry.expect("dir entry").path())
+            .collect();
+        assert!(!valid_entries.is_empty());
+        for path in valid_entries {
+            let raw = fs::read_to_string(&path).expect("read valid fixture");
+            let parsed = NfuLock::from_str(&raw)
+                .unwrap_or_else(|err| panic!("valid fixture '{}' failed: {err}", path.display()));
+            let reparsed = NfuLock::from_str(&parsed.to_pretty_string())
+                .expect("valid fixture roundtrip");
+            assert_eq!(parsed, reparsed, "roundtrip mismatch for {}", path.display());
+        }
+
+        let invalid_entries: Vec<_> = fs::read_dir(root.join("invalid"))
+            .expect("invalid fixture directory")
+            .map(|entry| entry.expect("dir entry").path())
+            .collect();
+        assert!(!invalid_entries.is_empty());
+        for path in invalid_entries {
+            let raw = fs::read_to_string(&path).expect("read invalid fixture");
+            assert!(
+                NfuLock::from_str(&raw).is_err(),
+                "invalid fixture '{}' unexpectedly parsed",
+                path.display()
+            );
+        }
+    }
 }

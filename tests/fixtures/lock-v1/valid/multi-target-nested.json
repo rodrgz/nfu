@@ -1,0 +1,29 @@
+{
+  "overrides": {},
+  "targets": {
+    "lambda": {
+      "overrides": {
+        "foo.bar": {
+          "source": "input",
+          "input": "nixpkgs-stable",
+          "reason": "cache-miss"
+        },
+        "foo.baz": {
+          "source": "input",
+          "input": "nixpkgs-stable",
+          "reason": "eval-failure"
+        }
+      }
+    },
+    "server": {
+      "overrides": {
+        "foo": {
+          "source": "input",
+          "input": "nixpkgs-stable",
+          "reason": "cache-miss"
+        }
+      }
+    }
+  },
+  "version": 1
+}

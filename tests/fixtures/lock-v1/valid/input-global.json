@@ -1,0 +1,10 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "input",
+      "input": "nixpkgs-stable",
+      "reason": "cache-miss"
+    }
+  },
+  "version": 1
+}

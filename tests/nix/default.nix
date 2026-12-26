@@ -415,8 +415,33 @@ let
       checkAttr = "fhsApp";
     };
   };
+  goldenValidDir = ../fixtures/lock-v1/valid;
+  goldenInvalidDir = ../fixtures/lock-v1/invalid;
+  goldenValidFiles = builtins.sort builtins.lessThan (
+    builtins.attrNames (builtins.readDir goldenValidDir)
+  );
+  goldenInvalidFiles = builtins.sort builtins.lessThan (
+    builtins.attrNames (builtins.readDir goldenInvalidDir)
+  );
 in
 {
+  nfu-lock-golden-fixtures = mkCheck "nfu-lock-golden-fixtures" (
+    [
+      {
+        condition = goldenValidFiles != [ ] && goldenInvalidFiles != [ ];
+        message = "golden lock-v1 fixture directories must not be empty";
+      }
+    ]
+    ++ map (name: {
+      condition = (builtins.tryEval (nfuLib.readLock (goldenValidDir + "/${name}"))).success;
+      message = "valid golden fixture tests/fixtures/lock-v1/valid/${name} must pass nfuLib.readLock";
+    }) goldenValidFiles
+    ++ map (name: {
+      condition = !(builtins.tryEval (nfuLib.readLock (goldenInvalidDir + "/${name}"))).success;
+      message = "invalid golden fixture tests/fixtures/lock-v1/invalid/${name} must fail nfuLib.readLock";
+    }) goldenInvalidFiles
+  );
+
   nfu-lib-lock = mkCheck "nfu-lib-lock" [
     {
       condition = (nfuLib.readLock nfuLib.emptyLock).version == 1;
