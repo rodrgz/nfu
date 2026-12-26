@@ -518,6 +518,37 @@ in
         )).success;
       message = "mkOverlay must reject overrides targeting excluded packages";
     }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.mkOverlay {
+            inputs.nixpkgs-stable = fakeStableSrc;
+            lockFile = {
+              version = 1;
+              overrides."foo.bar" = stableLock.overrides.qutebrowser;
+            };
+            exclude = [ "foo" ];
+          }
+        )).success;
+      message = "mkOverlay must reject nested overrides under an excluded parent path";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          (
+            (nfuLib.mkOverlay {
+              inputs.nixpkgs-stable = fakeStableSrc;
+              lockFile = {
+                version = 1;
+                overrides."foo.bar" = stableLock.overrides.qutebrowser;
+              };
+            })
+              (basePrev // { foo = "not-a-set"; })
+              (basePrev // { foo = "not-a-set"; })
+          ).foo
+        )).success;
+      message = "mkOverlay must fail cleanly when nested override parent is not an attribute set";
+    }
   ];
 
   nfu-modules-and-discovery = mkCheck "nfu-modules-and-discovery" [

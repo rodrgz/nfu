@@ -14,6 +14,13 @@ let
       );
     };
 
+  hasPrefix =
+    prefix: str:
+    let
+      pLen = builtins.stringLength prefix;
+    in
+    builtins.stringLength str >= pLen && builtins.substring 0 pLen str == prefix;
+
   # At the root, return only changed keys. Below it, keep the original
   # siblings and replace selected leaves without traversing derivations.
   patchPackages =
@@ -25,6 +32,8 @@ let
       in
       if builtins.length first.parts == 1 then
         first.value
+      else if builtins.hasAttr key prev && !(builtins.isAttrs prev.${key}) then
+        throw "nfu: cannot apply nested override under non-attribute-set '${key}'"
       else
         let
           siblings = prev.${key} or { };
@@ -65,9 +74,8 @@ let
               visit parent (builtins.tail parts);
         in
         visit "" (splitPath name);
-      excludedViolations = builtins.filter (attr: builtins.elem attr exclude) (
-        builtins.attrNames activeOverrides
-      );
+      isExcluded = attr: builtins.any (ex: attr == ex || hasPrefix "${ex}." attr) exclude;
+      excludedViolations = builtins.filter isExcluded names;
     in
     assert builtins.all validatePath names;
     if excludedViolations != [ ] then
