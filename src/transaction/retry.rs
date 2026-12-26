@@ -1,9 +1,14 @@
 use std::str::FromStr;
 
-use crate::resolution::run_full_validation;
+use crate::lockfile::FlakeLock;
+use crate::resolution::{EvalFailureKind, NixFailureKind, run_full_validation};
 
 use super::promote::Promotion;
-use super::*;
+use super::workspace::{GitWorkspacePort, WorktreeHandle};
+use super::{
+    Candidate, Result, RetryOptions, RunAction, RunReport, TransactionDeps, TransactionError,
+    compute_input_diffs,
+};
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn retry(&mut self, opts: &RetryOptions) -> Result<RunReport> {
@@ -21,8 +26,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let old_overrides = old_nfu_lock.effective_overrides(&target.name);
         let flake_lock_path = repo.root().join("flake.lock");
         let cand_flake_lock_bytes = self.read_required(&flake_lock_path)?;
-        let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes).map_err(|e| {
-            TransactionError::Failure(format!("{}: {e}", flake_lock_path.display()))
+        let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes).map_err(|source| {
+            TransactionError::LockfileFile {
+                path: flake_lock_path,
+                source,
+            }
         })?;
 
         let head_flake_lock = repo
@@ -39,7 +47,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let eval = self
             .evaluate_candidate(
                 &wt,
-                Candidate {
+                &Candidate {
                     config: &config,
                     target,
                     flake_lock: &cand_flake_lock,
@@ -95,7 +103,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             candidate_lock: &cand_flake_lock,
             eval: &eval,
             input_diffs,
-            action: "retry",
+            action: RunAction::Retry,
             notes: Vec::new(),
         })
     }

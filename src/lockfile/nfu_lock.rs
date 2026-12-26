@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
@@ -6,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use super::flake_lock::LockedSource;
 use super::{LockfileError, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum OverrideReason {
+pub(crate) enum OverrideReason {
     CacheMiss,
     #[default]
     BuildFailure,
@@ -16,7 +17,7 @@ pub enum OverrideReason {
 }
 
 impl OverrideReason {
-    pub fn display_label(&self) -> &'static str {
+    pub(crate) const fn display_label(self) -> &'static str {
         match self {
             Self::CacheMiss => "Cache miss",
             Self::BuildFailure => "Build failure",
@@ -27,7 +28,7 @@ impl OverrideReason {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source")]
-pub enum OverrideSource {
+pub(crate) enum OverrideSource {
     #[serde(rename = "input")]
     Input { input: String },
     #[serde(rename = "release")]
@@ -45,17 +46,17 @@ pub enum OverrideSource {
 }
 
 impl OverrideSource {
-    pub fn display_label(&self) -> String {
+    pub(crate) fn display_label(&self) -> Cow<'_, str> {
         match self {
-            Self::Input { input } => input.clone(),
-            Self::Release { locked } => format!("release ({})", locked.short_rev()),
+            Self::Input { input } => Cow::Borrowed(input.as_str()),
+            Self::Release { locked } => Cow::Owned(format!("release ({})", locked.short_rev())),
             Self::LastKnownGood { locked, .. } => {
-                format!("last-known-good ({})", locked.short_rev())
+                Cow::Owned(format!("last-known-good ({})", locked.short_rev()))
             }
         }
     }
 
-    pub fn short_label(&self) -> &str {
+    pub(crate) fn short_label(&self) -> &str {
         match self {
             Self::Input { input } => input,
             Self::Release { .. } => "release",
@@ -66,26 +67,27 @@ impl OverrideSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OverrideEntry {
+pub(crate) struct OverrideEntry {
     #[serde(flatten)]
-    pub source: OverrideSource,
+    pub(crate) source: OverrideSource,
     #[serde(default)]
-    pub reason: OverrideReason,
+    pub(crate) reason: OverrideReason,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub detail: String,
+    pub(crate) detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate_nixpkgs_rev: Option<String>,
+    pub(crate) candidate_nixpkgs_rev: Option<String>,
 }
 
 impl OverrideEntry {
-    pub fn semantic_eq(&self, other: &Self) -> bool {
+    pub(crate) fn semantic_eq(&self, other: &Self) -> bool {
         self.source == other.source && self.reason == other.reason && self.detail == other.detail
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NfuLock {
-    version: i64,
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawNfuLock")]
+pub(crate) struct NfuLock {
+    version: u32,
     overrides: BTreeMap<String, OverrideEntry>,
     targets: BTreeMap<String, BTreeMap<String, OverrideEntry>>,
 }
@@ -103,7 +105,7 @@ struct RawNfuLock {
     #[serde(default)]
     targets: BTreeMap<String, RawTargetOverrides>,
     #[serde(default)]
-    version: i64,
+    version: u32,
 }
 
 #[derive(Serialize)]
@@ -116,14 +118,13 @@ struct RawNfuLockRef<'a> {
     overrides: &'a BTreeMap<String, OverrideEntry>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     targets: BTreeMap<&'a str, RawTargetOverridesRef<'a>>,
-    version: i64,
+    version: u32,
 }
 
-impl FromStr for NfuLock {
-    type Err = LockfileError;
+impl TryFrom<RawNfuLock> for NfuLock {
+    type Error = LockfileError;
 
-    fn from_str(raw: &str) -> Result<Self> {
-        let parsed: RawNfuLock = serde_json::from_str(raw)?;
+    fn try_from(parsed: RawNfuLock) -> Result<Self> {
         let targets = parsed
             .targets
             .into_iter()
@@ -133,16 +134,24 @@ impl FromStr for NfuLock {
     }
 }
 
+impl FromStr for NfuLock {
+    type Err = LockfileError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let parsed: RawNfuLock = serde_json::from_str(raw)?;
+        Self::try_from(parsed)
+    }
+}
+
 impl NfuLock {
-    pub fn new(
-        version: i64,
+    pub(crate) fn new(
+        version: u32,
         overrides: BTreeMap<String, OverrideEntry>,
         targets: BTreeMap<String, BTreeMap<String, OverrideEntry>>,
     ) -> Result<Self> {
         if version != 1 {
             return Err(LockfileError::Invalid(format!(
-                "nfu.lock: unsupported version {} (expected 1)",
-                version
+                "nfu.lock: unsupported version {version} (expected 1)"
             )));
         }
         validate_override_entries("overrides", &overrides)?;
@@ -183,7 +192,8 @@ impl NfuLock {
         Ok(())
     }
 
-    pub fn empty() -> Self {
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
         Self {
             version: 1,
             overrides: BTreeMap::new(),
@@ -191,11 +201,11 @@ impl NfuLock {
         }
     }
 
-    pub fn global_overrides(&self) -> &BTreeMap<String, OverrideEntry> {
+    pub(crate) const fn global_overrides(&self) -> &BTreeMap<String, OverrideEntry> {
         &self.overrides
     }
 
-    pub fn references_input(&self, input_name: &str) -> bool {
+    pub(crate) fn references_input(&self, input_name: &str) -> bool {
         self.overrides
             .values()
             .chain(self.targets.values().flat_map(BTreeMap::values))
@@ -204,7 +214,7 @@ impl NfuLock {
             })
     }
 
-    pub fn effective_overrides(&self, target: &str) -> BTreeMap<String, OverrideEntry> {
+    pub(crate) fn effective_overrides(&self, target: &str) -> BTreeMap<String, OverrideEntry> {
         let mut merged = self.overrides.clone();
         if let Some(target_overrides) = self.targets.get(target) {
             for (package, entry) in target_overrides {
@@ -214,7 +224,7 @@ impl NfuLock {
         merged
     }
 
-    pub fn set_overrides_for_target(
+    pub(crate) fn set_overrides_for_target(
         &mut self,
         target: &str,
         multi_target: bool,
@@ -235,7 +245,7 @@ impl NfuLock {
         }
     }
 
-    pub fn to_pretty_string(&self) -> String {
+    pub(crate) fn to_pretty_string(&self) -> Result<String> {
         let raw = RawNfuLockRef {
             overrides: &self.overrides,
             targets: self
@@ -245,12 +255,12 @@ impl NfuLock {
                 .collect(),
             version: self.version,
         };
-        let mut output = serde_json::to_string_pretty(&raw).expect("NfuLock JSON serialization");
+        let mut output = serde_json::to_string_pretty(&raw)?;
         output.push('\n');
-        output
+        Ok(output)
     }
 
-    pub fn semantic_overrides_eq(
+    pub(crate) fn semantic_overrides_eq(
         old: &BTreeMap<String, OverrideEntry>,
         new: &BTreeMap<String, OverrideEntry>,
     ) -> bool {
@@ -269,19 +279,22 @@ fn validate_override_entries(
     entries: &BTreeMap<String, OverrideEntry>,
 ) -> Result<()> {
     for (name, entry) in entries {
-        if let OverrideSource::Release { locked } = &entry.source
-            && locked.rev().is_none()
-        {
-            return Err(LockfileError::Invalid(format!(
-                "nfu.lock: release override '{name}' in '{context}' requires a locked rev"
-            )));
-        }
-        if let OverrideSource::Input { input } = &entry.source
-            && input.trim().is_empty()
-        {
-            return Err(LockfileError::Invalid(format!(
-                "nfu.lock: override '{name}' in '{context}' with source 'input' must specify non-empty 'input'"
-            )));
+        match &entry.source {
+            OverrideSource::Input { input } => {
+                if input.trim().is_empty() {
+                    return Err(LockfileError::Invalid(format!(
+                        "nfu.lock: override '{name}' in '{context}' with source 'input' must specify non-empty 'input'"
+                    )));
+                }
+            }
+            OverrideSource::Release { locked } => {
+                if locked.rev().is_none() {
+                    return Err(LockfileError::Invalid(format!(
+                        "nfu.lock: release override '{name}' in '{context}' requires a locked rev"
+                    )));
+                }
+            }
+            OverrideSource::LastKnownGood { .. } => {}
         }
     }
     Ok(())
@@ -350,7 +363,13 @@ mod tests {
                 .display_label(),
             "release (abc123)"
         );
-        assert_eq!(lock.to_pretty_string().parse::<NfuLock>().unwrap(), lock);
+        assert_eq!(
+            lock.to_pretty_string()
+                .expect("serialize")
+                .parse::<NfuLock>()
+                .unwrap(),
+            lock
+        );
         for field in ["rev", "narHash"] {
             let mut invalid = raw.clone();
             invalid["targets"]["lambda"]["overrides"]["browser"]["locked"][field] =
@@ -365,13 +384,14 @@ mod tests {
     fn roundtrip_preserves_schema() {
         let mut lock = NfuLock::empty();
         assert_eq!(
-            lock.to_pretty_string(),
+            lock.to_pretty_string().expect("serialize"),
             "{\n  \"overrides\": {},\n  \"version\": 1\n}\n"
         );
         let mut overrides = BTreeMap::new();
         overrides.insert("qutebrowser".to_string(), input_override("nixpkgs-stable"));
         lock.set_overrides_for_target("", false, overrides);
-        let reparsed = NfuLock::from_str(&lock.to_pretty_string()).expect("valid nfu.lock");
+        let reparsed = NfuLock::from_str(&lock.to_pretty_string().expect("serialize"))
+            .expect("valid nfu.lock");
         assert_eq!(lock, reparsed);
     }
 
@@ -386,7 +406,8 @@ mod tests {
         assert!(lock.global_overrides().is_empty());
         assert_eq!(lock.effective_overrides("lambda"), target);
         assert_eq!(
-            NfuLock::from_str(&lock.to_pretty_string()).expect("valid multi-target nfu.lock"),
+            NfuLock::from_str(&lock.to_pretty_string().expect("serialize"))
+                .expect("valid multi-target nfu.lock"),
             lock
         );
     }
@@ -425,9 +446,17 @@ mod tests {
             let raw = fs::read_to_string(&path).expect("read valid fixture");
             let parsed = NfuLock::from_str(&raw)
                 .unwrap_or_else(|err| panic!("valid fixture '{}' failed: {err}", path.display()));
-            let reparsed = NfuLock::from_str(&parsed.to_pretty_string())
+            let via_serde: NfuLock =
+                serde_json::from_str(&raw).expect("serde try_from deserialization");
+            assert_eq!(parsed, via_serde);
+            let reparsed = NfuLock::from_str(&parsed.to_pretty_string().expect("serialize"))
                 .expect("valid fixture roundtrip");
-            assert_eq!(parsed, reparsed, "roundtrip mismatch for {}", path.display());
+            assert_eq!(
+                parsed,
+                reparsed,
+                "roundtrip mismatch for {}",
+                path.display()
+            );
         }
 
         let invalid_entries: Vec<_> = fs::read_dir(root.join("invalid"))
@@ -440,6 +469,11 @@ mod tests {
             assert!(
                 NfuLock::from_str(&raw).is_err(),
                 "invalid fixture '{}' unexpectedly parsed",
+                path.display()
+            );
+            assert!(
+                serde_json::from_str::<NfuLock>(&raw).is_err(),
+                "invalid fixture '{}' unexpectedly deserialized",
                 path.display()
             );
         }

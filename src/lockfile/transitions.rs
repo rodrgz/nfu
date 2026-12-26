@@ -4,9 +4,9 @@ use serde::Serialize;
 
 use super::nfu_lock::OverrideEntry;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum TransitionKind {
+pub(crate) enum TransitionKind {
     Opened,
     Kept,
     Switched,
@@ -14,7 +14,7 @@ pub enum TransitionKind {
 }
 
 impl TransitionKind {
-    pub fn as_str(&self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Opened => "opened",
             Self::Kept => "kept",
@@ -26,30 +26,31 @@ impl TransitionKind {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OverrideTransition {
-    pub package: String,
-    pub kind: TransitionKind,
-    pub from: String,
-    pub to: String,
-    pub reason: String,
+pub(crate) struct OverrideTransition {
+    pub(crate) package: String,
+    pub(crate) kind: TransitionKind,
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) reason: String,
 }
 
-pub fn diff_transitions(
+#[must_use]
+pub(crate) fn diff_transitions(
     old: &BTreeMap<String, OverrideEntry>,
     new: &BTreeMap<String, OverrideEntry>,
 ) -> Vec<OverrideTransition> {
-    let mut packages = BTreeSet::new();
-    packages.extend(old.keys().cloned());
-    packages.extend(new.keys().cloned());
+    let mut packages: BTreeSet<&str> = BTreeSet::new();
+    packages.extend(old.keys().map(String::as_str));
+    packages.extend(new.keys().map(String::as_str));
 
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(packages.len());
     for package in packages {
-        match (old.get(&package), new.get(&package)) {
+        match (old.get(package), new.get(package)) {
             (None, Some(entry)) => output.push(OverrideTransition {
-                package,
+                package: package.to_owned(),
                 kind: TransitionKind::Opened,
                 from: "primary".to_string(),
-                to: entry.source.display_label(),
+                to: entry.source.display_label().into_owned(),
                 reason: if entry.detail.is_empty() {
                     entry.reason.display_label().to_string()
                 } else {
@@ -57,9 +58,9 @@ pub fn diff_transitions(
                 },
             }),
             (Some(entry), None) => output.push(OverrideTransition {
-                package,
+                package: package.to_owned(),
                 kind: TransitionKind::Removed,
-                from: entry.source.display_label(),
+                from: entry.source.display_label().into_owned(),
                 to: "primary".to_string(),
                 reason: "primary package passes validation again".to_string(),
             }),
@@ -70,10 +71,10 @@ pub fn diff_transitions(
                     TransitionKind::Switched
                 };
                 output.push(OverrideTransition {
-                    package,
+                    package: package.to_owned(),
                     kind,
-                    from: old_entry.source.display_label(),
-                    to: new_entry.source.display_label(),
+                    from: old_entry.source.display_label().into_owned(),
+                    to: new_entry.source.display_label().into_owned(),
                     reason: if new_entry.detail.is_empty() {
                         new_entry.reason.display_label().to_string()
                     } else {

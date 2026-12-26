@@ -11,8 +11,8 @@ const ALLOWED_LOCKED_FIELDS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LockedSource {
-    pub fields: BTreeMap<String, String>,
+pub(crate) struct LockedSource {
+    pub(crate) fields: BTreeMap<String, String>,
 }
 
 impl Serialize for LockedSource {
@@ -68,13 +68,13 @@ impl<'de> Deserialize<'de> for LockedSource {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OriginalSource {
-    pub kind: Option<String>,
-    pub owner: Option<String>,
-    pub repo: Option<String>,
-    pub r#ref: Option<String>,
-    pub host: Option<String>,
-    pub dir: Option<String>,
+pub(crate) struct OriginalSource {
+    pub(crate) kind: Option<String>,
+    pub(crate) owner: Option<String>,
+    pub(crate) repo: Option<String>,
+    pub(crate) r#ref: Option<String>,
+    pub(crate) host: Option<String>,
+    pub(crate) dir: Option<String>,
 }
 
 impl OriginalSource {
@@ -90,7 +90,7 @@ impl OriginalSource {
         }
     }
 
-    pub fn is_official_nixpkgs(&self) -> bool {
+    pub(crate) fn is_official_nixpkgs(&self) -> bool {
         self.kind.as_deref() == Some("github")
             && self
                 .owner
@@ -105,17 +105,28 @@ impl OriginalSource {
     }
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or(s)
+}
+
 impl LockedSource {
-    pub fn from_json(value: &Value) -> Result<Self> {
-        serde_json::from_value(value.clone())
-            .map_err(|error| LockfileError::Invalid(format!("invalid locked source: {}", error)))
+    pub(crate) fn from_json(value: &Value) -> Result<Self> {
+        Self::deserialize(value)
+            .map_err(|error| LockfileError::Invalid(format!("invalid locked source: {error}")))
     }
 
-    pub fn rev(&self) -> Option<&str> {
+    pub(crate) fn rev(&self) -> Option<&str> {
         self.fields.get("rev").map(String::as_str)
     }
 
-    pub fn is_official_nixpkgs(&self) -> bool {
+    pub(crate) fn is_official_nixpkgs(&self) -> bool {
         self.fields.get("type").map(String::as_str) == Some("github")
             && self
                 .fields
@@ -129,21 +140,16 @@ impl LockedSource {
             && !self.fields.contains_key("dir")
     }
 
-    pub fn short_rev(&self) -> &str {
+    pub(crate) fn short_rev(&self) -> &str {
         match self.rev() {
-            Some(revision) if revision.len() >= 12 => &revision[..12],
-            Some(revision) => revision,
-            None => self
-                .fields
-                .get("narHash")
-                .map(String::as_str)
-                .unwrap_or("unknown"),
+            Some(revision) => truncate_utf8(revision, 12),
+            None => self.fields.get("narHash").map_or("unknown", String::as_str),
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct FlakeLock {
+pub(crate) struct FlakeLock {
     raw: Value,
 }
 
@@ -162,14 +168,13 @@ impl FromStr for FlakeLock {
 }
 
 impl FlakeLock {
-    pub fn to_pretty_string(&self) -> String {
-        let mut output =
-            serde_json::to_string_pretty(&self.raw).expect("FlakeLock JSON serialization");
+    pub(crate) fn to_pretty_string(&self) -> Result<String> {
+        let mut output = serde_json::to_string_pretty(&self.raw)?;
         output.push('\n');
-        output
+        Ok(output)
     }
 
-    pub fn root_input_names(&self) -> Vec<String> {
+    pub(crate) fn root_input_names(&self) -> Vec<String> {
         let Some(nodes) = self.raw.get("nodes").and_then(Value::as_object) else {
             return Vec::new();
         };
@@ -184,7 +189,7 @@ impl FlakeLock {
 
     /// Resolves the actual node name for a root input and follows `follows`
     /// paths and aliases.
-    pub fn resolve_root_input_node(&self, input_name: &str) -> Result<String> {
+    pub(crate) fn resolve_root_input_node(&self, input_name: &str) -> Result<String> {
         let nodes = self
             .raw
             .get("nodes")
@@ -198,26 +203,31 @@ impl FlakeLock {
                 LockfileError::Invalid("flake.lock: missing 'nodes.root.inputs'".to_string())
             })?;
         let reference = root_inputs.get(input_name).ok_or_else(|| {
-            LockfileError::Invalid(format!("input '{}' not found in flake.lock", input_name))
+            LockfileError::Invalid(format!("input '{input_name}' not found in flake.lock"))
         })?;
         resolve_input_ref(nodes, reference)
     }
 
     fn root_input_node(&self, input_name: &str) -> Result<&Value> {
         let name = self.resolve_root_input_node(input_name)?;
-        self.raw["nodes"].get(&name).ok_or_else(|| {
-            LockfileError::Invalid(format!(
-                "flake.lock: missing node '{name}' for input '{input_name}'"
-            ))
-        })
+        self.raw
+            .get("nodes")
+            .and_then(|nodes| nodes.get(&name))
+            .ok_or_else(|| {
+                LockfileError::Invalid(format!(
+                    "flake.lock: missing node '{name}' for input '{input_name}'"
+                ))
+            })
     }
 
-    pub fn root_input_origin(&self, input_name: &str) -> Result<(OriginalSource, LockedSource)> {
+    pub(crate) fn root_input_origin(
+        &self,
+        input_name: &str,
+    ) -> Result<(OriginalSource, LockedSource)> {
         let node = self.root_input_node(input_name)?;
         let locked = node.get("locked").ok_or_else(|| {
             LockfileError::Invalid(format!(
-                "flake.lock: input '{}' has no 'locked' section",
-                input_name
+                "flake.lock: input '{input_name}' has no 'locked' section"
             ))
         })?;
         let locked = LockedSource::from_json(locked)?;
@@ -228,20 +238,19 @@ impl FlakeLock {
         Ok((original, locked))
     }
 
-    pub fn root_input_locked(&self, input_name: &str) -> Result<LockedSource> {
+    pub(crate) fn root_input_locked(&self, input_name: &str) -> Result<LockedSource> {
         let locked = self
             .root_input_node(input_name)?
             .get("locked")
             .ok_or_else(|| {
                 LockfileError::Invalid(format!(
-                    "flake.lock: input '{}' has no 'locked' section",
-                    input_name
+                    "flake.lock: input '{input_name}' has no 'locked' section"
                 ))
             })?;
         LockedSource::from_json(locked)
     }
 
-    pub fn root_input_rev(&self, input_name: &str) -> Option<String> {
+    pub(crate) fn root_input_rev(&self, input_name: &str) -> Option<String> {
         self.root_input_locked(input_name)
             .ok()
             .and_then(|locked| locked.rev().map(str::to_string))
@@ -249,7 +258,7 @@ impl FlakeLock {
 
     /// Restores one root input and all transitive nodes reachable from it in
     /// `baseline`.
-    pub fn restore_input_from(&self, baseline: &FlakeLock, input_name: &str) -> Result<FlakeLock> {
+    pub(crate) fn restore_input_from(&self, baseline: &Self, input_name: &str) -> Result<Self> {
         let base_nodes = baseline
             .raw
             .get("nodes")
@@ -270,8 +279,7 @@ impl FlakeLock {
             .get(input_name)
             .ok_or_else(|| {
                 LockfileError::Invalid(format!(
-                    "input '{}' not found in baseline flake.lock",
-                    input_name
+                    "input '{input_name}' not found in baseline flake.lock"
                 ))
             })?
             .clone();
@@ -285,10 +293,7 @@ impl FlakeLock {
                 continue;
             }
             let node = base_nodes.get(&node_name).ok_or_else(|| {
-                LockfileError::Invalid(format!(
-                    "missing node '{}' in baseline flake.lock",
-                    node_name
-                ))
+                LockfileError::Invalid(format!("missing node '{node_name}' in baseline flake.lock"))
             })?;
             if let Some(child_inputs) = node.get("inputs").and_then(Value::as_object) {
                 for child_ref in child_inputs.values() {
@@ -322,7 +327,7 @@ impl FlakeLock {
             })?;
         current_root_inputs.insert(input_name.to_string(), base_ref);
 
-        Ok(FlakeLock { raw: updated })
+        Ok(Self { raw: updated })
     }
 }
 
@@ -347,8 +352,7 @@ fn resolve_input_ref_inner(
             let edge = (current_node.clone(), key.to_string());
             if !active.insert(edge.clone()) {
                 return Err(LockfileError::Invalid(format!(
-                    "flake.lock: cyclic follows reference '{}' from node '{}'",
-                    key, current_node
+                    "flake.lock: cyclic follows reference '{key}' from node '{current_node}'"
                 )));
             }
             let next_ref = nodes
@@ -358,8 +362,7 @@ fn resolve_input_ref_inner(
                 .ok_or_else(|| {
                     active.remove(&edge);
                     LockfileError::Invalid(format!(
-                        "flake.lock: broken follows reference '{}' from node '{}'",
-                        key, current_node
+                        "flake.lock: broken follows reference '{key}' from node '{current_node}'"
                     ))
                 })?;
             let resolved = resolve_input_ref_inner(nodes, next_ref, active);
@@ -475,5 +478,28 @@ mod tests {
         )
         .expect("parses JSON");
         assert_eq!(acyclic.resolve_root_input_node("a").unwrap(), "real");
+    }
+
+    #[test]
+    fn short_rev_handles_multibyte_utf8_without_panicking() {
+        let mut fields = BTreeMap::new();
+        fields.insert("type".to_string(), "github".to_string());
+        fields.insert("owner".to_string(), "nixos".to_string());
+        fields.insert("repo".to_string(), "nixpkgs".to_string());
+        fields.insert("narHash".to_string(), "sha256-a".to_string());
+        for rev in [
+            "éééééééééé",
+            "0123456789🦀abcdef",
+            "abc",
+            "0123456789abcdef",
+        ] {
+            fields.insert("rev".to_string(), rev.to_string());
+            let source = LockedSource {
+                fields: fields.clone(),
+            };
+            let short = source.short_rev();
+            assert!(short.len() <= 12);
+            assert!(rev.starts_with(short));
+        }
     }
 }

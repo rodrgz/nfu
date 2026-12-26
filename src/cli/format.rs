@@ -4,7 +4,7 @@ use anstyle::{AnsiColor, Effects, Style};
 use serde::Serialize;
 
 use crate::lockfile::TransitionKind;
-use crate::transaction::{InitReport, RollbackReport, RunReport, StatusReport};
+use crate::transaction::{InitReport, RollbackReport, RunAction, RunReport, StatusReport};
 
 use super::Result;
 
@@ -29,11 +29,18 @@ pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
             "Override lock missing. Check lock_file in nfu.toml or restore the file from Git.\n",
         );
     }
-    let last_build = match &r.last_successful_build {
-        Some(ts) => ts.split('T').next().unwrap_or(ts).to_string(),
-        None => format!("{DIM}none recorded{DIM:#}"),
-    };
-    let _ = writeln!(out, "{BOLD}Last successful build:{BOLD:#} {last_build}");
+    match &r.last_successful_build {
+        Some(ts) => {
+            let date = ts.split('T').next().unwrap_or(ts);
+            let _ = writeln!(out, "{BOLD}Last successful build:{BOLD:#} {date}");
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "{BOLD}Last successful build:{BOLD:#} {DIM}none recorded{DIM:#}"
+            );
+        }
+    }
 
     if r.active_overrides.is_empty() {
         let _ = writeln!(out, "\n{GREEN}0 active overrides{GREEN:#}");
@@ -61,12 +68,15 @@ pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
             "Package", "Source"
         );
         let rule_len = pkg_w + src_w + 16;
-        let _ = writeln!(out, "{DIM}{}{DIM:#}", "─".repeat(rule_len));
+        let _ = write!(out, "{DIM}");
+        for _ in 0..rule_len {
+            out.push('─');
+        }
+        let _ = writeln!(out, "{DIM:#}");
         for (pkg, ov) in &r.active_overrides {
             let _ = writeln!(
                 out,
-                "{CYAN}{:<pkg_w$}{CYAN:#}{YELLOW}{:<src_w$}{YELLOW:#}{}",
-                pkg,
+                "{CYAN}{pkg:<pkg_w$}{CYAN:#}{YELLOW}{:<src_w$}{YELLOW:#}{}",
                 ov.source.short_label(),
                 ov.reason.display_label()
             );
@@ -75,12 +85,8 @@ pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
             }
         }
         let n = r.active_overrides.len();
-        let _ = writeln!(
-            out,
-            "\n{YELLOW}{} active {}{YELLOW:#}",
-            n,
-            if n == 1 { "override" } else { "overrides" }
-        );
+        let label = if n == 1 { "override" } else { "overrides" };
+        let _ = writeln!(out, "\n{YELLOW}{n} active {label}{YELLOW:#}");
     }
 
     if let Some(log) = &r.last_failure_log {
@@ -119,8 +125,7 @@ pub(super) fn format_run_human(r: &RunReport) -> String {
         let _ = writeln!(out, "{BOLD}Overrides:{BOLD:#}");
         for t in &r.transitions {
             let badge_style = match t.kind {
-                TransitionKind::Opened => YELLOW,
-                TransitionKind::Switched => YELLOW,
+                TransitionKind::Opened | TransitionKind::Switched => YELLOW,
                 TransitionKind::Kept => CYAN,
                 TransitionKind::Removed => GREEN,
             };
@@ -139,7 +144,7 @@ pub(super) fn format_run_human(r: &RunReport) -> String {
     for note in &r.notes {
         let _ = writeln!(out, "{YELLOW}Note:{YELLOW:#} {note}");
     }
-    if r.action != "plan" {
+    if r.action != RunAction::Plan {
         let _ = writeln!(
             out,
             "{DIM}System activation was NOT run (activate explicitly when ready).{DIM:#}"

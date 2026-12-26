@@ -1,4 +1,5 @@
-use super::*;
+use super::workspace::GitWorkspacePort;
+use super::{Result, StatusOptions, StatusReport, TransactionDeps, TransactionError};
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn status(&self, opts: &StatusOptions) -> Result<StatusReport> {
@@ -10,7 +11,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         nfu_lock
             .validate_paths(&target.name)
-            .map_err(|e| TransactionError::Failure(format!("{}: {e}", lock_path.display())))?;
+            .map_err(|source| TransactionError::LockfileFile {
+                path: lock_path.clone(),
+                source,
+            })?;
         let last_successful_build = self
             .history
             .latest_for_target(&target.name)?
@@ -18,7 +22,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let last_failure_log = self
             .diagnostics
             .existing_path()
-            .map(|path| path.to_string_lossy().to_string());
+            .map(|path| path.to_string_lossy().into_owned());
         let active_overrides = nfu_lock.effective_overrides(&target.name);
         let active_count = active_overrides.len();
 

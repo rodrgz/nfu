@@ -4,11 +4,17 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-use super::{GitError, map_fs_error};
+use super::GitError;
 use crate::shared::fs_atomic::FsError;
 use crate::transaction::workspace::WorktreeHandle;
 
-pub struct WorktreeGuard {
+/// RAII guard for a detached temporary Git worktree.
+///
+/// Drop order invariant: `Drop::drop` runs before struct fields drop, so
+/// `git worktree remove --force` executes while `_temp_dir` still exists and
+/// `_temp_dir` cleans up any remaining parent directory afterward.
+#[must_use = "dropping WorktreeGuard immediately removes the temporary worktree"]
+pub(crate) struct WorktreeGuard {
     repo_root: PathBuf,
     path: PathBuf,
     _temp_dir: TempDir,
@@ -34,8 +40,8 @@ impl WorktreeGuard {
             let parent = relative
                 .parent()
                 .ok_or_else(|| GitError::Message("expected a relative tracked path".into()))?;
-            crate::shared::fs_atomic::check_path(repository_root, parent).map_err(map_fs_error)?;
-            crate::shared::fs_atomic::check_path(&self.path, parent).map_err(map_fs_error)?;
+            crate::shared::fs_atomic::check_path(repository_root, parent)?;
+            crate::shared::fs_atomic::check_path(&self.path, parent)?;
             let metadata = match fs::symlink_metadata(&source) {
                 Ok(metadata) => metadata,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -43,12 +49,12 @@ impl WorktreeGuard {
                         Ok(()) => (),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                         Err(e) => {
-                            return Err(map_fs_error(FsError::new("mirror deletion", destination, e)));
+                            return Err(FsError::new("mirror deletion", destination, e).into());
                         }
                     }
                     continue;
                 }
-                Err(e) => return Err(map_fs_error(FsError::new("inspect tracked file", source, e))),
+                Err(e) => return Err(FsError::new("inspect tracked file", source, e).into()),
             };
             if !metadata.is_file() && !metadata.is_symlink() {
                 return Err(GitError::Message(format!(
@@ -59,20 +65,20 @@ impl WorktreeGuard {
             // Rename over the entry itself, even when HEAD recorded a symlink.
             let directory = self.path.join(parent);
             fs::create_dir_all(&directory)
-                .map_err(|e| map_fs_error(FsError::new("create directory", &directory, e)))?;
+                .map_err(|e| FsError::new("create directory", &directory, e))?;
             let staging = tempfile::tempdir_in(&directory)
-                .map_err(|e| map_fs_error(FsError::new("stage tracked change", &directory, e)))?;
+                .map_err(|e| FsError::new("stage tracked change", &directory, e))?;
             let staged = staging.path().join("entry");
             if metadata.is_symlink() {
                 fs::read_link(&source)
                     .and_then(|link| std::os::unix::fs::symlink(link, &staged))
-                    .map_err(|e| map_fs_error(FsError::new("copy symbolic link", &source, e)))?;
+                    .map_err(|e| FsError::new("copy symbolic link", &source, e))?;
             } else {
                 fs::copy(&source, &staged)
-                    .map_err(|e| map_fs_error(FsError::new("copy into worktree", &source, e)))?;
+                    .map_err(|e| FsError::new("copy into worktree", &source, e))?;
             }
             fs::rename(&staged, &destination)
-                .map_err(|e| map_fs_error(FsError::new("replace worktree entry", &destination, e)))?;
+                .map_err(|e| FsError::new("replace worktree entry", &destination, e))?;
             let relative_str = relative.to_str().ok_or_else(|| {
                 GitError::Message(format!("non-UTF-8 tracked path: {}", relative.display()))
             })?;
@@ -99,7 +105,8 @@ impl WorktreeHandle for WorktreeGuard {
     }
 
     fn check_safe_path(&self, relative_path: &Path) -> Result<(), GitError> {
-        crate::shared::fs_atomic::check_path(&self.path, relative_path).map_err(map_fs_error)
+        crate::shared::fs_atomic::check_path(&self.path, relative_path)?;
+        Ok(())
     }
 }
 
@@ -110,7 +117,9 @@ impl Drop for WorktreeGuard {
 }
 
 pub(super) fn remove(repo_root: &Path, worktree_path: &Path) {
-    // Cleanup has to run even when the interruption flag is set.
+    // Cleanup has to run even when the interruption flag is set; failure here
+    // is intentionally ignored because `Drop` cannot propagate errors and
+    // `TempDir` removes the temporary directory afterward.
     let _ = Command::new("git")
         .current_dir(repo_root)
         .args(["worktree", "remove", "--force"])

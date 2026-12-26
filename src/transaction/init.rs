@@ -1,5 +1,12 @@
+use std::path::Path;
+
+use crate::lockfile::NfuLock;
+use crate::policy::{PackageMode, TargetType};
+use crate::resolution::{FlakeInspectorPort, NixFailureKind};
+
 use super::promote::BaselineError;
-use super::*;
+use super::workspace::{self, GitWorkspacePort};
+use super::{InitOptions, InitReport, Result, TransactionDeps, TransactionError};
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn init(&mut self, opts: &InitOptions) -> Result<InitReport> {
@@ -17,33 +24,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             )));
         }
 
-        // Detect primary/secondary inputs from flake.lock if present.
-        let (primary_input, secondary_input) = if repo.file_exists(&repo.root().join("flake.lock"))
-        {
-            let fl = self.load_flake_lock(&repo.root().join("flake.lock"))?;
-            let names = fl.root_input_names();
-            let primary = if names.iter().any(|n| n == "nixpkgs") {
-                "nixpkgs".to_string()
-            } else {
-                names
-                    .iter()
-                    .find(|n| n.contains("nixpkgs"))
-                    .cloned()
-                    .unwrap_or_else(|| "nixpkgs".to_string())
-            };
-            let secondary = names
-                .iter()
-                .find(|n| {
-                    n.as_str() != primary
-                        && matches!(n.as_str(), "secondary" | "nixpkgs-stable" | "stable")
-                })
-                .cloned();
-            (primary, secondary)
-        } else {
-            ("nixpkgs".to_string(), None)
-        };
-
-        // Detect target via `nix flake show --json` when available.
+        let (primary_input, secondary_input) = self.detect_initial_inputs()?;
         let DetectedTarget {
             name: detected_target,
             kind: detected_type,
@@ -51,26 +32,118 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             warning: discovery_warning,
         } = detect_flake_target(self.nix, repo.root(), opts.target.as_deref())?;
         // Every section recognized by detect_flake_target supports auto discovery.
-        let effective_mode = opts.mode.clone().unwrap_or(PackageMode::Auto);
+        let effective_mode = opts.mode.unwrap_or(PackageMode::Auto);
 
-        let packages_block = match effective_mode {
+        let toml_content = render_init_toml(
+            &primary_input,
+            secondary_input.as_deref(),
+            &detected_target,
+            detected_type,
+            &detected_attr,
+            effective_mode,
+        );
+        repo.write_file(&toml_path, &toml_content)?;
+
+        let created_lock = if !repo.file_exists(&lock_path) || opts.force {
+            repo.write_file(&lock_path, &NfuLock::empty().to_pretty_string()?)?;
+            true
+        } else {
+            false
+        };
+
+        let baseline_validated = if opts.validate_baseline
+            && repo.has_commits()
+            && repo.file_exists(&repo.root().join("flake.lock"))
+        {
+            self.validate_initial_baseline(&detected_target)?
+        } else {
+            false
+        };
+
+        let snippet = render_init_snippet(&primary_input, &detected_target, effective_mode);
+
+        Ok(InitReport {
+            discovery_warning,
+            created_toml: true,
+            created_lock,
+            detected_target,
+            detected_type,
+            detected_attr,
+            primary_input,
+            secondary_input,
+            baseline_validated,
+            snippet,
+        })
+    }
+
+    fn detect_initial_inputs(&self) -> Result<(String, Option<String>)> {
+        let flake_lock_path = self.repo.root().join("flake.lock");
+        if !self.repo.file_exists(&flake_lock_path) {
+            return Ok(("nixpkgs".to_string(), None));
+        }
+        let fl = self.load_flake_lock(&flake_lock_path)?;
+        let names = fl.root_input_names();
+        let primary = if names.iter().any(|n| n == "nixpkgs") {
+            "nixpkgs".to_string()
+        } else {
+            names
+                .iter()
+                .find(|n| n.contains("nixpkgs"))
+                .cloned()
+                .unwrap_or_else(|| "nixpkgs".to_string())
+        };
+        let secondary = names
+            .iter()
+            .find(|n| {
+                n.as_str() != primary
+                    && matches!(n.as_str(), "secondary" | "nixpkgs-stable" | "stable")
+            })
+            .cloned();
+        Ok((primary, secondary))
+    }
+
+    fn validate_initial_baseline(&mut self, detected_target: &str) -> Result<bool> {
+        let cfg = self.load_config()?;
+        let target_cfg = cfg.select_target(Some(detected_target))?;
+        let head = self.repo.head_sha()?;
+        match self.confirm_baseline_build(&cfg, target_cfg, &head, false) {
+            Ok(record) => {
+                self.history.append(&record)?;
+                Ok(true)
+            }
+            Err(BaselineError::Fatal(err)) => Err(err),
+            Err(BaselineError::Network(msg) | BaselineError::Failed(msg)) => {
+                Err(TransactionError::Failure(format!(
+                    "baseline validation failed (nfu.toml and nfu.lock were written and kept on disk): {msg}"
+                )))
+            }
+        }
+    }
+}
+
+fn render_init_toml(
+    primary_input: &str,
+    secondary_input: Option<&str>,
+    detected_target: &str,
+    detected_type: TargetType,
+    detected_attr: &str,
+    effective_mode: PackageMode,
+) -> String {
+    let packages_block = match effective_mode {
         PackageMode::Auto => {
             "mode = \"auto\"\n# Optional host/session exclusions (e.g. WM or core shell):\nexclude = []\n"
-                .to_string()
         }
         PackageMode::Explicit => {
             "mode = \"explicit\"\n# Add the package attribute names you want nfu to manage:\ninclude = []\n"
-                .to_string()
         }
     };
-
-        let order = if secondary_input.is_some() {
-            r#"["primary", "last_known_good", "secondary"]"#
-        } else {
-            r#"["primary", "last_known_good"]"#
-        };
-        let toml_content = format!(
-            r#"version = 1
+    let order = if secondary_input.is_some() {
+        r#"["primary", "last_known_good", "secondary"]"#
+    } else {
+        r#"["primary", "last_known_good"]"#
+    };
+    format!(
+        r#"version = 1
 lock_file = "nfu.lock"
 
 [inputs]
@@ -88,54 +161,26 @@ order = {order}
 
 [packages]
 {packages_block}"#,
-            primary = toml::Value::String(primary_input.clone()),
-            secondary = toml::Value::String(secondary_input.clone().unwrap_or_default()),
-            target = toml::Value::String(detected_target.clone()),
-            ttype = detected_type.as_str(),
-            attr = toml::Value::String(detected_attr.clone()),
-            packages_block = packages_block
-        );
+        primary = toml::Value::String(primary_input.to_owned()),
+        secondary = toml::Value::String(secondary_input.unwrap_or_default().to_owned()),
+        target = toml::Value::String(detected_target.to_owned()),
+        ttype = detected_type.as_str(),
+        attr = toml::Value::String(detected_attr.to_owned()),
+    )
+}
 
-        repo.write_file(&toml_path, &toml_content)?;
-
-        let created_lock = if !repo.file_exists(&lock_path) || opts.force {
-            repo.write_file(&lock_path, &NfuLock::empty().to_pretty_string())?;
-            true
-        } else {
-            false
-        };
-
-        let mut baseline_validated = false;
-        if opts.validate_baseline
-            && repo.has_commits()
-            && repo.file_exists(&repo.root().join("flake.lock"))
-        {
-            let cfg = self.load_config()?;
-            let target_cfg = cfg.select_target(Some(&detected_target))?;
-            let head = repo.head_sha()?;
-            match self.confirm_baseline_build(&cfg, target_cfg, &head, false) {
-                Ok(record) => {
-                    self.history.append(&record)?;
-                    baseline_validated = true;
-                }
-                Err(BaselineError::Fatal(err)) => return Err(err),
-                Err(BaselineError::Network(msg)) | Err(BaselineError::Failed(msg)) => {
-                    return Err(TransactionError::Failure(format!(
-                        "baseline validation failed (nfu.toml and nfu.lock were written and kept on disk): {}",
-                        msg
-                    )));
-                }
-            }
-        }
-
-        let explicit_note = if effective_mode == PackageMode::Explicit {
-            "\n# Note: mode = \"explicit\" starts with include = []. Add package names in nfu.toml\n# before running `nfu plan` / `nfu update` (or re-run `nfu init --mode auto --force`).\n"
-        } else {
-            ""
-        };
-
-        let snippet = format!(
-            r#"# 1. Add to your flake.nix inputs:
+fn render_init_snippet(
+    primary_input: &str,
+    detected_target: &str,
+    effective_mode: PackageMode,
+) -> String {
+    let explicit_note = if effective_mode == PackageMode::Explicit {
+        "\n# Note: mode = \"explicit\" starts with include = []. Add package names in nfu.toml\n# before running `nfu plan` / `nfu update` (or re-run `nfu init --mode auto --force`).\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"# 1. Add to your flake.nix inputs:
 inputs.nfu = {{
   url = "github:rodrgz/nfu";
   inputs.nixpkgs.follows = {primary};
@@ -156,24 +201,9 @@ nfu = inputs.nfu.lib.mkOverlay {{
 #   git add nfu.toml nfu.lock
 #   nix flake update nfu
 #   nix run github:rodrgz/nfu -- plan"#,
-            primary = serde_json::Value::String(primary_input.clone()),
-            target = serde_json::Value::String(detected_target.clone()),
-            explicit_note = explicit_note
-        );
-
-        Ok(InitReport {
-            discovery_warning,
-            created_toml: true,
-            created_lock,
-            detected_target,
-            detected_type,
-            detected_attr,
-            primary_input,
-            secondary_input,
-            baseline_validated,
-            snippet,
-        })
-    }
+        primary = serde_json::Value::String(primary_input.to_owned()),
+        target = serde_json::Value::String(detected_target.to_owned()),
+    )
 }
 
 struct DetectedTarget {
@@ -203,18 +233,18 @@ fn detect_flake_target(
             let mut available = Vec::new();
             let mut section_error: Option<String> = None;
             for (section, kind) in sections {
-                let Some(outputs) = show.get(section).and_then(|value| value.as_object()) else {
+                let Some(outputs) = show.get(section).and_then(serde_json::Value::as_object) else {
                     continue;
                 };
                 // Real Nix reports non-NixOS sections such as homeConfigurations and
                 // darwinConfigurations as opaque { "type": "unknown" } in `flake show`.
                 let names: Vec<String> = if outputs
                     .get("type")
-                    .is_some_and(|value| value.is_string())
+                    .is_some_and(serde_json::Value::is_string)
                 {
                     match nix.flake_attr_names(repo_root, section) {
                         Ok(names) => names,
-                        Err(err) if err.kind == crate::resolution::NixFailureKind::Interrupted => {
+                        Err(err) if err.kind == NixFailureKind::Interrupted => {
                             return Err(TransactionError::Interrupted);
                         }
                         Err(err) => {
@@ -233,9 +263,9 @@ fn detect_flake_target(
                 for name in names.into_iter().filter(|name| !name.is_empty()) {
                     if preferred.is_none_or(|requested| name == requested) {
                         return Ok(DetectedTarget {
-                            name: name.clone(),
-                            kind,
                             attr: format_attr(section, &name),
+                            name,
+                            kind,
                             warning: None,
                         });
                     }
@@ -257,7 +287,7 @@ fn detect_flake_target(
                 "No supported target found".to_string()
             }
         }
-        Err(err) if err.kind == crate::resolution::NixFailureKind::Interrupted => {
+        Err(err) if err.kind == NixFailureKind::Interrupted => {
             return Err(TransactionError::Interrupted);
         }
         Err(err) => format!("Target discovery failed: {}", err.summary),

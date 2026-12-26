@@ -2,12 +2,16 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::shared::fs_atomic::FsError;
+use crate::shared::process::ProcessError;
+use crate::shared::run_lock::RunLockError;
+
 #[derive(Debug, Error)]
 pub(crate) enum GitError {
     #[error("git command interrupted by signal")]
     Interrupted,
     #[error("failed to start git: {0}")]
-    Process(String),
+    Process(#[from] ProcessError),
     #[error("git {args} failed (exit {status:?}): {details}")]
     CommandFailed {
         args: String,
@@ -15,15 +19,15 @@ pub(crate) enum GitError {
         details: String,
     },
     #[error("filesystem error: {0}")]
-    Filesystem(String),
+    Filesystem(#[from] FsError),
     #[error("run-lock error: {0}")]
-    RunLock(String),
+    RunLock(#[from] RunLockError),
     #[error("{0}")]
     Message(String),
 }
 
 impl GitError {
-    pub(crate) fn is_interrupted(&self) -> bool {
+    pub(crate) const fn is_interrupted(&self) -> bool {
         matches!(self, Self::Interrupted)
     }
 }
@@ -32,7 +36,7 @@ type Result<T> = std::result::Result<T, GitError>;
 
 pub(crate) trait DiagnosticStorePort {
     fn existing_path(&self) -> Option<PathBuf>;
-    fn write(&self, content: &str) -> std::result::Result<PathBuf, String>;
+    fn write(&self, content: &str) -> std::result::Result<PathBuf, FsError>;
     fn clear(&self);
 }
 

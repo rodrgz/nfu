@@ -10,20 +10,20 @@ mod update;
 pub(crate) mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::history::{ApprovedBuildRecord, HistoryError, HistoryLedgerPort};
+use crate::history::{HistoryError, HistoryLedgerPort};
 use crate::lockfile::{FlakeLock, LockfileError, NfuLock, OverrideEntry, OverrideTransition};
 use crate::policy::{PackageMode, PolicyError, RepoConfig, TargetConfig, TargetType};
 use crate::resolution::{
-    CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, FlakeInspectorPort,
-    NixFailure, NixFailureKind, NixToolchainPort, ReleaseArchivePort, discover_packages,
-    evaluate_candidate_in_worktree, resolve_effective_policy,
+    CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, NixFailure, NixFailureKind,
+    NixToolchainPort, ReleaseArchivePort, discover_packages, evaluate_candidate_in_worktree,
+    resolve_effective_policy,
 };
 use crate::shared::observer::{RunEvent, RunObserverPort};
-use crate::shared::signal::check_interrupted;
 use crate::shared::time::now_utc_iso8601;
 
 use self::workspace::{DiagnosticStorePort, GitWorkspacePort, WorktreeHandle};
@@ -36,15 +36,27 @@ pub(crate) enum TransactionError {
     Workspace(#[from] workspace::GitError),
     #[error(transparent)]
     Policy(#[from] PolicyError),
+    #[error("{path}: {source}")]
+    PolicyFile {
+        path: PathBuf,
+        #[source]
+        source: PolicyError,
+    },
     #[error(transparent)]
     Lockfile(#[from] LockfileError),
+    #[error("{path}: {source}")]
+    LockfileFile {
+        path: PathBuf,
+        #[source]
+        source: LockfileError,
+    },
     #[error(transparent)]
     History(#[from] HistoryError),
     #[error("operation interrupted by signal; temporary state cleaned up")]
     Interrupted,
     #[error("{0}")]
     Failure(String),
-    #[error("{write_error}\nFailed to restore flake.lock: {restore_error}")]
+    #[error("{write_error}\nfailed to restore flake.lock: {restore_error}")]
     RestoreFlakeLock {
         #[source]
         write_error: workspace::GitError,
@@ -53,12 +65,12 @@ pub(crate) enum TransactionError {
 }
 
 pub(crate) struct TransactionDeps<'a, G> {
-    pub repo: &'a G,
-    pub nix: &'a dyn NixToolchainPort,
-    pub releases: &'a dyn ReleaseArchivePort,
-    pub history: &'a mut dyn HistoryLedgerPort,
-    pub observer: &'a dyn RunObserverPort,
-    pub diagnostics: &'a dyn DiagnosticStorePort,
+    pub(crate) repo: &'a G,
+    pub(crate) nix: &'a dyn NixToolchainPort,
+    pub(crate) releases: &'a dyn ReleaseArchivePort,
+    pub(crate) history: &'a mut dyn HistoryLedgerPort,
+    pub(crate) observer: &'a dyn RunObserverPort,
+    pub(crate) diagnostics: &'a dyn DiagnosticStorePort,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +118,38 @@ pub(crate) struct RollbackOptions {
     pub(crate) target: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RunAction {
+    Plan,
+    Update,
+    Retry,
+}
+
+impl RunAction {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Update => "update",
+            Self::Retry => "retry",
+        }
+    }
+}
+
+impl fmt::Display for RunAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RollbackOutcomeMode {
+    Noop,
+    Uncommitted,
+    PreviousLock,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InputDiff {
@@ -117,7 +161,7 @@ pub(crate) struct InputDiff {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunReport {
-    pub(crate) action: String,
+    pub(crate) action: RunAction,
     pub(crate) target: String,
     pub(crate) input_diffs: Vec<InputDiff>,
     pub(crate) transitions: Vec<OverrideTransition>,
@@ -162,7 +206,7 @@ pub(crate) struct InitReport {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RollbackReport {
-    pub(crate) mode: String,
+    pub(crate) mode: RollbackOutcomeMode,
     pub(crate) message: String,
 }
 
@@ -212,7 +256,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             ))
         })?;
         let config = RepoConfig::parse_toml(&raw)
-            .map_err(|e| TransactionError::Failure(format!("{}: {e}", path.display())))?;
+            .map_err(|source| TransactionError::PolicyFile { path, source })?;
         workspace::check_repo_lock_paths(self.repo, &config.lock_file)?;
         Ok(config)
     }
@@ -230,14 +274,20 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     fn load_flake_lock(&self, path: &Path) -> Result<FlakeLock> {
         self.read_required(path)?
             .parse::<FlakeLock>()
-            .map_err(|e| TransactionError::Failure(format!("{}: {e}", path.display())))
+            .map_err(|source| TransactionError::LockfileFile {
+                path: path.to_path_buf(),
+                source,
+            })
     }
 
     fn load_nfu_lock(&self, path: &Path) -> Result<NfuLock> {
         match self.repo.read_file(path)? {
             Some(raw) => raw
                 .parse::<NfuLock>()
-                .map_err(|e| TransactionError::Failure(format!("{}: {e}", path.display()))),
+                .map_err(|source| TransactionError::LockfileFile {
+                    path: path.to_path_buf(),
+                    source,
+                }),
             None => Ok(NfuLock::empty()),
         }
     }
@@ -255,7 +305,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     fn evaluate_candidate(
         &self,
         worktree: &G::Worktree,
-        candidate: Candidate<'_>,
+        candidate: &Candidate<'_>,
     ) -> std::result::Result<CandidateEvalResult, EvalDiag> {
         workspace::check_worktree_lock_paths(worktree, &candidate.config.lock_file)
             .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
@@ -266,11 +316,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let write_lock = |lock: &NfuLock| {
             lock.validate_paths(&candidate.target.name)
                 .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
+            let serialized = lock
+                .to_pretty_string()
+                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
             workspace::check_worktree_lock_paths(worktree, &candidate.config.lock_file)
-                .and_then(|()| {
-                    self.repo
-                        .write_file(&worktree_lock_path, &lock.to_pretty_string())
-                })
+                .and_then(|()| self.repo.write_file(&worktree_lock_path, &serialized))
                 .and_then(|()| worktree.ensure_tracked_in_worktree(&candidate.config.lock_file))
                 .map_err(|err| {
                     let kind = if err.is_interrupted() {
@@ -306,12 +356,12 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             ) {
                 Ok(base_policy) => base_policy,
                 Err(err) if err.aborts_resolution() => {
-                    return Err(baseline_discovery_error(err));
+                    return Err(baseline_discovery_error(&err));
                 }
                 Err(_) => policy.clone(),
             };
             discover_packages(self.nix, baseline.path(), candidate.target, &base_policy)
-                .map_err(baseline_discovery_error)
+                .map_err(|err| baseline_discovery_error(&err))
         };
         evaluate_candidate_in_worktree(&EvaluationContext {
             nix: self.nix,
@@ -350,19 +400,15 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         details: &str,
     ) -> String {
         let content = format!(
-            "Timestamp: {}\nAction: {}\nTarget: {}\nSummary: {}\n\n{}\n",
+            "Timestamp: {}\nAction: {action}\nTarget: {target}\nSummary: {headline}\n\n{details}\n",
             now_utc_iso8601(),
-            action,
-            target,
-            headline,
-            details,
         );
         match self.diagnostics.write(&content) {
             Ok(path) => format!(
-                "{}\nDiagnostic log preserved at: {}",
-                headline,
+                "{headline}\nDiagnostic log preserved at: {}",
                 path.display()
             ),
+            // Diagnostic persistence is best-effort; never mask the primary error headline.
             Err(_) => headline.to_string(),
         }
     }
@@ -382,7 +428,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         action: &str,
         target: &str,
         prefix: &str,
-        err: NixFailure,
+        err: &NixFailure,
     ) -> TransactionError {
         self.clear();
         if err.kind == NixFailureKind::Interrupted {
@@ -396,7 +442,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         )
     }
 
-    fn map_eval_diag(&self, action: &str, target: &str, diag: EvalDiag) -> TransactionError {
+    fn map_eval_diag(&self, action: &str, target: &str, diag: &EvalDiag) -> TransactionError {
         self.clear();
         if diag.kind == EvalFailureKind::Interrupted {
             return TransactionError::Interrupted;
@@ -405,9 +451,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     }
 }
 
-fn baseline_discovery_error(err: NixFailure) -> EvalDiag {
+fn baseline_discovery_error(err: &NixFailure) -> EvalDiag {
     EvalDiag::from_nix(
-        &err,
+        err,
         "network error discovering baseline packages",
         "baseline package discovery failed",
         EvalFailureKind::LocalModule,
@@ -431,24 +477,18 @@ fn append_empty_packages_warning(eval: &CandidateEvalResult, notes: &mut Vec<Str
 
 fn compute_input_diffs(old: &FlakeLock, new: &FlakeLock) -> Vec<InputDiff> {
     let mut names = BTreeSet::new();
-    for n in old.root_input_names() {
-        names.insert(n);
-    }
-    for n in new.root_input_names() {
-        names.insert(n);
-    }
+    names.extend(old.root_input_names());
+    names.extend(new.root_input_names());
     let mut diffs = Vec::new();
     for name in names {
         let old_rev = old
             .root_input_locked(&name)
             .ok()
-            .map(|l| l.short_rev().to_string())
-            .unwrap_or_else(|| "-".to_string());
+            .map_or_else(|| "-".to_string(), |l| l.short_rev().to_string());
         let new_rev = new
             .root_input_locked(&name)
             .ok()
-            .map(|l| l.short_rev().to_string())
-            .unwrap_or_else(|| "-".to_string());
+            .map_or_else(|| "-".to_string(), |l| l.short_rev().to_string());
         if old_rev != new_rev {
             diffs.push(InputDiff {
                 name,
@@ -461,7 +501,14 @@ fn compute_input_diffs(old: &FlakeLock, new: &FlakeLock) -> Vec<InputDiff> {
 }
 
 fn short_sha(sha: &str) -> &str {
-    &sha[..sha.len().min(8)]
+    if sha.len() <= 8 {
+        return sha;
+    }
+    let mut end = 8;
+    while end > 0 && !sha.is_char_boundary(end) {
+        end -= 1;
+    }
+    sha.get(..end).unwrap_or(sha)
 }
 
 pub(super) fn validate_update_inputs(inputs: &[String]) -> Result<()> {

@@ -1,10 +1,16 @@
 use std::str::FromStr;
 
+use crate::lockfile::{FlakeLock, NfuLock};
+
 use super::promote::write_lock_pair;
-use super::*;
+use super::workspace::GitWorkspacePort;
+use super::{
+    Result, RollbackMode, RollbackOptions, RollbackOutcomeMode, RollbackReport, TransactionDeps,
+    TransactionError, short_sha,
+};
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
-    pub(crate) fn rollback(&mut self, opts: &RollbackOptions) -> Result<RollbackReport> {
+    pub(crate) fn rollback(&self, opts: &RollbackOptions) -> Result<RollbackReport> {
         let repo = self.repo;
         let _run_lock = repo.acquire_run_lock()?;
         let config = self.load_config()?;
@@ -18,14 +24,15 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         let snapshot = repo.capture_snapshot(&config.lock_file)?;
         let baseline = latest_update_baseline(repo, &config.lock_file, &opts.mode)?;
-        let baseline_flake_raw = repo
-            .show_file_at(&baseline.rev, "flake.lock")?
-            .ok_or_else(|| {
-                TransactionError::Failure(format!("flake.lock not found at {}", baseline.rev))
-            })?;
-        let baseline_nfu_raw = repo
-            .show_file_at(&baseline.rev, &config.lock_file)?
-            .unwrap_or_else(|| NfuLock::empty().to_pretty_string());
+        let baseline_flake_raw =
+            repo.show_file_at(&baseline.rev, "flake.lock")?
+                .ok_or_else(|| {
+                    TransactionError::Failure(format!("flake.lock not found at {}", baseline.rev))
+                })?;
+        let baseline_nfu_raw = match repo.show_file_at(&baseline.rev, &config.lock_file)? {
+            Some(content) => content,
+            None => NfuLock::empty().to_pretty_string()?,
+        };
 
         let (next_flake, next_nfu): (Option<String>, Option<String>) = match &opts.mode {
             RollbackMode::All => (Some(baseline_flake_raw), Some(baseline_nfu_raw)),
@@ -35,16 +42,17 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     TransactionError::Failure(format!("{}:flake.lock: {e}", baseline.rev))
                 })?;
                 let restored = cur_lock.restore_input_from(&base_lock, input_name)?;
-                let restored_str = restored.to_pretty_string();
+                let restored_str = restored.to_pretty_string()?;
                 // If reverting the primary/secondary input or any input referenced by overrides,
-                // also restore nfu.lock for consistency.
+                // also restore nfu.lock for consistency. A corrupted current nfu.lock is treated
+                // conservatively as referencing the reverted input so rollback can recover it.
                 let cur_nfu_refs = match self.load_nfu_lock(&repo.root().join(&config.lock_file)) {
                     Ok(lock) => lock.references_input(input_name),
                     Err(_) => true,
                 };
+                // Baseline nfu.lock from an older commit may use an older/absent format; ignore parse errors here.
                 let base_nfu_refs = NfuLock::from_str(&baseline_nfu_raw)
-                    .map(|lock| lock.references_input(input_name))
-                    .unwrap_or(false);
+                    .is_ok_and(|lock| lock.references_input(input_name));
                 let affects_overrides = input_name == &config.inputs.primary
                     || config.inputs.secondary.as_deref() == Some(input_name.as_str())
                     || cur_nfu_refs
@@ -64,7 +72,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             next_nfu.as_deref(),
         )?;
 
-        let mut changed_paths: Vec<String> = Vec::new();
+        let mut changed_paths: Vec<String> = Vec::with_capacity(2);
         if outcome.flake_written {
             changed_paths.push("flake.lock".to_string());
         }
@@ -74,21 +82,21 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         if changed_paths.is_empty() {
             return Ok(RollbackReport {
-                mode: "noop".to_string(),
+                mode: RollbackOutcomeMode::Noop,
                 message: "No changes to revert.".to_string(),
             });
         }
 
         let (mode, message) = match baseline.source {
             BaselineSource::Uncommitted => (
-                "uncommitted".to_string(),
+                RollbackOutcomeMode::Uncommitted,
                 format!(
                     "Reverted uncommitted changes in {} from HEAD.",
                     changed_paths.join(", ")
                 ),
             ),
             BaselineSource::PreviousLock(commit) => (
-                "previous-lock".to_string(),
+                RollbackOutcomeMode::PreviousLock,
                 format!(
                     "Restored {} in working tree to state before commit {}; review with git diff and commit when ready.",
                     changed_paths.join(", "),

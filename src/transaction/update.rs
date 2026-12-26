@@ -1,9 +1,14 @@
 use std::str::FromStr;
 
+use crate::lockfile::FlakeLock;
 use crate::resolution::run_full_validation;
 
 use super::promote::{BaselineError, Promotion};
-use super::*;
+use super::workspace::{GitWorkspacePort, WorktreeHandle};
+use super::{
+    Candidate, Result, RunAction, RunReport, TransactionDeps, TransactionError, UpdateOptions,
+    compute_input_diffs, short_sha, validate_update_inputs,
+};
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn update(&mut self, opts: &UpdateOptions) -> Result<RunReport> {
@@ -63,13 +68,16 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         self.nix
             .flake_update(wt.path(), &opts.inputs)
             .map_err(|e| {
-                self.map_nix_failure("update", &target.name, "nix flake update failed", e)
+                self.map_nix_failure("update", &target.name, "nix flake update failed", &e)
             })?;
 
         let cand_flake_path = wt.path().join("flake.lock");
         let cand_flake_lock_bytes = self.read_required(&cand_flake_path)?;
-        let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes).map_err(|e| {
-            TransactionError::Failure(format!("{}: {e}", cand_flake_path.display()))
+        let cand_flake_lock = FlakeLock::from_str(&cand_flake_lock_bytes).map_err(|source| {
+            TransactionError::LockfileFile {
+                path: cand_flake_path,
+                source,
+            }
         })?;
         let input_diffs = compute_input_diffs(&old_flake_lock, &cand_flake_lock);
 
@@ -77,7 +85,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let eval = self
             .evaluate_candidate(
                 &wt,
-                Candidate {
+                &Candidate {
                     config: &config,
                     target,
                     flake_lock: &cand_flake_lock,
@@ -86,7 +94,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     verbose: opts.verbose,
                 },
             )
-            .map_err(|diag| self.map_eval_diag("update", &target.name, diag))?;
+            .map_err(|diag| self.map_eval_diag("update", &target.name, &diag))?;
 
         // Step 4: Full validation (nix flake check + full target build with --no-link).
         self.report_progress(format!("Running full validation for '{}'...", target.name));
@@ -97,7 +105,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             eval.policy.build_command.as_deref(),
             opts.verbose,
         )
-        .map_err(|e| self.map_nix_failure("update", &target.name, "full validation failed", e))?;
+        .map_err(|e| self.map_nix_failure("update", &target.name, "full validation failed", &e))?;
         self.clear();
 
         // Step 5: Verify base is intact (TOCTOU) and write candidate locks atomically.
@@ -111,7 +119,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             candidate_lock: &cand_flake_lock,
             eval: &eval,
             input_diffs,
-            action: "update",
+            action: RunAction::Update,
             notes,
         })
     }

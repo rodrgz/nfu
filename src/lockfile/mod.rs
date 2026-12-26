@@ -1,20 +1,20 @@
 //! Pure parsers and transitions for `flake.lock` and `nfu.lock`.
 
 #[derive(Debug, thiserror::Error)]
-pub enum LockfileError {
-    #[error("JSON parse/serialize error: {0}")]
+pub(crate) enum LockfileError {
+    #[error("failed to parse or serialize JSON: {0}")]
     Json(#[from] serde_json::Error),
 
     #[error("{0}")]
     Invalid(String),
 }
 
-pub type Result<T> = std::result::Result<T, LockfileError>;
+pub(crate) type Result<T> = std::result::Result<T, LockfileError>;
 
 mod flake_lock;
 mod nfu_lock;
 mod transitions;
 
-pub use flake_lock::{FlakeLock, LockedSource};
-pub use nfu_lock::{NfuLock, OverrideEntry, OverrideReason, OverrideSource};
-pub use transitions::{OverrideTransition, TransitionKind, diff_transitions};
+pub(crate) use flake_lock::{FlakeLock, LockedSource};
+pub(crate) use nfu_lock::{NfuLock, OverrideEntry, OverrideReason, OverrideSource};
+pub(crate) use transitions::{OverrideTransition, TransitionKind, diff_transitions};

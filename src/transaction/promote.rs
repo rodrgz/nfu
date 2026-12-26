@@ -1,13 +1,26 @@
-use crate::history::{PackageHistoryEntry, PackageSource};
-use crate::lockfile::{LockedSource, OverrideSource, diff_transitions};
-use crate::policy::ManagedPackage;
-use crate::resolution::run_full_validation;
+use std::collections::BTreeMap;
 
-use super::*;
+use crate::history::{ApprovedBuildRecord, PackageHistoryEntry, PackageSource};
+use crate::lockfile::{
+    FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideSource, diff_transitions,
+};
+use crate::policy::{ManagedPackage, RepoConfig, TargetConfig};
+use crate::resolution::{
+    CandidateEvalResult, NixFailure, NixFailureKind, discover_packages, resolve_effective_policy,
+    run_full_validation,
+};
+use crate::shared::signal::check_interrupted;
+use crate::shared::time::now_utc_iso8601;
+
+use super::workspace::{self, GitWorkspacePort, WorktreeHandle};
+use super::{
+    InputDiff, Result, RunAction, RunReport, TransactionDeps, TransactionError,
+    append_empty_packages_warning,
+};
 
 pub(super) struct LockPairOutcome {
-    pub flake_written: bool,
-    pub nfu_written: bool,
+    pub(super) flake_written: bool,
+    pub(super) nfu_written: bool,
 }
 
 pub(super) fn write_lock_pair<G: GitWorkspacePort>(
@@ -63,17 +76,17 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
 }
 
 pub(super) struct Promotion<'a, S> {
-    pub config: &'a RepoConfig,
-    pub target: &'a TargetConfig,
-    pub snapshot: &'a S,
-    pub old_nfu_lock: &'a NfuLock,
-    pub old_overrides: &'a BTreeMap<String, OverrideEntry>,
-    pub candidate_bytes: &'a str,
-    pub candidate_lock: &'a FlakeLock,
-    pub eval: &'a CandidateEvalResult,
-    pub input_diffs: Vec<InputDiff>,
-    pub action: &'a str,
-    pub notes: Vec<String>,
+    pub(super) config: &'a RepoConfig,
+    pub(super) target: &'a TargetConfig,
+    pub(super) snapshot: &'a S,
+    pub(super) old_nfu_lock: &'a NfuLock,
+    pub(super) old_overrides: &'a BTreeMap<String, OverrideEntry>,
+    pub(super) candidate_bytes: &'a str,
+    pub(super) candidate_lock: &'a FlakeLock,
+    pub(super) eval: &'a CandidateEvalResult,
+    pub(super) input_diffs: Vec<InputDiff>,
+    pub(super) action: RunAction,
+    pub(super) notes: Vec<String>,
 }
 
 pub(super) enum BaselineError {
@@ -103,7 +116,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let wt = self
             .prepare_working_tree_worktree(commit, &config.lock_file, false)
             .map_err(|err| match err {
-                TransactionError::Interrupted => BaselineError::Fatal(TransactionError::Interrupted),
+                TransactionError::Interrupted => {
+                    BaselineError::Fatal(TransactionError::Interrupted)
+                }
                 TransactionError::Workspace(git_err) if git_err.is_interrupted() => {
                     BaselineError::Fatal(TransactionError::Interrupted)
                 }
@@ -120,14 +135,14 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let primary_locked = flake_lock
             .root_input_locked(&policy.inputs.primary)
             .map_err(|err| BaselineError::Failed(err.to_string()))?;
-        let packages = if !policy.fallback.enable {
-            Vec::new()
-        } else {
+        let packages = if policy.fallback.enable {
             match discover_packages(self.nix, wt.path(), target, &policy) {
                 Ok(packages) => packages,
                 Err(err) if err.aborts_resolution() => return Err(BaselineError::nix(err)),
                 Err(_) => Vec::new(),
             }
+        } else {
+            Vec::new()
         };
 
         let overrides = nfu_lock.effective_overrides(&target.name);
@@ -199,7 +214,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 promotion.eval.selected_overrides.clone(),
             );
         }
-        let new_nfu_bytes = new_nfu_lock.to_pretty_string();
+        let new_nfu_bytes = new_nfu_lock.to_pretty_string()?;
         let nfu_lock_changed =
             should_write_nfu_lock && current_nfu_lock.as_deref() != Some(new_nfu_bytes.as_str());
 
@@ -241,7 +256,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
 
         Ok(RunReport {
-            action: promotion.action.to_string(),
+            action: promotion.action,
             target: promotion.target.name.clone(),
             input_diffs: promotion.input_diffs,
             transitions: diff_transitions(

@@ -11,28 +11,38 @@ use crate::transaction::workspace::{GitError, GitWorkspacePort};
 mod diagnostics;
 mod worktree;
 
-pub use diagnostics::DiagnosticLog;
-pub use worktree::WorktreeGuard;
+pub(crate) use diagnostics::DiagnosticLog;
+pub(crate) use worktree::WorktreeGuard;
 
+fn truncate_sha(sha: &str) -> &str {
+    if sha.len() <= 8 {
+        return sha;
+    }
+    let mut end = 8;
+    while end > 0 && !sha.is_char_boundary(end) {
+        end -= 1;
+    }
+    sha.get(..end).unwrap_or(sha)
+}
+
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BaseSnapshot {
+pub(crate) struct BaseSnapshot {
     head_sha: String,
     flake_lock_hash: Option<blake3::Hash>,
     nfu_lock_hash: Option<blake3::Hash>,
 }
 
 impl BaseSnapshot {
-    pub fn capture(repository: &GitCliAdapter, lock_file: &str) -> Result<Self, GitError> {
+    pub(crate) fn capture(repository: &GitCliAdapter, lock_file: &str) -> Result<Self, GitError> {
         Ok(Self {
             head_sha: repository.head_sha()?,
-            flake_lock_hash: fs_atomic::file_hash(&repository.root().join("flake.lock"))
-                .map_err(map_fs_error)?,
-            nfu_lock_hash: fs_atomic::file_hash(&repository.root().join(lock_file))
-                .map_err(map_fs_error)?,
+            flake_lock_hash: fs_atomic::file_hash(&repository.root().join("flake.lock"))?,
+            nfu_lock_hash: fs_atomic::file_hash(&repository.root().join(lock_file))?,
         })
     }
 
-    pub fn verify_intact(
+    pub(crate) fn verify_intact(
         &self,
         repository: &GitCliAdapter,
         lock_file: &str,
@@ -41,8 +51,8 @@ impl BaseSnapshot {
         if current.head_sha != self.head_sha {
             return Err(GitError::Message(format!(
                 "base repository HEAD changed concurrently ({} -> {}); aborting promotion to avoid overwriting changes",
-                &self.head_sha[..self.head_sha.len().min(8)],
-                &current.head_sha[..current.head_sha.len().min(8)]
+                truncate_sha(&self.head_sha),
+                truncate_sha(&current.head_sha)
             )));
         }
         if current.flake_lock_hash != self.flake_lock_hash {
@@ -58,20 +68,20 @@ impl BaseSnapshot {
         Ok(())
     }
 
-    pub fn head(&self) -> &str {
+    pub(crate) fn head(&self) -> &str {
         &self.head_sha
     }
 }
 
 /// Git CLI adapter for a repository containing a flake.
 #[derive(Debug, Clone)]
-pub struct GitCliAdapter {
+pub(crate) struct GitCliAdapter {
     root: PathBuf,
     git_common_dir: PathBuf,
 }
 
 impl GitCliAdapter {
-    pub fn discover() -> Result<Self, GitError> {
+    pub(crate) fn discover() -> Result<Self, GitError> {
         if let Ok(current) = env::current_dir()
             && let Ok(repository) = Self::from_dir(&current)
         {
@@ -88,7 +98,7 @@ impl GitCliAdapter {
         ))
     }
 
-    pub fn from_dir(directory: &Path) -> Result<Self, GitError> {
+    pub(crate) fn from_dir(directory: &Path) -> Result<Self, GitError> {
         let top = run_git_checked(directory, &["rev-parse", "--show-toplevel"])?;
         let root = PathBuf::from(top.trim());
         if !root.join("flake.nix").exists() {
@@ -110,15 +120,15 @@ impl GitCliAdapter {
         })
     }
 
-    pub fn git_common_dir(&self) -> &Path {
+    pub(crate) fn git_common_dir(&self) -> &Path {
         &self.git_common_dir
     }
 
-    pub fn run_git(&self, args: &[&str]) -> Result<CommandOutput, GitError> {
+    pub(crate) fn run_git(&self, args: &[&str]) -> Result<CommandOutput, GitError> {
         run_git(&self.root, args)
     }
 
-    pub fn run_git_checked(&self, args: &[&str]) -> Result<String, GitError> {
+    pub(crate) fn run_git_checked(&self, args: &[&str]) -> Result<String, GitError> {
         run_git_checked(&self.root, args)
     }
 
@@ -149,8 +159,7 @@ impl GitWorkspacePort for GitCliAdapter {
 
     fn has_commits(&self) -> bool {
         self.run_git(&["rev-parse", "--verify", "HEAD"])
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|output| output.status.success())
     }
 
     fn is_file_dirty(&self, relative_path: &str) -> Result<bool, GitError> {
@@ -191,7 +200,8 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 
     fn last_commit_touching(&self, paths: &[&str]) -> Result<Option<String>, GitError> {
-        let mut args = vec!["log", "-n", "1", "--format=%H", "--"];
+        let mut args = Vec::with_capacity(5 + paths.len());
+        args.extend(["log", "-n", "1", "--format=%H", "--"]);
         args.extend_from_slice(paths);
         let output = self.run_git_checked(&args)?;
         let sha = output.trim();
@@ -204,8 +214,7 @@ impl GitWorkspacePort for GitCliAdapter {
 
     fn rev_exists(&self, revision: &str) -> bool {
         self.run_git(&["rev-parse", "--verify", revision])
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|output| output.status.success())
     }
 
     fn create_worktree(&self, commit_ref: &str) -> Result<WorktreeGuard, GitError> {
@@ -213,11 +222,9 @@ impl GitWorkspacePort for GitCliAdapter {
         let temporary = tempfile::Builder::new()
             .prefix("nfu-worktree-")
             .tempdir()
-            .map_err(|error| {
-                map_fs_error(FsError::new("create temporary worktree directory", ".", error))
-            })?;
+            .map_err(|error| FsError::new("create temporary worktree directory", ".", error))?;
         let worktree_path = temporary.path().join("wt");
-        let path_string = worktree_path.to_string_lossy().to_string();
+        let path_string = worktree_path.to_string_lossy();
         let result =
             self.run_git_checked(&["worktree", "add", "--detach", &path_string, commit_ref]);
         if let Err(error) = result {
@@ -232,7 +239,7 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 
     fn acquire_run_lock(&self) -> Result<RunLock, GitError> {
-        RunLock::acquire(&self.git_common_dir).map_err(|err| GitError::RunLock(err.to_string()))
+        Ok(RunLock::acquire(&self.git_common_dir)?)
     }
 
     fn capture_snapshot(&self, lock_file: &str) -> Result<BaseSnapshot, GitError> {
@@ -252,13 +259,14 @@ impl GitWorkspacePort for GitCliAdapter {
         match fs::read_to_string(&resolved) {
             Ok(content) => Ok(Some(content)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(map_fs_error(FsError::new("read", resolved, error))),
+            Err(error) => Err(FsError::new("read", resolved, error).into()),
         }
     }
 
     fn write_file(&self, path: &Path, content: &str) -> Result<(), GitError> {
         let resolved = self.resolve_path(path);
-        fs_atomic::atomic_write_file(&resolved, content).map_err(map_fs_error)
+        fs_atomic::atomic_write_file(&resolved, content)?;
+        Ok(())
     }
 
     fn file_exists(&self, path: &Path) -> bool {
@@ -266,7 +274,8 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 
     fn check_safe_path(&self, relative_path: &Path) -> Result<(), GitError> {
-        fs_atomic::check_path(&self.root, relative_path).map_err(map_fs_error)
+        fs_atomic::check_path(&self.root, relative_path)?;
+        Ok(())
     }
 
     fn overlay_local_tracked_changes(
@@ -278,12 +287,12 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 }
 
-pub fn run_git(cwd: &Path, args: &[&str]) -> Result<CommandOutput, GitError> {
+pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<CommandOutput, GitError> {
     signal::check_interrupted().map_err(|_| GitError::Interrupted)?;
     run_command(cwd, "git", args, false).map_err(map_process_error)
 }
 
-pub fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
+pub(crate) fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
     let output = run_git(cwd, args)?;
     if !output.status.success() {
         return Err(command_failed(args, &output));
@@ -308,14 +317,10 @@ fn command_failed(args: &[&str], output: &CommandOutput) -> GitError {
     }
 }
 
-pub(super) fn map_fs_error(error: FsError) -> GitError {
-    GitError::Filesystem(error.to_string())
-}
-
 fn map_process_error(error: ProcessError) -> GitError {
     if matches!(error, ProcessError::Interrupted { .. }) {
         GitError::Interrupted
     } else {
-        GitError::Process(error.to_string())
+        GitError::Process(error)
     }
 }

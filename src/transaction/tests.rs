@@ -1,18 +1,26 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 
-use crate::history::{HistoryReadPort, LastKnownGood};
-use crate::lockfile::{LockedSource, OverrideSource};
-use crate::policy::{ManagedPackage, PackagesConfig};
-use crate::resolution::{
-    BuildProbePort, DryRunPlan, FlakeInspectorPort, PackageDiscoveryPort, ReleaseArchivePort,
+use crate::history::{
+    ApprovedBuildRecord, HistoryError, HistoryLedgerPort, HistoryReadPort, LastKnownGood,
 };
+use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
+use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
 use crate::resolution::tests::{FLAKE_LOCK, TestHistory, TestNix, TestObserver, config};
+use crate::resolution::{
+    BuildProbePort, CandidateEvalResult, DryRunPlan, EvalDiag, FlakeInspectorPort, NixFailure,
+    NixFailureKind, NixToolchainPort, PackageDiscoveryPort, ReleaseArchivePort,
+};
+use crate::shared::fs_atomic::FsError;
 
 use super::promote::Promotion;
-use super::workspace::{DiagnosticStorePort, GitError};
-use super::*;
+use super::workspace::{DiagnosticStorePort, GitError, GitWorkspacePort, WorktreeHandle};
+use super::{
+    PlanOptions, Result, RetryOptions, RollbackMode, RollbackOptions, RollbackOutcomeMode,
+    RollbackReport, RunAction, RunReport, TransactionDeps, TransactionError, UpdateOptions,
+    validate_update_inputs,
+};
 
 const TEST_DRV: &str = "/nix/store/11111111111111111111111111111111-firefox.drv";
 
@@ -444,7 +452,7 @@ impl DiagnosticStorePort for MemoryDiagnostics {
             .map(|_| PathBuf::from("/git/nfu/last-failure.log"))
     }
 
-    fn write(&self, content: &str) -> std::result::Result<PathBuf, String> {
+    fn write(&self, content: &str) -> std::result::Result<PathBuf, FsError> {
         *self.content.borrow_mut() = Some(content.to_owned());
         Ok(PathBuf::from("/git/nfu/last-failure.log"))
     }
@@ -483,7 +491,7 @@ fn workspace(snapshot_intact: bool, fail_nfu_write: bool) -> MemoryWorkspace {
 }
 
 fn rollback_workspace(fail_nfu_write: bool, fail_flake_restore: bool) -> MemoryWorkspace {
-    let base_nfu = NfuLock::empty().to_pretty_string();
+    let base_nfu = NfuLock::empty().to_pretty_string().unwrap();
     MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
             ("/base/nfu.toml".to_string(), CONFIG_TOML.to_string()),
@@ -497,8 +505,14 @@ fn rollback_workspace(fail_nfu_write: bool, fail_flake_restore: bool) -> MemoryW
         last_lock_commit: Some("head2222".to_string()),
         has_parent: true,
         commit_files: BTreeMap::from([
-            (("HEAD".to_string(), "flake.lock".to_string()), FLAKE_LOCK.to_string()),
-            (("head2222^".to_string(), "flake.lock".to_string()), base_flake()),
+            (
+                ("HEAD".to_string(), "flake.lock".to_string()),
+                FLAKE_LOCK.to_string(),
+            ),
+            (
+                ("head2222^".to_string(), "flake.lock".to_string()),
+                base_flake(),
+            ),
             (("head2222^".to_string(), "nfu.lock".to_string()), base_nfu),
         ]),
         ..Default::default()
@@ -506,7 +520,7 @@ fn rollback_workspace(fail_nfu_write: bool, fail_flake_restore: bool) -> MemoryW
 }
 
 fn run_workspace(head: &str, flake_lock: &str) -> MemoryWorkspace {
-    let empty_nfu = NfuLock::empty().to_pretty_string();
+    let empty_nfu = NfuLock::empty().to_pretty_string().unwrap();
     MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
             ("/base/nfu.toml".to_string(), CONFIG_TOML.to_string()),
@@ -544,10 +558,8 @@ fn seeded_history(target: &str) -> MemoryHistory {
 fn run_rollback(repo: &MemoryWorkspace, mode: RollbackMode) -> Result<RollbackReport> {
     let mut history = MemoryHistory::default();
     let diagnostics = MemoryDiagnostics::default();
-    deps(repo, &TestNix::default(), &mut history, &diagnostics).rollback(&RollbackOptions {
-        mode,
-        target: None,
-    })
+    deps(repo, &TestNix::default(), &mut history, &diagnostics)
+        .rollback(&RollbackOptions { mode, target: None })
 }
 
 fn promote(repo: &MemoryWorkspace, candidate_bytes: &str) -> Result<RunReport> {
@@ -580,7 +592,7 @@ fn promote_with_history(
         candidate_lock: &candidate,
         eval: &eval,
         input_diffs: Vec::new(),
-        action: "update",
+        action: RunAction::Update,
         notes: Vec::new(),
     })
 }
@@ -642,7 +654,7 @@ fn history_failure_propagates_without_clearing_diagnostics() {
             candidate_lock: &candidate,
             eval: &eval,
             input_diffs: Vec::new(),
-            action: "update",
+            action: RunAction::Update,
             notes: Vec::new(),
         })
         .unwrap_err();
@@ -698,11 +710,7 @@ fn update_persists_baseline_history_and_resolves_last_known_good_without_committ
     let nix = MockNix {
         files: Some(&repo.files),
         updated_flake_lock: Some(FLAKE_LOCK.to_string()),
-        dry_runs: queue([
-            cache_miss(),
-            cache_miss(),
-            Ok(DryRunPlan::default()),
-        ]),
+        dry_runs: queue([cache_miss(), cache_miss(), Ok(DryRunPlan::default())]),
         ..Default::default()
     };
     let mut history = MemoryHistory::default();
@@ -871,12 +879,13 @@ fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_
   "version": 1
 }
 "#;
-    let config_no_secondary = CONFIG_TOML.replace("secondary = \"nixpkgs-stable\"", "secondary = \"\"");
+    let config_no_secondary =
+        CONFIG_TOML.replace("secondary = \"nixpkgs-stable\"", "secondary = \"\"");
     let repo = MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
             ("/base/nfu.toml".to_string(), config_no_secondary),
             ("/base/flake.lock".to_string(), FLAKE_LOCK.to_string()),
-            ("/base/nfu.lock".to_string(), NfuLock::empty().to_pretty_string()),
+            ("/base/nfu.lock".to_string(), NfuLock::empty().to_pretty_string().unwrap()),
         ])),
         snapshot_intact: true,
         head: "head2222".to_string(),
@@ -901,7 +910,7 @@ fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_
         ..Default::default()
     };
     let report = run_rollback(&repo, RollbackMode::Input("nixpkgs-stable".to_string())).unwrap();
-    assert_eq!(report.mode, "previous-lock");
+    assert_eq!(report.mode, RollbackOutcomeMode::PreviousLock);
     assert_eq!(repo.files.borrow()["/base/nfu.lock"], base_nfu);
 }
 
@@ -934,7 +943,7 @@ fn successful_promotion_clears_stale_diagnostic_log() {
             candidate_lock: &candidate,
             eval: &eval,
             input_diffs: Vec::new(),
-            action: "retry",
+            action: RunAction::Retry,
             notes: Vec::new(),
         })
         .unwrap();
