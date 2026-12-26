@@ -1,15 +1,16 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Formats the current time in UTC (`YYYY-MM-DDTHH:MM:SSZ`).
-pub fn now_utc_iso8601() -> String {
+pub(crate) fn now_utc_iso8601() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        });
     format_unix_utc(seconds)
 }
 
-pub fn format_unix_utc(unix_seconds: i64) -> String {
+pub(crate) fn format_unix_utc(unix_seconds: i64) -> String {
     let days = unix_seconds.div_euclid(86_400);
     let remainder = unix_seconds.rem_euclid(86_400);
     let hour = remainder / 3_600;
@@ -20,17 +21,15 @@ pub fn format_unix_utc(unix_seconds: i64) -> String {
 }
 
 // Howard Hinnant's civil-from-days algorithm for the Gregorian calendar.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let shifted = days + 719_468;
-    let era = if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146_096
-    } / 146_097;
-    let day_of_era = (shifted - era * 146_097) as u64;
+const fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days.saturating_add(719_468);
+    let era = shifted.div_euclid(146_097);
+    // `rem_euclid(146_097)` is mathematically in `0..146_097`, which fits in `u32`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let day_of_era = shifted.rem_euclid(146_097) as u32;
     let year_of_era =
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era as i64 + era * 400;
+    let year = (year_of_era as i64).saturating_add(era.saturating_mul(400));
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_part = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month_part + 2) / 5 + 1;
@@ -39,8 +38,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     } else {
         month_part - 9
     };
-    let year = year + i64::from(month <= 2);
-    (year, month as u32, day as u32)
+    let year = year.saturating_add(if month <= 2 { 1 } else { 0 });
+    (year, month, day)
 }
 
 #[cfg(test)]
@@ -52,5 +51,27 @@ mod tests {
         assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_utc(1_798_156_800), "2026-12-25T00:00:00Z");
         assert_eq!(format_unix_utc(-1), "1969-12-31T23:59:59Z");
+        assert_eq!(format_unix_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn civil_from_days_invariants_hold_across_wide_and_extreme_ranges() {
+        let mut prev = None;
+        // Sweep 1,000 years around the Unix epoch day-by-day for monotonicity and range invariants.
+        for days in -200_000..=200_000 {
+            let (year, month, day) = civil_from_days(days);
+            assert!((1..=12).contains(&month), "invalid month for {days}");
+            assert!((1..=31).contains(&day), "invalid day for {days}");
+            if let Some(previous) = prev {
+                assert!((year, month, day) > previous, "non-monotonic at day {days}");
+            }
+            prev = Some((year, month, day));
+        }
+
+        // Extreme i64 values must never panic or overflow.
+        for extreme in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX] {
+            let formatted = format_unix_utc(extreme);
+            assert!(formatted.ends_with('Z'));
+        }
     }
 }

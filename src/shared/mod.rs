@@ -1,8 +1,8 @@
 //! Runtime utilities shared by the core and adapters.
 
-pub mod fs_atomic;
-pub mod observer;
-pub mod process;
-pub mod run_lock;
-pub mod signal;
-pub mod time;
+pub(crate) mod fs_atomic;
+pub(crate) mod observer;
+pub(crate) mod process;
+pub(crate) mod run_lock;
+pub(crate) mod signal;
+pub(crate) mod time;

@@ -67,9 +67,11 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|error| FsError::new("create directory", parent, error))?;
 
-    let target_permissions = fs::metadata(dest)
-        .ok()
-        .map(|metadata| metadata.permissions());
+    let target_permissions = match fs::metadata(dest) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(FsError::new("inspect existing destination", dest, error)),
+    };
 
     let mut temporary = tempfile::Builder::new()
         .prefix(".nfu.tmp.")
@@ -83,15 +85,11 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
         .sync_all()
         .map_err(|error| FsError::new("sync temporary file", temporary.path(), error))?;
 
-    let permissions = target_permissions.or_else(default_new_file_permissions);
-    if let Some(permissions) = permissions {
-        temporary
-            .as_file()
-            .set_permissions(permissions)
-            .map_err(|error| {
-                FsError::new("set temporary file permissions", temporary.path(), error)
-            })?;
-    }
+    let permissions = target_permissions.unwrap_or_else(default_new_file_permissions);
+    temporary
+        .as_file()
+        .set_permissions(permissions)
+        .map_err(|error| FsError::new("set temporary file permissions", temporary.path(), error))?;
 
     temporary
         .persist(dest)
@@ -99,19 +97,13 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
     Ok(())
 }
 
-#[cfg(unix)]
-fn default_new_file_permissions() -> Option<fs::Permissions> {
+fn default_new_file_permissions() -> fs::Permissions {
     use std::os::unix::fs::PermissionsExt;
     let umask = read_process_umask().unwrap_or(0o022);
-    Some(fs::Permissions::from_mode(0o666 & !umask))
+    fs::Permissions::from_mode(0o666 & !umask)
 }
 
-#[cfg(not(unix))]
-fn default_new_file_permissions() -> Option<fs::Permissions> {
-    None
-}
-
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn read_process_umask() -> Option<u32> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
@@ -119,6 +111,13 @@ fn read_process_umask() -> Option<u32> {
             return u32::from_str_radix(raw.trim(), 8).ok();
         }
     }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn read_process_umask() -> Option<u32> {
+    // Non-Linux Unix targets (e.g. Darwin) do not expose `/proc/self/status`;
+    // fall back to the conventional `0o022` umask without mutating process-global state.
     None
 }
 

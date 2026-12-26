@@ -14,7 +14,8 @@ pub(crate) enum RunLockError {
 }
 
 /// Holds the exclusive lock for one nfu run.
-pub struct RunLock {
+#[must_use = "dropping RunLock immediately releases the exclusive run lock"]
+pub(crate) struct RunLock {
     _file: File,
 }
 
@@ -35,9 +36,11 @@ impl RunLock {
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
             Err(TryLockError::WouldBlock) => Err(RunLockError::AlreadyHeld { path }),
-            Err(TryLockError::Error(error)) => {
-                Err(RunLockError::Fs(FsError::new("acquire run lock", &path, error)))
-            }
+            Err(TryLockError::Error(error)) => Err(RunLockError::Fs(FsError::new(
+                "acquire run lock",
+                &path,
+                error,
+            ))),
         }
     }
 }

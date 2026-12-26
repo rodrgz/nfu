@@ -10,13 +10,14 @@ static SIGNAL_HANDLERS_INSTALLED: Once = Once::new();
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[error("operation interrupted by signal")]
-pub struct Interrupted;
+pub(crate) struct Interrupted;
 
 /// Installs handlers for `SIGINT` and `SIGTERM`.
-pub fn install_signal_handlers() {
+pub(crate) fn install_signal_handlers() {
     SIGNAL_HANDLERS_INSTALLED.call_once(|| {
         // The first signal allows cleanup. A second exits immediately with
-        // the conventional status for that signal.
+        // the conventional status for that signal. Registration errors are
+        // best-effort: failing to hook a signal should not abort startup.
         let _ = flag::register_conditional_shutdown(SIGINT, 130, Arc::clone(&INTERRUPTED));
         let _ = flag::register_conditional_shutdown(SIGTERM, 143, Arc::clone(&INTERRUPTED));
         let _ = flag::register(SIGINT, Arc::clone(&INTERRUPTED));
@@ -24,11 +25,13 @@ pub fn install_signal_handlers() {
     });
 }
 
-pub fn is_interrupted() -> bool {
-    INTERRUPTED.load(Ordering::SeqCst)
+pub(crate) fn is_interrupted() -> bool {
+    // Independent sticky flag written by `signal_hook::flag` with Relaxed;
+    // no auxiliary shared state is synchronized through it.
+    INTERRUPTED.load(Ordering::Relaxed)
 }
 
-pub fn check_interrupted() -> Result<(), Interrupted> {
+pub(crate) fn check_interrupted() -> Result<(), Interrupted> {
     if is_interrupted() {
         Err(Interrupted)
     } else {

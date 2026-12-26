@@ -12,7 +12,7 @@ use super::signal;
 
 /// Controls how a subprocess forwards its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputMode {
+pub(crate) enum OutputMode {
     /// Captures stdout and stderr.
     Captured,
     /// Inherits stdout and stderr.
@@ -22,24 +22,24 @@ pub enum OutputMode {
 }
 
 #[derive(Debug)]
-pub struct CommandOutput {
-    pub status: ExitStatus,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+pub(crate) struct CommandOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 impl CommandOutput {
-    pub fn stdout_lossy(&self) -> String {
+    pub(crate) fn stdout_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
 
-    pub fn stderr_lossy(&self) -> String {
+    pub(crate) fn stderr_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
 }
 
 #[derive(Debug, Error)]
-pub enum ProcessError {
+pub(crate) enum ProcessError {
     #[error("failed to start '{program}': {source}")]
     Spawn {
         program: String,
@@ -73,7 +73,7 @@ fn interrupted(program: &str) -> ProcessError {
 
 /// Runs a signal-aware command. Streaming inherits the terminal or tees
 /// redirected output so it remains available for diagnostics.
-pub fn run_command(
+pub(crate) fn run_command(
     cwd: &Path,
     program: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -90,7 +90,7 @@ pub fn run_command(
 }
 
 /// Runs a command with the specified output mode.
-pub fn run_command_with_mode(
+pub(crate) fn run_command_with_mode(
     cwd: &Path,
     program: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -123,6 +123,7 @@ pub fn run_command_with_mode(
                 Ok(readers) => Some(readers),
                 Err(error) => {
                     terminate_child(&mut child, private_process_group);
+                    // Best-effort reap after spawn-reader failure; primary error is returned below.
                     let _ = child.wait();
                     return Err(error);
                 }
@@ -136,7 +137,8 @@ pub fn run_command_with_mode(
         Some((stdout_reader, stderr_reader)) => {
             // A descendant can hold a pipe open after the direct child exits.
             // `child` was already reaped by `wait_for_exit`, so do not signal
-            // its PID/PGID again on interruption.
+            // its PID/PGID again on interruption; intentionally detach the
+            // reader threads rather than blocking shutdown indefinitely.
             while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
                 if signal::is_interrupted() {
                     return Err(interrupted(program));
@@ -236,10 +238,13 @@ fn read_stream<R: Read>(
         if count == 0 {
             break;
         }
-        captured.extend_from_slice(&chunk[..count]);
+        let Some(bytes) = chunk.get(..count) else {
+            break;
+        };
+        captured.extend_from_slice(bytes);
         if tee {
             // Continue capturing even if the downstream consumer closes its pipe.
-            tee = kind.write_and_flush(&chunk[..count]).is_ok();
+            tee = kind.write_and_flush(bytes).is_ok();
         }
     }
     Ok(captured)
@@ -264,6 +269,7 @@ fn wait_for_exit(
         // with a fast child must still unwind as an interruption.
         if signal::is_interrupted() {
             terminate_child(child, private_process_group);
+            // Best-effort reap during signal unwind; interruption error takes precedence.
             let _ = child.wait();
             return Err(interrupted(program));
         }
@@ -279,6 +285,7 @@ fn wait_for_exit(
             }
             Err(source) => {
                 terminate_child(child, private_process_group);
+                // Best-effort reap after try_wait error; original I/O error is returned.
                 let _ = child.wait();
                 return Err(io_err(program, source));
             }
@@ -302,10 +309,18 @@ fn terminate_child(child: &mut Child, private_process_group: bool) {
     {
         // The negative PID targets the private process group. The
         // individual kill below covers a process that left the group.
+        //
+        // SAFETY: `child` was spawned with `process_group(0)` and has not been
+        // reaped yet, so `pid` identifies its own process group. Checking
+        // `pid > 1` guarantees `-pid` never targets PID 0 (caller's group) or
+        // -1 (all processes). `libc::kill` takes plain integers and has no
+        // Rust memory-safety preconditions.
         unsafe {
+            // Best-effort group termination; child may already have exited.
             let _ = libc::kill(-pid, libc::SIGKILL);
         }
     }
+    // Best-effort fallback kill; ESRCH if the process already exited is harmless.
     let _ = child.kill();
 }
 
@@ -396,9 +411,8 @@ mod tests {
                 i=$((i + 1))
             done
         "#;
-        let output =
-            run_command_with_mode(temp.path(), "sh", ["-c", script], OutputMode::Captured)
-                .expect("command output");
+        let output = run_command_with_mode(temp.path(), "sh", ["-c", script], OutputMode::Captured)
+            .expect("command output");
 
         let expected_len = 140 * 1024;
         assert!(output.status.success());
