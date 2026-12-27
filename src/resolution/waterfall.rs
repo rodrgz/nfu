@@ -1,8 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::history::HistoryReadPort;
-use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry, OverrideReason, OverrideSource};
+use crate::lockfile::{
+    FlakeLock, NfuLock, OverrideEntry, OverrideReason, OverrideSource, RemovalEvidence,
+};
 use crate::policy::{EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig};
 use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::check_interrupted;
@@ -18,8 +20,21 @@ use super::{
 pub(crate) struct CandidateEvalResult {
     pub(crate) policy: EffectivePolicy,
     pub(crate) packages: Vec<ManagedPackage>,
+    pub(crate) verified_primary_packages: BTreeSet<String>,
     pub(crate) selected_overrides: BTreeMap<String, OverrideEntry>,
     pub(crate) planned_local_builds: Vec<String>,
+}
+
+impl CandidateEvalResult {
+    pub(crate) fn removal_evidence(&self) -> RemovalEvidence<'_> {
+        if self.policy.fallback.enable {
+            RemovalEvidence::Evaluated {
+                verified_primary_packages: &self.verified_primary_packages,
+            }
+        } else {
+            RemovalEvidence::FallbackDisabled
+        }
+    }
 }
 
 pub(crate) struct EvaluationContext<'a> {
@@ -62,6 +77,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         return Ok(CandidateEvalResult {
             policy,
             packages: Vec::new(),
+            verified_primary_packages: BTreeSet::new(),
             selected_overrides: BTreeMap::new(),
             planned_local_builds: Vec::new(),
         });
@@ -72,6 +88,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         return Ok(CandidateEvalResult {
             policy,
             packages,
+            verified_primary_packages: BTreeSet::new(),
             selected_overrides: BTreeMap::new(),
             planned_local_builds: Vec::new(),
         });
@@ -81,6 +98,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
     let candidate_primary_rev = context
         .candidate_flake_lock
         .root_input_rev(&policy.inputs.primary);
+    let mut verified_primary_packages: BTreeSet<String> = BTreeSet::new();
     let mut selected_overrides: BTreeMap<String, OverrideEntry> = BTreeMap::new();
     let mut planned_local_builds: Vec<String> = Vec::new();
     let probe = ProbeContext {
@@ -104,7 +122,12 @@ pub(crate) fn evaluate_candidate_in_worktree(
 
     for pkg in &packages {
         check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Interrupted))?;
-        resolver.resolve_package(pkg, &mut selected_overrides, &mut planned_local_builds)?;
+        resolver.resolve_package(
+            pkg,
+            &mut verified_primary_packages,
+            &mut selected_overrides,
+            &mut planned_local_builds,
+        )?;
     }
 
     // Write final minimal overrides into the worktree nfu.lock before Step 4 full validation.
@@ -125,6 +148,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
     Ok(CandidateEvalResult {
         policy,
         packages,
+        verified_primary_packages,
         selected_overrides,
         planned_local_builds,
     })
@@ -348,6 +372,7 @@ impl PackageResolver<'_> {
     fn resolve_package(
         &self,
         pkg: &ManagedPackage,
+        verified_primary_packages: &mut BTreeSet<String>,
         selected_overrides: &mut BTreeMap<String, OverrideEntry>,
         planned_local_builds: &mut Vec<String>,
     ) -> Result<(), EvalDiag> {
@@ -370,6 +395,7 @@ impl PackageResolver<'_> {
                     context.target.name, pkg.attr
                 )));
             }
+            verified_primary_packages.insert(pkg.attr.clone());
             return Ok(());
         }
 
@@ -401,6 +427,7 @@ impl PackageResolver<'_> {
                     &pkg.attr,
                     &outcome,
                     None,
+                    verified_primary_packages,
                     selected_overrides,
                     planned_local_builds,
                 );
@@ -425,6 +452,7 @@ impl PackageResolver<'_> {
             primary_reason,
             primary_detail,
             failure_log,
+            verified_primary_packages,
             selected_overrides,
             planned_local_builds,
         )
@@ -438,6 +466,7 @@ impl PackageResolver<'_> {
         primary_reason: OverrideReason,
         primary_detail: String,
         mut failure_log: String,
+        verified_primary_packages: &mut BTreeSet<String>,
         selected_overrides: &mut BTreeMap<String, OverrideEntry>,
         planned_local_builds: &mut Vec<String>,
     ) -> Result<(), EvalDiag> {
@@ -497,6 +526,7 @@ impl PackageResolver<'_> {
                             &pkg.attr,
                             &outcome,
                             probe_entry,
+                            verified_primary_packages,
                             selected_overrides,
                             planned_local_builds,
                         );
@@ -671,6 +701,7 @@ fn record_selected_package(
     pkg_attr: &str,
     outcome: &ProbeOutcome,
     override_entry: Option<OverrideEntry>,
+    verified_primary_packages: &mut BTreeSet<String>,
     selected_overrides: &mut BTreeMap<String, OverrideEntry>,
     planned_local_builds: &mut Vec<String>,
 ) {
@@ -681,8 +712,13 @@ fn record_selected_package(
     {
         planned_local_builds.push(pkg_attr.to_string());
     }
-    if let Some(entry) = override_entry {
-        selected_overrides.insert(pkg_attr.to_string(), entry);
+    match override_entry {
+        Some(entry) => {
+            selected_overrides.insert(pkg_attr.to_string(), entry);
+        }
+        None => {
+            verified_primary_packages.insert(pkg_attr.to_string());
+        }
     }
 }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::history::{ApprovedBuildRecord, HistoryCommitError, PackageHistoryEntry, PackageSource};
 use crate::lockfile::{
-    FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideSource, diff_transitions,
+    FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideSource, diff_transitions_with_evidence,
 };
 use crate::policy::{ManagedPackage, RepoConfig, TargetConfig};
 use crate::resolution::{
@@ -17,6 +17,53 @@ use super::{
     InputDiff, Result, RunAction, RunReport, TransactionDeps, TransactionError,
     append_empty_packages_warning,
 };
+
+pub(super) struct CandidateLockPairInput<'a> {
+    pub(super) current_flake: &'a str,
+    pub(super) candidate_flake: &'a str,
+    pub(super) current_nfu_bytes: Option<&'a str>,
+    pub(super) old_nfu_lock: &'a NfuLock,
+    pub(super) old_overrides: &'a BTreeMap<String, OverrideEntry>,
+    pub(super) selected_overrides: &'a BTreeMap<String, OverrideEntry>,
+    pub(super) target_name: &'a str,
+    pub(super) multi_target: bool,
+}
+
+pub(super) struct CandidateLockPairPlan {
+    pub(super) flake_lock_changed: bool,
+    pub(super) nfu_lock_changed: bool,
+    pub(super) new_nfu_bytes: String,
+}
+
+pub(super) fn plan_candidate_lock_pair(
+    input: CandidateLockPairInput<'_>,
+) -> Result<CandidateLockPairPlan> {
+    let flake_lock_changed = input.current_flake != input.candidate_flake;
+    let overrides_changed =
+        !NfuLock::semantic_overrides_eq(input.old_overrides, input.selected_overrides);
+    let should_write_nfu_lock = flake_lock_changed
+        || overrides_changed
+        || input.current_nfu_bytes.is_none()
+        || (input.multi_target && !input.old_nfu_lock.global_overrides().is_empty());
+
+    let mut new_nfu_lock = input.old_nfu_lock.clone();
+    if should_write_nfu_lock {
+        new_nfu_lock.set_overrides_for_target(
+            input.target_name,
+            input.multi_target,
+            input.selected_overrides.clone(),
+        );
+    }
+    let new_nfu_bytes = new_nfu_lock.to_pretty_string()?;
+    let nfu_lock_changed =
+        should_write_nfu_lock && input.current_nfu_bytes != Some(new_nfu_bytes.as_str());
+
+    Ok(CandidateLockPairPlan {
+        flake_lock_changed,
+        nfu_lock_changed,
+        new_nfu_bytes,
+    })
+}
 
 pub(super) struct LockPairOutcome {
     pub(super) flake_written: bool,
@@ -210,30 +257,21 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         workspace::check_repo_lock_paths(repo, &promotion.config.lock_file)?;
         let flake_path = repo.root().join("flake.lock");
         let current_flake = self.read_required(&flake_path)?;
-        let flake_lock_changed = current_flake != promotion.candidate_bytes;
-        let overrides_changed = !NfuLock::semantic_overrides_eq(
-            promotion.old_overrides,
-            &promotion.eval.selected_overrides,
-        );
-
         let nfu_lock_path = repo.root().join(&promotion.config.lock_file);
         let current_nfu_lock = repo.read_file(&nfu_lock_path)?;
-        let mut new_nfu_lock = promotion.old_nfu_lock.clone();
-        let should_write_nfu_lock = flake_lock_changed
-            || overrides_changed
-            || current_nfu_lock.is_none()
-            || (promotion.config.is_multi_target()
-                && !promotion.old_nfu_lock.global_overrides().is_empty());
-        if should_write_nfu_lock {
-            new_nfu_lock.set_overrides_for_target(
-                &promotion.target.name,
-                promotion.config.is_multi_target(),
-                promotion.eval.selected_overrides.clone(),
-            );
-        }
-        let new_nfu_bytes = new_nfu_lock.to_pretty_string()?;
-        let nfu_lock_changed =
-            should_write_nfu_lock && current_nfu_lock.as_deref() != Some(new_nfu_bytes.as_str());
+        let pair_plan = plan_candidate_lock_pair(CandidateLockPairInput {
+            current_flake: &current_flake,
+            candidate_flake: promotion.candidate_bytes,
+            current_nfu_bytes: current_nfu_lock.as_deref(),
+            old_nfu_lock: promotion.old_nfu_lock,
+            old_overrides: promotion.old_overrides,
+            selected_overrides: &promotion.eval.selected_overrides,
+            target_name: &promotion.target.name,
+            multi_target: promotion.config.is_multi_target(),
+        })?;
+        let flake_lock_changed = pair_plan.flake_lock_changed;
+        let nfu_lock_changed = pair_plan.nfu_lock_changed;
+        let new_nfu_bytes = pair_plan.new_nfu_bytes;
 
         let primary_locked = promotion
             .candidate_lock
@@ -325,9 +363,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             action: promotion.action,
             target: promotion.target.name.clone(),
             input_diffs: promotion.input_diffs,
-            transitions: diff_transitions(
+            transitions: diff_transitions_with_evidence(
                 promotion.old_overrides,
                 &promotion.eval.selected_overrides,
+                promotion.eval.removal_evidence(),
             ),
             active_overrides: promotion.eval.selected_overrides.clone(),
             flake_lock_changed,

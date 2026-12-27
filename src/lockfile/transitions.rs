@@ -34,10 +34,30 @@ pub(crate) struct OverrideTransition {
     pub(crate) reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalEvidence<'a> {
+    #[cfg(test)]
+    Unspecified,
+    FallbackDisabled,
+    Evaluated {
+        verified_primary_packages: &'a BTreeSet<String>,
+    },
+}
+
+#[cfg(test)]
 #[must_use]
 pub(crate) fn diff_transitions(
     old: &BTreeMap<String, OverrideEntry>,
     new: &BTreeMap<String, OverrideEntry>,
+) -> Vec<OverrideTransition> {
+    diff_transitions_with_evidence(old, new, RemovalEvidence::Unspecified)
+}
+
+#[must_use]
+pub(crate) fn diff_transitions_with_evidence(
+    old: &BTreeMap<String, OverrideEntry>,
+    new: &BTreeMap<String, OverrideEntry>,
+    evidence: RemovalEvidence<'_>,
 ) -> Vec<OverrideTransition> {
     let mut packages: BTreeSet<&str> = BTreeSet::new();
     packages.extend(old.keys().map(String::as_str));
@@ -57,13 +77,29 @@ pub(crate) fn diff_transitions(
                     entry.detail.clone()
                 },
             }),
-            (Some(entry), None) => output.push(OverrideTransition {
-                package: package.to_owned(),
-                kind: TransitionKind::Removed,
-                from: entry.source.display_label().into_owned(),
-                to: "primary".to_string(),
-                reason: "primary package passes validation again".to_string(),
-            }),
+            (Some(entry), None) => {
+                let reason = match evidence {
+                    #[cfg(test)]
+                    RemovalEvidence::Unspecified => "override removed",
+                    RemovalEvidence::FallbackDisabled => "override removed (fallback disabled)",
+                    RemovalEvidence::Evaluated {
+                        verified_primary_packages,
+                    } => {
+                        if verified_primary_packages.contains(package) {
+                            "primary package passes validation again"
+                        } else {
+                            "override removed (not in managed package list)"
+                        }
+                    }
+                };
+                output.push(OverrideTransition {
+                    package: package.to_owned(),
+                    kind: TransitionKind::Removed,
+                    from: entry.source.display_label().into_owned(),
+                    to: "primary".to_string(),
+                    reason: reason.to_string(),
+                });
+            }
             (Some(old_entry), Some(new_entry)) => {
                 let kind = if old_entry.source == new_entry.source {
                     TransitionKind::Kept
@@ -200,10 +236,7 @@ mod tests {
         assert_eq!(transitions[4].kind, TransitionKind::Removed);
         assert_eq!(transitions[4].from, "nixpkgs-stable");
         assert_eq!(transitions[4].to, "primary");
-        assert_eq!(
-            transitions[4].reason,
-            "primary package passes validation again"
-        );
+        assert_eq!(transitions[4].reason, "override removed");
 
         assert_eq!(transitions[5].package, "switched");
         assert_eq!(transitions[5].kind, TransitionKind::Switched);
@@ -215,5 +248,60 @@ mod tests {
     #[test]
     fn diff_transitions_empty_maps_returns_empty() {
         assert!(diff_transitions(&BTreeMap::new(), &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn diff_transitions_with_evidence_reports_accurate_removal_reasons() {
+        let old = BTreeMap::from([(
+            "editor".to_string(),
+            entry(
+                OverrideSource::Input {
+                    input: "nixpkgs-stable".to_string(),
+                },
+                OverrideReason::CacheMiss,
+                "",
+            ),
+        )]);
+        let new = BTreeMap::new();
+
+        // 1. Evaluated + verified on primary -> primary package passes validation again.
+        let verified = BTreeSet::from(["editor".to_string()]);
+        let t_verified = diff_transitions_with_evidence(
+            &old,
+            &new,
+            RemovalEvidence::Evaluated {
+                verified_primary_packages: &verified,
+            },
+        );
+        assert_eq!(t_verified.len(), 1);
+        assert_eq!(t_verified[0].kind, TransitionKind::Removed);
+        assert_eq!(t_verified[0].to, "primary");
+        assert_eq!(
+            t_verified[0].reason,
+            "primary package passes validation again"
+        );
+
+        // 2. Evaluated + absent from verified_primary_packages -> not in managed package list.
+        let empty_verified = BTreeSet::new();
+        let t_unmanaged = diff_transitions_with_evidence(
+            &old,
+            &new,
+            RemovalEvidence::Evaluated {
+                verified_primary_packages: &empty_verified,
+            },
+        );
+        assert_eq!(
+            t_unmanaged[0].reason,
+            "override removed (not in managed package list)"
+        );
+
+        // 3. FallbackDisabled -> fallback disabled.
+        let t_disabled =
+            diff_transitions_with_evidence(&old, &new, RemovalEvidence::FallbackDisabled);
+        assert_eq!(t_disabled[0].reason, "override removed (fallback disabled)");
+
+        // 4. Plain diff_transitions (Unspecified) -> generic override removed.
+        let t_plain = diff_transitions(&old, &new);
+        assert_eq!(t_plain[0].reason, "override removed");
     }
 }

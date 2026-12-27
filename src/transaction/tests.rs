@@ -648,6 +648,7 @@ fn promote_with_history(
     let eval = CandidateEvalResult {
         policy: config.fallback_policy(),
         packages: Vec::new(),
+        verified_primary_packages: std::collections::BTreeSet::new(),
         selected_overrides: BTreeMap::new(),
         planned_local_builds: Vec::new(),
     };
@@ -707,6 +708,7 @@ fn history_failure_propagates_without_clearing_diagnostics() {
     let eval = CandidateEvalResult {
         policy: config.fallback_policy(),
         packages: Vec::new(),
+        verified_primary_packages: std::collections::BTreeSet::new(),
         selected_overrides: BTreeMap::new(),
         planned_local_builds: Vec::new(),
     };
@@ -997,6 +999,7 @@ fn successful_promotion_clears_stale_diagnostic_log() {
     let eval = CandidateEvalResult {
         policy: config.fallback_policy(),
         packages: Vec::new(),
+        verified_primary_packages: std::collections::BTreeSet::new(),
         selected_overrides: BTreeMap::new(),
         planned_local_builds: Vec::new(),
     };
@@ -1181,6 +1184,7 @@ fn prepare_append_failure_aborts_before_writing_locks() {
     let eval = CandidateEvalResult {
         policy: cfg.fallback_policy(),
         packages: Vec::new(),
+        verified_primary_packages: std::collections::BTreeSet::new(),
         selected_overrides: BTreeMap::new(),
         planned_local_builds: Vec::new(),
     };
@@ -1214,6 +1218,7 @@ fn commit_append_failure_after_lock_write_distinguishes_write_and_fsync() {
     let eval = CandidateEvalResult {
         policy: cfg.fallback_policy(),
         packages: Vec::new(),
+        verified_primary_packages: std::collections::BTreeSet::new(),
         selected_overrides: BTreeMap::new(),
         planned_local_builds: Vec::new(),
     };
@@ -1345,4 +1350,148 @@ fn commit_append_failure_after_lock_write_distinguishes_write_and_fsync() {
     assert!(msg_sync.contains("fsync failed"), "{msg_sync}");
     assert!(msg_sync.contains("durability is unconfirmed"), "{msg_sync}");
     assert!(msg_sync.contains("nfu status"), "{msg_sync}");
+}
+
+#[test]
+fn plan_and_update_predict_identical_lock_changes() {
+    use crate::lockfile::{OverrideEntry, OverrideReason};
+
+    // 1. Absent nfu.lock + fallback.enable = false + unchanged flake.lock -> both true, plan keeps nfu.lock absent.
+    let disabled_toml =
+        CONFIG_TOML.replace("[fallback]\nenable = true", "[fallback]\nenable = false");
+    let repo_absent = run_workspace("base1111", &base_flake());
+    repo_absent.files.borrow_mut().remove("/base/nfu.lock");
+    repo_absent
+        .files
+        .borrow_mut()
+        .insert("/base/nfu.toml".to_string(), disabled_toml);
+    let nix = MockNix {
+        files: Some(&repo_absent.files),
+        updated_flake_lock: Some(base_flake()),
+        ..Default::default()
+    };
+    let mut history = seeded_history("lambda");
+    let diagnostics = MemoryDiagnostics::default();
+    let plan_report = deps(&repo_absent, &nix, &mut history, &diagnostics)
+        .plan(&PlanOptions {
+            target: None,
+            inputs: vec!["nixpkgs".to_string()],
+            verbose: false,
+        })
+        .unwrap();
+    assert!(!plan_report.flake_lock_changed);
+    assert!(plan_report.nfu_lock_changed);
+    assert!(!repo_absent.files.borrow().contains_key("/base/nfu.lock"));
+
+    let update_report = deps(&repo_absent, &nix, &mut history, &diagnostics)
+        .update(&UpdateOptions {
+            target: None,
+            inputs: vec!["nixpkgs".to_string()],
+            verbose: false,
+        })
+        .unwrap();
+    assert_eq!(
+        plan_report.flake_lock_changed,
+        update_report.flake_lock_changed
+    );
+    assert_eq!(plan_report.nfu_lock_changed, update_report.nfu_lock_changed);
+    assert!(repo_absent.files.borrow().contains_key("/base/nfu.lock"));
+
+    // 2. Existing valid empty nfu.lock + unchanged flake.lock -> both false.
+    let repo_present = run_workspace("base1111", &base_flake());
+    let nix_present = MockNix {
+        files: Some(&repo_present.files),
+        updated_flake_lock: Some(base_flake()),
+        ..Default::default()
+    };
+    let plan_same = deps(&repo_present, &nix_present, &mut history, &diagnostics)
+        .plan(&PlanOptions {
+            target: None,
+            inputs: Vec::new(),
+            verbose: false,
+        })
+        .unwrap();
+    let upd_same = deps(&repo_present, &nix_present, &mut history, &diagnostics)
+        .update(&UpdateOptions {
+            target: None,
+            inputs: Vec::new(),
+            verbose: false,
+        })
+        .unwrap();
+    assert!(!plan_same.flake_lock_changed);
+    assert!(!plan_same.nfu_lock_changed);
+    assert_eq!(plan_same.nfu_lock_changed, upd_same.nfu_lock_changed);
+
+    // 3. Multi-target with legacy global override in nfu.lock and identical selected overrides -> both true.
+    let multi_toml = format!(
+        "{CONFIG_TOML}\n[targets.server]\ntype = \"nixos\"\nattr = \"nixosConfigurations.server\"\nchecks = false\n"
+    );
+    let legacy_global = NfuLock::new(
+        1,
+        BTreeMap::from([(
+            "firefox".to_string(),
+            OverrideEntry {
+                source: OverrideSource::Input {
+                    input: "nixpkgs-stable".to_string(),
+                },
+                reason: OverrideReason::CacheMiss,
+                detail: String::new(),
+                candidate_nixpkgs_rev: None,
+            },
+        )]),
+        BTreeMap::new(),
+    )
+    .unwrap()
+    .to_pretty_string()
+    .unwrap();
+    let repo_multi = MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([
+            ("/base/nfu.toml".to_string(), multi_toml),
+            ("/base/flake.lock".to_string(), base_flake()),
+            ("/base/nfu.lock".to_string(), legacy_global.clone()),
+        ])),
+        snapshot_intact: true,
+        head: "base1111".to_string(),
+        ..Default::default()
+    };
+    let nix_multi = MockNix {
+        files: Some(&repo_multi.files),
+        updated_flake_lock: Some(base_flake()),
+        dry_runs: queue([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ]),
+        ..Default::default()
+    };
+    let plan_multi = deps(&repo_multi, &nix_multi, &mut history, &diagnostics)
+        .plan(&PlanOptions {
+            target: Some("lambda".to_string()),
+            inputs: Vec::new(),
+            verbose: false,
+        })
+        .unwrap();
+    assert!(!plan_multi.flake_lock_changed);
+    assert!(plan_multi.nfu_lock_changed);
+    assert_eq!(repo_multi.files.borrow()["/base/nfu.lock"], legacy_global);
+
+    let upd_multi = deps(&repo_multi, &nix_multi, &mut history, &diagnostics)
+        .update(&UpdateOptions {
+            target: Some("lambda".to_string()),
+            inputs: Vec::new(),
+            verbose: false,
+        })
+        .unwrap();
+    assert_eq!(plan_multi.flake_lock_changed, upd_multi.flake_lock_changed);
+    assert_eq!(plan_multi.nfu_lock_changed, upd_multi.nfu_lock_changed);
+    let rewritten: NfuLock = repo_multi.files.borrow()["/base/nfu.lock"].parse().unwrap();
+    assert!(rewritten.global_overrides().is_empty());
+    assert!(
+        rewritten
+            .effective_overrides("lambda")
+            .contains_key("firefox")
+    );
 }

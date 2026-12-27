@@ -17,4 +17,6 @@ mod transitions;
 
 pub(crate) use flake_lock::{FlakeLock, LockedSource};
 pub(crate) use nfu_lock::{NfuLock, OverrideEntry, OverrideReason, OverrideSource};
-pub(crate) use transitions::{OverrideTransition, TransitionKind, diff_transitions};
+pub(crate) use transitions::{
+    OverrideTransition, RemovalEvidence, TransitionKind, diff_transitions_with_evidence,
+};

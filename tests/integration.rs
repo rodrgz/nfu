@@ -2848,3 +2848,185 @@ include = ["qutebrowser"]
         String::from_utf8_lossy(&out_syntax.stderr)
     );
 }
+
+#[test]
+fn plan_and_update_agree_on_nfu_lock_changed_when_lock_absent_or_migrating() {
+    // 1. Absent nfu.lock + fallback.enable = false + unchanged flake.lock -> plan and update agree (`nfuLockChanged = true`).
+    let h = TestHarness::new("plan-update-absent-lock");
+    // Seed history so initial bootstrap doesn't mask update behavior.
+    assert!(h.run_nfu(&["retry"]).status.success());
+
+    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
+    h.git(&["rm", "nfu.lock"]);
+    let cfg_path = h.repo_dir.join("nfu.toml");
+    let orig_cfg = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(
+        &cfg_path,
+        orig_cfg.replace("[fallback]\nenable = true", "[fallback]\nenable = false"),
+    )
+    .unwrap();
+    h.git(&[
+        "commit",
+        "-am",
+        "chore: remove nfu.lock and disable fallback",
+    ]);
+
+    let plan_out = h.run_nfu(&["plan", "--input", "nixpkgs", "--json"]);
+    assert!(
+        plan_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan_json: serde_json::Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(plan_json["flakeLockChanged"], false);
+    assert_eq!(plan_json["nfuLockChanged"], true);
+    assert!(!h.repo_dir.join("nfu.lock").exists());
+
+    let upd_out = h.run_nfu(&["update", "--input", "nixpkgs", "--json"]);
+    assert!(
+        upd_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&upd_out.stderr)
+    );
+    let upd_json: serde_json::Value = serde_json::from_slice(&upd_out.stdout).unwrap();
+    assert_eq!(upd_json["flakeLockChanged"], plan_json["flakeLockChanged"]);
+    assert_eq!(upd_json["nfuLockChanged"], plan_json["nfuLockChanged"]);
+    assert!(h.repo_dir.join("nfu.lock").exists());
+
+    // 2. Existing valid empty nfu.lock + unchanged flake.lock -> both report false.
+    let plan2 = h.run_nfu(&["plan", "--input", "nixpkgs", "--json"]);
+    assert!(plan2.status.success());
+    let plan2_json: serde_json::Value = serde_json::from_slice(&plan2.stdout).unwrap();
+    let upd2 = h.run_nfu(&["update", "--input", "nixpkgs", "--json"]);
+    assert!(upd2.status.success());
+    let upd2_json: serde_json::Value = serde_json::from_slice(&upd2.stdout).unwrap();
+    assert_eq!(plan2_json["flakeLockChanged"], false);
+    assert_eq!(plan2_json["nfuLockChanged"], false);
+    assert_eq!(plan2_json["nfuLockChanged"], upd2_json["nfuLockChanged"]);
+
+    // 3. Multi-target config with legacy global override in nfu.lock and identical effective overrides -> both report true.
+    let global_override_lock = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"source\": \"input\",\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\"\n    }\n  },\n  \"version\": 1\n}\n";
+    fs::write(h.repo_dir.join("nfu.lock"), global_override_lock).unwrap();
+    fs::write(
+        &cfg_path,
+        format!(
+            "{}\n[targets.server]\ntype = \"nixos\"\nattr = \"nixosConfigurations.server\"\nchecks = false\n",
+            orig_cfg.replace(
+                "[fallback]\nenable = true",
+                "[fallback]\nenable = true\norder = [\"primary\", \"secondary\"]",
+            )
+        ),
+    )
+    .unwrap();
+    h.git(&["add", "nfu.toml", "nfu.lock"]);
+    h.git(&[
+        "commit",
+        "-m",
+        "chore: multi-target with legacy global override",
+    ]);
+    h.set_state("rule-rev-init:primary", "cache-miss");
+
+    let plan_multi = h.run_nfu(&["plan", "--target", "lambda", "--json"]);
+    assert!(
+        plan_multi.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan_multi.stderr)
+    );
+    let plan_multi_json: serde_json::Value = serde_json::from_slice(&plan_multi.stdout).unwrap();
+    assert_eq!(plan_multi_json["flakeLockChanged"], false);
+    assert_eq!(plan_multi_json["nfuLockChanged"], true);
+    assert_eq!(h.read_nfu_lock(), global_override_lock);
+
+    let upd_multi = h.run_nfu(&["update", "--target", "lambda", "--json"]);
+    assert!(
+        upd_multi.status.success(),
+        "{}",
+        String::from_utf8_lossy(&upd_multi.stderr)
+    );
+    let upd_multi_json: serde_json::Value = serde_json::from_slice(&upd_multi.stdout).unwrap();
+    assert_eq!(
+        upd_multi_json["flakeLockChanged"],
+        plan_multi_json["flakeLockChanged"]
+    );
+    assert_eq!(
+        upd_multi_json["nfuLockChanged"],
+        plan_multi_json["nfuLockChanged"]
+    );
+    let migrated: serde_json::Value = serde_json::from_str(&h.read_nfu_lock()).unwrap();
+    assert!(
+        migrated["overrides"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+    );
+    assert_eq!(
+        migrated["targets"]["lambda"]["overrides"]["qutebrowser"]["input"],
+        "nixpkgs-stable"
+    );
+}
+
+#[test]
+fn retry_reports_accurate_removed_override_reasons() {
+    let h = TestHarness::new("removed-override-reasons");
+    let cfg_path = h.repo_dir.join("nfu.toml");
+    let orig_cfg = fs::read_to_string(&cfg_path).unwrap();
+    let seeded_lock = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"source\": \"input\",\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\"\n    }\n  },\n  \"version\": 1\n}\n";
+
+    // 1. fallback.enable = false -> "override removed (fallback disabled)"
+    fs::write(h.repo_dir.join("nfu.lock"), seeded_lock).unwrap();
+    fs::write(
+        &cfg_path,
+        orig_cfg.replace("[fallback]\nenable = true", "[fallback]\nenable = false"),
+    )
+    .unwrap();
+    let out_disabled = h.run_nfu(&["retry", "--json"]);
+    assert!(
+        out_disabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_disabled.stderr)
+    );
+    let json_disabled: serde_json::Value = serde_json::from_slice(&out_disabled.stdout).unwrap();
+    assert_eq!(json_disabled["transitions"][0]["kind"], "removed");
+    assert_eq!(json_disabled["transitions"][0]["to"], "primary");
+    assert_eq!(
+        json_disabled["transitions"][0]["reason"],
+        "override removed (fallback disabled)"
+    );
+
+    // 2. Removed from packages.include -> "override removed (not in managed package list)"
+    fs::write(h.repo_dir.join("nfu.lock"), seeded_lock).unwrap();
+    fs::write(
+        &cfg_path,
+        orig_cfg.replace("include = [\"qutebrowser\"]", "include = []"),
+    )
+    .unwrap();
+    let out_unmanaged = h.run_nfu(&["retry", "--json"]);
+    assert!(
+        out_unmanaged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_unmanaged.stderr)
+    );
+    let json_unmanaged: serde_json::Value = serde_json::from_slice(&out_unmanaged.stdout).unwrap();
+    assert_eq!(json_unmanaged["transitions"][0]["kind"], "removed");
+    assert_eq!(json_unmanaged["transitions"][0]["to"], "primary");
+    assert_eq!(
+        json_unmanaged["transitions"][0]["reason"],
+        "override removed (not in managed package list)"
+    );
+
+    // 3. Managed package passes primary probe -> "primary package passes validation again"
+    fs::write(h.repo_dir.join("nfu.lock"), seeded_lock).unwrap();
+    fs::write(&cfg_path, &orig_cfg).unwrap();
+    let out_recovered = h.run_nfu(&["retry", "--json"]);
+    assert!(
+        out_recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_recovered.stderr)
+    );
+    let json_recovered: serde_json::Value = serde_json::from_slice(&out_recovered.stdout).unwrap();
+    assert_eq!(json_recovered["transitions"][0]["kind"], "removed");
+    assert_eq!(json_recovered["transitions"][0]["to"], "primary");
+    assert_eq!(
+        json_recovered["transitions"][0]["reason"],
+        "primary package passes validation again"
+    );
+}
