@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -15,8 +15,6 @@ use super::signal;
 pub(crate) enum OutputMode {
     /// Captures stdout and stderr.
     Captured,
-    /// Inherits stdout and stderr.
-    Inherit,
     /// Captures stdout and stderr while forwarding them live.
     Tee,
 }
@@ -71,20 +69,17 @@ fn interrupted(program: &str) -> ProcessError {
     }
 }
 
-/// Runs a signal-aware command. Streaming inherits the terminal or tees
-/// redirected output so it remains available for diagnostics.
+/// Runs a signal-aware command, always capturing stdout and stderr even when streaming.
 pub(crate) fn run_command(
     cwd: &Path,
     program: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     stream_output: bool,
 ) -> Result<CommandOutput, ProcessError> {
-    let mode = if !stream_output {
-        OutputMode::Captured
-    } else if io::stderr().is_terminal() {
-        OutputMode::Inherit
-    } else {
+    let mode = if stream_output {
         OutputMode::Tee
+    } else {
+        OutputMode::Captured
     };
     run_command_with_mode(cwd, program, args, mode)
 }
@@ -100,58 +95,42 @@ pub(crate) fn run_command_with_mode(
         return Err(interrupted(program));
     }
     let mut command = Command::new(program);
-    command.current_dir(cwd).args(args);
-    match mode {
-        OutputMode::Captured | OutputMode::Tee => {
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        }
-        OutputMode::Inherit => {
-            command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-        }
-    }
-    let private_process_group = !matches!(mode, OutputMode::Inherit);
-    configure_process_group(&mut command, private_process_group);
+    command
+        .current_dir(cwd)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.process_group(0);
 
     let mut child = command.spawn().map_err(|source| ProcessError::Spawn {
         program: program.to_owned(),
         source,
     })?;
 
-    let readers = match mode {
-        OutputMode::Captured | OutputMode::Tee => {
-            match spawn_readers(&mut child, mode == OutputMode::Tee, program) {
-                Ok(readers) => Some(readers),
-                Err(error) => {
-                    terminate_child(&mut child, private_process_group);
-                    // Best-effort reap after spawn-reader failure; primary error is returned below.
-                    let _ = child.wait();
-                    return Err(error);
-                }
+    let (stdout_reader, stderr_reader) =
+        match spawn_readers(&mut child, mode == OutputMode::Tee, program) {
+            Ok(readers) => readers,
+            Err(error) => {
+                terminate_child(&mut child);
+                // Best-effort reap after spawn-reader failure; primary error is returned below.
+                let _ = child.wait();
+                return Err(error);
             }
-        }
-        OutputMode::Inherit => None,
-    };
+        };
 
-    let status = wait_for_exit(&mut child, program, private_process_group)?;
-    let (stdout, stderr) = match readers {
-        Some((stdout_reader, stderr_reader)) => {
-            // A descendant can hold a pipe open after the direct child exits.
-            // `child` was already reaped by `wait_for_exit`, so do not signal
-            // its PID/PGID again on interruption; intentionally detach the
-            // reader threads rather than blocking shutdown indefinitely.
-            while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
-                if signal::is_interrupted() {
-                    return Err(interrupted(program));
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            (
-                join_reader(stdout_reader, program)?,
-                join_reader(stderr_reader, program)?,
-            )
+    let status = wait_for_exit(&mut child, program)?;
+    // A descendant can hold a pipe open after the direct child exits.
+    // `child` was already reaped by `wait_for_exit`, so do not signal
+    // its PID/PGID again on interruption; intentionally detach the
+    // reader threads rather than blocking shutdown indefinitely.
+    while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
+        if signal::is_interrupted() {
+            return Err(interrupted(program));
         }
-        None => (Vec::new(), Vec::new()),
-    };
+        thread::sleep(Duration::from_millis(25));
+    }
+    let stdout = join_reader(stdout_reader, program)?;
+    let stderr = join_reader(stderr_reader, program)?;
 
     Ok(CommandOutput {
         status,
@@ -184,7 +163,7 @@ impl StreamKind {
     }
 }
 
-fn write_and_flush(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+fn write_and_flush(output: &mut (impl Write + ?Sized), bytes: &[u8]) -> io::Result<()> {
     output.write_all(bytes)?;
     output.flush()
 }
@@ -221,10 +200,25 @@ fn spawn_reader<R: Read + Send + 'static>(
         .map_err(|source| io_err(program, source))
 }
 
-fn read_stream<R: Read>(
+fn read_stream<R: Read>(reader: R, tee: bool, kind: StreamKind) -> Result<Vec<u8>, io::Error> {
+    struct StreamSink(StreamKind);
+    impl Write for StreamSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write_and_flush(buf)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = StreamSink(kind);
+    let tee_sink: Option<&mut dyn Write> = if tee { Some(&mut sink) } else { None };
+    read_stream_with(reader, tee_sink)
+}
+
+fn read_stream_with<R: Read>(
     mut reader: R,
-    mut tee: bool,
-    kind: StreamKind,
+    mut tee_sink: Option<&mut dyn Write>,
 ) -> Result<Vec<u8>, io::Error> {
     let mut captured = Vec::new();
     let mut chunk = [0_u8; 8 * 1024];
@@ -242,9 +236,11 @@ fn read_stream<R: Read>(
             break;
         };
         captured.extend_from_slice(bytes);
-        if tee {
+        if let Some(sink) = tee_sink.as_deref_mut()
+            && write_and_flush(sink, bytes).is_err()
+        {
             // Continue capturing even if the downstream consumer closes its pipe.
-            tee = kind.write_and_flush(bytes).is_ok();
+            tee_sink = None;
         }
     }
     Ok(captured)
@@ -259,16 +255,12 @@ fn join_reader(reader: Reader, program: &str) -> Result<Vec<u8>, ProcessError> {
     }
 }
 
-fn wait_for_exit(
-    child: &mut Child,
-    program: &str,
-    private_process_group: bool,
-) -> Result<ExitStatus, ProcessError> {
+fn wait_for_exit(child: &mut Child, program: &str) -> Result<ExitStatus, ProcessError> {
     loop {
         // Check the sticky flag before observing exit status. A signal racing
         // with a fast child must still unwind as an interruption.
         if signal::is_interrupted() {
-            terminate_child(child, private_process_group);
+            terminate_child(child);
             // Best-effort reap during signal unwind; interruption error takes precedence.
             let _ = child.wait();
             return Err(interrupted(program));
@@ -284,7 +276,7 @@ fn wait_for_exit(
                 thread::sleep(Duration::from_millis(25));
             }
             Err(source) => {
-                terminate_child(child, private_process_group);
+                terminate_child(child);
                 // Best-effort reap after try_wait error; original I/O error is returned.
                 let _ = child.wait();
                 return Err(io_err(program, source));
@@ -293,18 +285,8 @@ fn wait_for_exit(
     }
 }
 
-fn configure_process_group(command: &mut Command, private_process_group: bool) {
-    if private_process_group {
-        // A private group lets captured/tee commands clean descendants. An
-        // inherited TTY intentionally keeps the foreground group unchanged so
-        // interactive tools retain their native terminal behavior.
-        command.process_group(0);
-    }
-}
-
-fn terminate_child(child: &mut Child, private_process_group: bool) {
-    if private_process_group
-        && let Ok(pid) = libc::pid_t::try_from(child.id())
+fn terminate_child(child: &mut Child) {
+    if let Ok(pid) = libc::pid_t::try_from(child.id())
         && pid > 1
     {
         // The negative PID targets the private process group. The
@@ -420,5 +402,48 @@ mod tests {
         assert_eq!(output.stderr.len(), expected_len);
         assert!(output.stdout.iter().all(|&b| b == b'o'));
         assert!(output.stderr.iter().all(|&b| b == b'e'));
+    }
+
+    #[test]
+    fn tee_drains_large_interleaved_streams_without_deadlock() {
+        let script = r#"
+            o='oooo'; o="$o$o$o$o"; o="$o$o$o$o"; o="$o$o$o$o"; o="$o$o$o$o"
+            e='eeee'; e="$e$e$e$e"; e="$e$e$e$e"; e="$e$e$e$e"; e="$e$e$e$e"
+            i=0
+            while [ "$i" -lt 140 ]; do
+                printf '%s' "$o"
+                printf '%s' "$e" >&2
+                i=$((i + 1))
+            done
+        "#;
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let stdout_pipe = child.stdout.take().expect("stdout pipe");
+        let stderr_pipe = child.stderr.take().expect("stderr pipe");
+
+        let out_handle = thread::spawn(move || {
+            let mut teed = Vec::new();
+            let captured = read_stream_with(stdout_pipe, Some(&mut teed))?;
+            Ok::<_, io::Error>((captured, teed))
+        });
+        let err_handle = thread::spawn(move || {
+            let mut teed = Vec::new();
+            let captured = read_stream_with(stderr_pipe, Some(&mut teed))?;
+            Ok::<_, io::Error>((captured, teed))
+        });
+
+        let status = child.wait().expect("wait child");
+        assert!(status.success());
+        let (cap_out, teed_out) = out_handle.join().unwrap().unwrap();
+        let (cap_err, teed_err) = err_handle.join().unwrap().unwrap();
+        let expected_len = 140 * 1024;
+        assert_eq!(cap_out.len(), expected_len);
+        assert_eq!(teed_out, cap_out);
+        assert_eq!(cap_err.len(), expected_len);
+        assert_eq!(teed_err, cap_err);
     }
 }

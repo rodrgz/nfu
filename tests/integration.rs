@@ -1,9 +1,11 @@
 //! Integration tests for the `nfu` CLI.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2362,4 +2364,264 @@ fn retry_validates_secondary_base_drv_path_even_with_separate_check_attr() {
     assert_eq!(record["packages"]["editor"]["source"], "input");
     assert!(record["packages"]["editor"]["locked"].is_object());
     assert!(record["packages"]["editor"].get("version").is_none());
+}
+
+fn open_pty_pair() -> (File, OwnedFd) {
+    // SAFETY: `posix_openpt`, `grantpt`, `unlockpt`, `ptsname`, and `open` are
+    // standard POSIX PTY calls; we check every return code before wrapping the
+    // resulting raw file descriptors in RAII `File` / `OwnedFd` handles.
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "posix_openpt failed");
+        let master_file = File::from_raw_fd(master);
+        assert_eq!(libc::grantpt(master_file.as_raw_fd()), 0, "grantpt failed");
+        assert_eq!(
+            libc::unlockpt(master_file.as_raw_fd()),
+            0,
+            "unlockpt failed"
+        );
+        let name_ptr = libc::ptsname(master_file.as_raw_fd());
+        assert!(!name_ptr.is_null(), "ptsname returned null");
+        let slave = libc::open(name_ptr, libc::O_RDWR | libc::O_NOCTTY);
+        assert!(slave >= 0, "open slave PTY failed");
+        assert_eq!(libc::isatty(slave), 1, "slave fd must be a tty");
+        (master_file, OwnedFd::from_raw_fd(slave))
+    }
+}
+
+fn spawn_with_pty(mut command: Command) -> (std::process::Child, thread::JoinHandle<Vec<u8>>) {
+    let (mut master, slave) = open_pty_pair();
+    let slave_in = slave.try_clone().unwrap();
+    let slave_out = slave.try_clone().unwrap();
+    command
+        .stdin(Stdio::from(slave_in))
+        .stdout(Stdio::from(slave_out))
+        .stderr(Stdio::from(slave));
+    let child = command.spawn().expect("spawn in PTY");
+    drop(command);
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => panic!("PTY master read error: {err}"),
+            }
+        }
+        buf
+    });
+    (child, reader)
+}
+
+fn run_in_pty(command: Command) -> (ExitStatus, Vec<u8>) {
+    let (mut child, reader) = spawn_with_pty(command);
+    let status = child.wait().expect("wait PTY child");
+    let output = reader.join().expect("join PTY reader");
+    (status, output)
+}
+
+#[test]
+fn verbose_retry_classifies_warnings_and_errors_identically_on_pipe_and_pty() {
+    for (label, script, expected_class, expected_snippet) in [
+        (
+            "warning-exit-0",
+            "echo 'warning: unable to download from simulated cache' >&2\nexit 0\n",
+            "Classification: NetworkInconclusive",
+            "warning: unable to download from simulated cache",
+        ),
+        (
+            "error-exit-1",
+            "echo 'error: builder failed' >&2\nexit 1\n",
+            "Classification: EvalOrBuildFailure",
+            "error: builder failed",
+        ),
+    ] {
+        let h = TestHarness::new(&format!("tee-{label}"));
+        let builder = h.bin_dir.join("custom-build");
+        fs::write(&builder, format!("#!/bin/sh\n{script}")).unwrap();
+        fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let toml_path = h.repo_dir.join("nfu.toml");
+        let toml = fs::read_to_string(&toml_path).unwrap();
+        fs::write(
+            &toml_path,
+            format!(
+                "build_command = [\"{}\", \"{{target}}\"]\n{toml}",
+                builder.display()
+            ),
+        )
+        .unwrap();
+        let locked_override = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
+        fs::write(h.repo_dir.join("nfu.lock"), locked_override).unwrap();
+        h.git(&[
+            "commit",
+            "-am",
+            "chore: configure custom build command and active override",
+        ]);
+
+        // 1. Pipe execution
+        let pipe_out = h.run_nfu(&["retry", "-v"]);
+        assert_eq!(pipe_out.status.code(), Some(1), "pipe {label}");
+        assert_eq!(h.read_nfu_lock(), locked_override, "pipe {label} lock");
+        let pipe_log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
+        assert!(
+            pipe_log.contains(expected_class),
+            "pipe {label}: {pipe_log}"
+        );
+        assert!(
+            pipe_log.contains(expected_snippet),
+            "pipe {label}: {pipe_log}"
+        );
+
+        // 2. Interactive PTY execution (`stderr.is_terminal() == true`)
+        fs::remove_file(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
+        let (pty_status, pty_bytes) = run_in_pty(h.nfu_command(&["retry", "-v"]));
+        assert_eq!(pty_status.code(), Some(1), "pty {label}");
+        assert_eq!(h.read_nfu_lock(), locked_override, "pty {label} lock");
+        let pty_log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
+        assert!(pty_log.contains(expected_class), "pty {label}: {pty_log}");
+        assert!(pty_log.contains(expected_snippet), "pty {label}: {pty_log}");
+        let pty_text = String::from_utf8_lossy(&pty_bytes);
+        assert!(
+            pty_text.contains(expected_snippet),
+            "pty stream {label}: {pty_text}"
+        );
+    }
+}
+
+#[test]
+fn verbose_tee_interrupt_cleans_descendants_and_worktree_on_pipe_and_pty() {
+    for use_pty in [false, true] {
+        for signal in ["-INT", "-TERM"] {
+            let h = TestHarness::new(&format!("tee-int-{use_pty}-{signal}"));
+            let marker = h.state_dir.join("descendant-marker");
+            let builder = h.bin_dir.join("slow-build");
+            fs::write(
+                &builder,
+                format!(
+                    "#!/bin/sh\nsleep 60 &\ndesc=$!\nprintf '%s\\n%s\\n' \"$desc\" \"$PWD\" > \"{}\"\nwait\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let toml_path = h.repo_dir.join("nfu.toml");
+            let toml = fs::read_to_string(&toml_path).unwrap();
+            fs::write(
+                &toml_path,
+                format!(
+                    "build_command = [\"{}\", \"{{target}}\"]\n{toml}",
+                    builder.display()
+                ),
+            )
+            .unwrap();
+            h.git(&["commit", "-am", "chore: configure slow build command"]);
+            let pre_nfu = h.read_nfu_lock();
+
+            let (mut child, pty_reader) = if use_pty {
+                let (c, r) = spawn_with_pty(h.nfu_command(&["retry", "-v"]));
+                (c, Some(r))
+            } else {
+                let mut cmd = h.nfu_command(&["retry", "-v"]);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                (cmd.spawn().unwrap(), None)
+            };
+
+            let start = Instant::now();
+            let (desc_pid, worktree) = loop {
+                if let Ok(raw) = fs::read_to_string(&marker) {
+                    let mut lines = raw.lines();
+                    if let (Some(pid_str), Some(wt_str)) = (lines.next(), lines.next())
+                        && !pid_str.trim().is_empty()
+                        && !wt_str.trim().is_empty()
+                    {
+                        break (pid_str.trim().to_owned(), PathBuf::from(wt_str.trim()));
+                    }
+                }
+                if start.elapsed() > Duration::from_secs(10) || child.try_wait().unwrap().is_some()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("slow-build marker was not written (pty={use_pty}, sig={signal})");
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+
+            assert!(
+                Command::new("kill")
+                    .args([signal, &child.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            let start = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > Duration::from_secs(5) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("nfu did not exit after {signal} (pty={use_pty})");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            let stream_text = if let Some(reader) = pty_reader {
+                String::from_utf8_lossy(&reader.join().unwrap()).into_owned()
+            } else {
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            };
+            assert!(!output.status.success());
+            assert!(
+                stream_text.contains("interrupt"),
+                "pty={use_pty} sig={signal}: {stream_text}"
+            );
+            assert!(
+                !worktree.parent().unwrap().exists(),
+                "worktree still exists: {}",
+                worktree.display()
+            );
+            assert!(
+                !h.git(&["worktree", "list", "--porcelain"])
+                    .contains("nfu-worktree-")
+            );
+            assert_eq!(h.read_nfu_lock(), pre_nfu);
+
+            // Confirm background descendant in the private process group was terminated.
+            let alive = Command::new("kill")
+                .args(["-0", &desc_pid])
+                .status()
+                .unwrap();
+            assert!(!alive.success(), "descendant {desc_pid} survived {signal}");
+        }
+    }
+
+    // Also verify >128 KiB interleaved stdout + stderr succeeds under live `nfu retry -v`.
+    let h = TestHarness::new("tee-large-interleaved");
+    let builder = h.bin_dir.join("flood-build");
+    fs::write(
+        &builder,
+        "#!/bin/sh\no='oooo'; o=\"$o$o$o$o\"; o=\"$o$o$o$o\"; o=\"$o$o$o$o\"; o=\"$o$o$o$o\"\ne='eeee'; e=\"$e$e$e$e\"; e=\"$e$e$e$e\"; e=\"$e$e$e$e\"; e=\"$e$e$e$e\"\ni=0\nwhile [ \"$i\" -lt 140 ]; do printf '%s' \"$o\"; printf '%s' \"$e\" >&2; i=$((i + 1)); done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+    let toml_path = h.repo_dir.join("nfu.toml");
+    let toml = fs::read_to_string(&toml_path).unwrap();
+    fs::write(
+        &toml_path,
+        format!(
+            "build_command = [\"{}\", \"{{target}}\"]\n{toml}",
+            builder.display()
+        ),
+    )
+    .unwrap();
+    let out = h.run_nfu(&["retry", "-v"]);
+    assert!(
+        out.status.success(),
+        "large tee retry -v failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
