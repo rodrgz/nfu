@@ -610,7 +610,8 @@ in
     {
       condition =
         evalNixosModule.config.programs.nfu._internal.spec.inputs.primary == "nixpkgs"
-        && evalNixosModule.config.programs.nfu._internal.spec.version == 2
+        && evalNixosModule.config.programs.nfu._internal.spec.version == 1
+        && !(evalNixosModule.config.programs.nfu._internal ? discover)
         && !(evalNixosModule.config.programs.nfu._internal.spec.fallback ? enable)
         &&
           evalNixosModule.config.programs.nfu._internal.spec.buildCommand == [
@@ -645,6 +646,8 @@ in
     {
       condition =
         evalHomeModule.config.programs.nfu._internal.spec.enable == true
+        && evalHomeModule.config.programs.nfu._internal.spec.version == 1
+        && !(evalHomeModule.config.programs.nfu._internal ? discover)
         && evalHomeModule.config.programs.nfu._internal.spec.inputs.secondary == null
         && !(evalHomeModule.config.programs.nfu._internal.spec.inputs ? primary)
         && evalHomeModule.config.programs.nfu._internal.spec.buildCommand == null

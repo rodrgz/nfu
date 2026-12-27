@@ -77,11 +77,6 @@ pub(crate) trait PackageDiscoveryPort {
         cwd: &Path,
         target: &TargetConfig,
     ) -> Result<Option<Value>, NixFailure>;
-    fn discover_packages_via_module(
-        &self,
-        cwd: &Path,
-        target: &TargetConfig,
-    ) -> Result<Vec<ManagedPackage>, NixFailure>;
     fn discover_packages_auto_standalone(
         &self,
         cwd: &Path,

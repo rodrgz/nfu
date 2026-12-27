@@ -239,12 +239,7 @@ pub(crate) fn discover_packages(
     target: &TargetConfig,
     policy: &EffectivePolicy,
 ) -> std::result::Result<Vec<ManagedPackage>, NixFailure> {
-    if policy.from_nix_module
-        && !policy.merged_discovery
-        && target.target_type.supports_module_discovery()
-    {
-        nix.discover_packages_via_module(wt_path, target)
-    } else if policy.packages.mode == PackageMode::Auto {
+    if policy.packages.mode == PackageMode::Auto {
         if target.target_type.supports_module_discovery() {
             nix.discover_packages_auto_standalone(
                 wt_path,

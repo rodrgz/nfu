@@ -6,7 +6,7 @@ use crate::history::{
     LastKnownGood, PreparedHistoryAppend,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
-use crate::policy::{FallbackStrategy, LegacyFallbackOptions, RepoConfig};
+use crate::policy::{EffectivePolicy, FallbackStrategy, LegacyFallbackOptions, RepoConfig};
 use crate::shared::observer::{RunEvent, RunObserverPort};
 
 use super::*;
@@ -56,14 +56,6 @@ impl PackageDiscoveryPort for TestNix {
         _: &TargetConfig,
     ) -> Result<Option<Value>, NixFailure> {
         Ok(None)
-    }
-
-    fn discover_packages_via_module(
-        &self,
-        _: &Path,
-        _: &TargetConfig,
-    ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        unreachable!()
     }
 
     fn discover_packages_auto_standalone(
@@ -1130,4 +1122,93 @@ fn secondary_probe_and_combined_verification_require_base_drv_path() {
         OverrideSource::Input { .. }
     ));
     assert_eq!(res.packages[0].version, "");
+}
+
+#[test]
+fn discover_packages_routes_through_effective_policy_without_module_discover() {
+    let base = RepoConfig::parse_toml(
+        r#"
+[inputs]
+primary = "nixpkgs"
+[fallback]
+order = ["primary"]
+[packages]
+mode = "explicit"
+include = ["attrMissingForReview"]
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+"#,
+    )
+    .unwrap();
+    let target = base.select_target(None).unwrap();
+
+    // 1. v1 module spec omitting `packages` inherits TOML `packages.include` and routes via EffectivePolicy.
+    struct SpyDiscoveryNix {
+        seen_include: RefCell<Vec<String>>,
+    }
+    impl PackageDiscoveryPort for SpyDiscoveryNix {
+        fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
+            Ok(())
+        }
+        fn try_eval_module_spec(
+            &self,
+            _: &Path,
+            _: &TargetConfig,
+        ) -> Result<Option<Value>, NixFailure> {
+            Ok(Some(serde_json::json!({ "version": 1 })))
+        }
+        fn discover_packages_auto_standalone(
+            &self,
+            _: &Path,
+            _: &TargetConfig,
+            _: &str,
+            _: &PackagesConfig,
+        ) -> Result<Vec<ManagedPackage>, NixFailure> {
+            unreachable!()
+        }
+        fn resolve_explicit_packages(
+            &self,
+            _: &Path,
+            _: &TargetConfig,
+            packages: &PackagesConfig,
+        ) -> Result<Vec<ManagedPackage>, NixFailure> {
+            *self.seen_include.borrow_mut() = packages.include.clone();
+            Ok(packages
+                .include
+                .iter()
+                .map(|attr| ManagedPackage {
+                    attr: attr.clone(),
+                    check_attr: attr.clone(),
+                    allow_local_build: false,
+                    eval_ok: false,
+                    drv_path: String::new(),
+                    version: String::new(),
+                })
+                .collect())
+        }
+    }
+
+    let nix = SpyDiscoveryNix {
+        seen_include: RefCell::new(Vec::new()),
+    };
+    let spec = nix
+        .try_eval_module_spec(Path::new("/wt"), target)
+        .unwrap()
+        .unwrap();
+    let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
+    let pkgs = discover_packages(&nix, Path::new("/wt"), target, &policy).unwrap();
+    assert_eq!(*nix.seen_include.borrow(), ["attrMissingForReview"]);
+    assert_eq!(pkgs.len(), 1);
+    assert_eq!(pkgs[0].attr, "attrMissingForReview");
+    assert!(!pkgs[0].eval_ok);
+
+    // 2. Explicit `packages.include = []` in v1 module spec clears inherited TOML `include`.
+    let cleared_policy = EffectivePolicy::from_nix_spec(
+        &serde_json::json!({ "version": 1, "packages": { "include": [] } }),
+        &base,
+    )
+    .unwrap();
+    let cleared_pkgs = discover_packages(&nix, Path::new("/wt"), target, &cleared_policy).unwrap();
+    assert!(cleared_pkgs.is_empty());
 }

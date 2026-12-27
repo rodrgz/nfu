@@ -246,13 +246,25 @@ case "$sub" in
       printf '/nix/store/out-%s-%s-qutebrowser\n' "$rev" "$src"
       exit 0
     fi
-    if echo "$all_args" | grep -q "hello.drvPath"; then
+    if echo "$all_args" | grep -q -- "--apply builtins\.isAttrs$"; then
       if [ "$(read_flag fail-local-module)" = "1" ]; then
         echo "error: syntax error, unexpected '}}', at hosts/lambda/default.nix:12:1" >&2
         exit 1
       fi
-      printf '/nix/store/00000000000000000000000000000000-hello.drv\n'
+      if echo "$all_args" | grep -q "absentRoot"; then
+        echo "error: flake does not provide attribute 'absentRoot'" >&2
+        exit 1
+      fi
+      if echo "$all_args" | grep -q "scalarRoot"; then
+        printf 'false\n'
+        exit 0
+      fi
+      printf 'true\n'
       exit 0
+    fi
+    if ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "hello\.drvPath"; then
+      echo "error: unexpected hello.drvPath preflight" >&2
+      exit 1
     fi
     if ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "\.drvPath"; then
       src="$(qb_override_source)"
@@ -266,6 +278,14 @@ case "$sub" in
     if echo "$all_args" | grep -q "_internal.spec"; then
       echo "error: flake does not provide attribute 'config.programs.nfu._internal.spec'" >&2
       exit 1
+    fi
+    if echo "$all_args" | grep -q "\.#tools"; then
+      if [ -f "$STATE_DIR/missing-editor-in-tools" ]; then
+        printf '[{{"attr":"editor","checkAttr":"editor","allowLocalBuild":false,"evalOk":false,"drvPath":"","version":""}}]\n'
+      else
+        printf '[{{"attr":"editor","checkAttr":"editor","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/66666666666666666666666666666666-editor.drv","version":"1.0.0"}}]\n'
+      fi
+      exit 0
     fi
     if echo "$all_args" | grep -q "nixosConfigurations.lambda.pkgs"; then
       rev="$(cur_rev)"
@@ -2804,4 +2824,111 @@ fn retry_readonly_history_fails_before_mutating_locks() {
         "nfu.lock must stay unchanged when history prepare fails"
     );
     assert!(fs::read(&history_path).unwrap().is_empty());
+}
+
+#[test]
+fn custom_pkgs_attr_preflight_uses_is_attrs_without_hello() {
+    let h = TestHarness::new("custom-pkgs-attr");
+    let config_path = h.repo_dir.join("nfu.toml");
+
+    // 1. Minimal flake-attr target with pkgs_attr = "tools", include = ["editor"], no hello -> succeeds!
+    fs::write(
+        &config_path,
+        r#"version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+
+[targets.custom]
+type = "flake-attr"
+attr = "probe"
+pkgs_attr = "tools"
+checks = false
+
+[fallback]
+enable = true
+order = ["primary"]
+
+[packages]
+mode = "explicit"
+include = ["editor"]
+"#,
+    )
+    .unwrap();
+    let out_ok = h.run_nfu(&["retry", "--json"]);
+    assert!(
+        out_ok.status.success(),
+        "custom pkgs_attr retry failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+
+    // 2. pkgs_attr = "absentRoot" -> exits 1 naming absentRoot.
+    let ok_cfg = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        ok_cfg.replace("pkgs_attr = \"tools\"", "pkgs_attr = \"absentRoot\""),
+    )
+    .unwrap();
+    let out_absent = h.run_nfu(&["retry", "--json"]);
+    assert_eq!(out_absent.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_absent.stderr).contains("absentRoot"),
+        "{}",
+        String::from_utf8_lossy(&out_absent.stderr)
+    );
+
+    // 3. pkgs_attr = "scalarRoot" -> exits 1 naming scalarRoot.
+    fs::write(
+        &config_path,
+        ok_cfg.replace("pkgs_attr = \"tools\"", "pkgs_attr = \"scalarRoot\""),
+    )
+    .unwrap();
+    let out_scalar = h.run_nfu(&["retry", "--json"]);
+    assert_eq!(out_scalar.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_scalar.stderr).contains("scalarRoot"),
+        "{}",
+        String::from_utf8_lossy(&out_scalar.stderr)
+    );
+
+    // 4. Valid `tools` missing `editor` -> passes preflight and fails during package resolution.
+    fs::write(&config_path, &ok_cfg).unwrap();
+    h.set_state("missing-editor-in-tools", "1");
+    let out_missing_pkg = h.run_nfu(&["retry", "--json"]);
+    assert_eq!(out_missing_pkg.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_missing_pkg.stderr).contains("editor"),
+        "{}",
+        String::from_utf8_lossy(&out_missing_pkg.stderr)
+    );
+    h.clear_state("missing-editor-in-tools");
+
+    // 5. NixOS target with module syntax error -> fails preflight with syntax error.
+    fs::write(
+        &config_path,
+        r#"version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+
+[packages]
+mode = "explicit"
+include = ["qutebrowser"]
+"#,
+    )
+    .unwrap();
+    h.set_state("fail-local-module", "1");
+    let out_syntax = h.run_nfu(&["retry", "--json"]);
+    assert_eq!(out_syntax.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_syntax.stderr).contains("syntax error"),
+        "{}",
+        String::from_utf8_lossy(&out_syntax.stderr)
+    );
 }

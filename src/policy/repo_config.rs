@@ -512,8 +512,6 @@ impl RepoConfig {
 
     pub(crate) fn fallback_policy(&self) -> EffectivePolicy {
         EffectivePolicy {
-            from_nix_module: false,
-            merged_discovery: false,
             diagnostics: self.diagnostics(&[], &self.inputs, &self.fallback),
             build_command: self.build_command.clone(),
             inputs: self.inputs.clone(),

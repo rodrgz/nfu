@@ -10,16 +10,6 @@ use super::{NixCliAdapter, nix_string};
 
 pub(crate) const DISCOVERY_NIX: &str = include_str!("../../lib/discovery.nix");
 
-pub(crate) fn discover_packages_via_module(
-    cwd: &Path,
-    target: &TargetConfig,
-) -> Result<Vec<ManagedPackage>, NixFailure> {
-    let installable = format!(".#{}", target.attr);
-    let apply = "cfg: cfg.config.programs.nfu._internal.discover cfg";
-    let value = NixCliAdapter::eval_json(cwd, &installable, Some(apply))?;
-    parse_managed_packages(&value, &format!("nix eval {installable} --apply '{apply}'"))
-}
-
 pub(crate) fn discover_packages_auto_standalone(
     cwd: &Path,
     target: &TargetConfig,

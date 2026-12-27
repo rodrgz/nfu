@@ -54,7 +54,7 @@ Without an explicit order, the existing primary, history and optional secondary 
 - Replace `prefer_binary_cache = false` with an explicit `build` position to permit a primary build after a miss.
 - `remote_cache_check` and `remote_caches` verify known candidates. Keep that configuration for the previous behavior. A `cache:<url>` step searches earlier revisions after the primary fails.
 
-Version 2 of the module specification exports only explicitly defined options. An explicit empty list or null clears an inherited value where the option permits it. With version 1 modules the CLI treats values equal to module defaults as omitted, since their origin is unavailable.
+The module specification exports only explicitly defined options (`version = 1`). An explicit empty list or null clears an inherited value where the option permits it.
 
 Explicit module values take priority over TOML, followed by defaults. A module list replaces the entire TOML list. Neither source can re-enable fallback or alternatives vetoed by the other source. A declared secondary input alone cannot add a step to an explicit list.
 

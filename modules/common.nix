@@ -5,7 +5,7 @@ nfuPackages:
   options,
   pkgs,
   ...
-}@args:
+}:
 let
   inherit (lib)
     mkEnableOption
@@ -18,8 +18,6 @@ let
   # when their value equals the default (including null and empty lists).
   explicit = opt: opt.highestPrio < 1500;
   specified = group: lib.mapAttrs (_: opt: opt.value) (lib.filterAttrs (_: explicit) group);
-  discoveryLib = import ../lib/discovery.nix;
-  moduleInputs = args.inputs or { };
 
   packagePolicySubmodule = types.submodule {
     options = {
@@ -188,42 +186,17 @@ in
         internal = true;
         description = "Machine-readable update policy exported for the nfu CLI.";
       };
-
-      discover = mkOption {
-        type = types.unspecified;
-        readOnly = true;
-        internal = true;
-        description = "Pure discovery function evaluated by the nfu CLI via nix eval --apply.";
-      };
     };
   };
 
   config = lib.mkIf cfg.enable {
-    programs.nfu._internal = {
-      spec = {
-        version = 2;
-        enable = cfg.enable;
-        inputs = specified opts.inputs;
-        fallback = specified opts.fallback;
-        packages = specified opts.packages;
-      }
-      // lib.optionalAttrs (explicit opts.buildCommand) { inherit (cfg) buildCommand; };
-
-      discover =
-        target:
-        let
-          specialArgs = target._module.specialArgs or { };
-          flakeInputs = if moduleInputs != { } then moduleInputs else (specialArgs.inputs or { });
-          primaryInput =
-            if builtins.hasAttr cfg.inputs.primary flakeInputs then flakeInputs.${cfg.inputs.primary} else null;
-        in
-        discoveryLib.discoverFromTarget {
-          inherit target primaryInput;
-          mode = cfg.packages.mode;
-          include = cfg.packages.include;
-          exclude = cfg.packages.exclude;
-          policy = cfg.packages.policy;
-        };
-    };
+    programs.nfu._internal.spec = {
+      version = 1;
+      enable = cfg.enable;
+      inputs = specified opts.inputs;
+      fallback = specified opts.fallback;
+      packages = specified opts.packages;
+    }
+    // lib.optionalAttrs (explicit opts.buildCommand) { inherit (cfg) buildCommand; };
   };
 }

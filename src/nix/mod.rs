@@ -143,8 +143,22 @@ impl FlakeInspectorPort for NixCliAdapter {
 impl PackageDiscoveryPort for NixCliAdapter {
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
         if let Some(pkgs_root) = target.pkgs_attr_root() {
-            self.eval_raw(cwd, &format!("{pkgs_root}.hello.drvPath"))?;
-            Ok(())
+            let value = Self::eval_json(cwd, &pkgs_root, Some("builtins.isAttrs"))?;
+            if value.as_bool() == Some(true) {
+                Ok(())
+            } else {
+                let summary = format!("target package root '{pkgs_root}' is not an attribute set");
+                Err(NixFailure {
+                    kind: NixFailureKind::EvalOrBuildFailure,
+                    command: format!(
+                        "nix eval --json --no-update-lock-file {pkgs_root} --apply builtins.isAttrs"
+                    ),
+                    exit_code: Some(0),
+                    stdout: value.to_string(),
+                    stderr: summary.clone(),
+                    summary,
+                })
+            }
         } else {
             let args = ["flake", "metadata", "--json", "--no-update-lock-file", "."];
             let output = Self::run_raw_command(cwd, &args, false)?;
@@ -188,14 +202,6 @@ impl PackageDiscoveryPort for NixCliAdapter {
         serde_json::from_str(&stdout).map(Some).map_err(|error| {
             parse_failure(&format_command("nix", &args), stdout, error.to_string())
         })
-    }
-
-    fn discover_packages_via_module(
-        &self,
-        cwd: &Path,
-        target: &TargetConfig,
-    ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        discovery::discover_packages_via_module(cwd, target)
     }
 
     fn discover_packages_auto_standalone(

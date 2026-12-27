@@ -10,8 +10,6 @@ use super::{PolicyError, Result, redacted_cache};
 /// Merged policy for a single target.
 #[derive(Debug, Clone)]
 pub(crate) struct EffectivePolicy {
-    pub(crate) from_nix_module: bool,
-    pub(crate) merged_discovery: bool,
     pub(crate) diagnostics: Vec<String>,
     pub(crate) build_command: Option<Vec<String>>,
     pub(crate) inputs: InputsConfig,
@@ -57,15 +55,15 @@ impl EffectivePolicy {
                 "programs.nfu._internal.spec must be a JSON object".to_string(),
             ));
         }
-        let legacy_module = spec.get("version").and_then(Value::as_u64) == Some(1);
-        let parsed: RawNixSpec = if legacy_module {
-            let mut stripped = spec.clone();
-            strip_v1_defaults(&mut stripped);
-            serde_json::from_value(stripped)
-        } else {
-            RawNixSpec::deserialize(spec)
+        let version = spec.get("version").and_then(Value::as_u64);
+        if version != Some(1) {
+            return Err(PolicyError::Invalid(format!(
+                "unsupported programs.nfu._internal.spec version {} (expected 1)",
+                spec.get("version")
+                    .map_or_else(|| "missing".to_string(), ToString::to_string)
+            )));
         }
-        .map_err(|err| {
+        let parsed = RawNixSpec::deserialize(spec).map_err(|err| {
             PolicyError::Invalid(format!("invalid programs.nfu._internal.spec: {err}"))
         })?;
 
@@ -115,44 +113,12 @@ impl EffectivePolicy {
         }
 
         Ok(Self {
-            from_nix_module: true,
-            merged_discovery: !legacy_module,
             diagnostics,
             build_command,
             inputs,
             fallback,
             packages,
         })
-    }
-}
-
-// Version 1 exported every option including defaults. Only non-default values
-// can be distinguished from defaults in those older module exports.
-fn strip_v1_defaults(spec: &mut Value) {
-    let defaults = serde_json::json!({
-        "inputs": {"primary": "nixpkgs", "secondary": null},
-        "fallback": {
-            "enable": true, "preferBinaryCache": true,
-            "preferSecondaryOverLastKnownGood": false, "allowSecondary": true,
-            "allowLastKnownGood": true, "remoteCacheCheck": false, "remoteCaches": []
-        },
-        "packages": {"mode": "explicit", "include": [], "exclude": [], "policy": {}}
-    });
-    let Some(fields) = spec.as_object_mut() else {
-        return;
-    };
-    if fields.get("buildCommand").is_some_and(Value::is_null) {
-        fields.remove("buildCommand");
-    }
-    for (group, options) in fields {
-        if let Some(options) = options.as_object_mut() {
-            let group_defaults = defaults.get(group.as_str());
-            options.retain(|name, value| {
-                group_defaults
-                    .and_then(|d| d.get(name.as_str()))
-                    .is_none_or(|default_val| value != default_val)
-            });
-        }
     }
 }
 
@@ -359,7 +325,7 @@ attr = "nixosConfigurations.lambda"
                 && err.contains("remote_caches")
                 && err.contains("migrate")
         );
-        let spec = serde_json::json!({"fallback":{"order":["primary"],"remoteCacheCheck":false}});
+        let spec = serde_json::json!({"version":1,"fallback":{"order":["primary"],"remoteCacheCheck":false}});
         let err = EffectivePolicy::from_nix_spec(&spec, &config("").unwrap()).unwrap_err();
         assert!(err.to_string().contains("remote_cache_check"));
     }
@@ -383,7 +349,7 @@ attr = "nixosConfigurations.lambda"
             ]
         );
         assert_eq!(steps[1].to_string(), "cache:https://example.org:1234");
-        let spec = serde_json::json!({"fallback":{"order":["primary"]}});
+        let spec = serde_json::json!({"version":1,"fallback":{"order":["primary"]}});
         let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
         assert_eq!(policy.fallback.steps(), [Primary]);
         assert!(
@@ -401,46 +367,51 @@ attr = "nixosConfigurations.lambda"
             "prefer_binary_cache = false\nallow_secondary = false\nremote_cache_check = true",
         )
         .unwrap();
-        let spec =
-            serde_json::json!({"fallback":{"order":["primary","secondary","last_known_good"]}});
+        let spec = serde_json::json!({"version":1,"fallback":{"order":["primary","secondary","last_known_good"]}});
         let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
         assert_eq!(policy.fallback.steps(), [Primary, LastKnownGood]);
         assert!(policy.fallback.prefer_binary_cache());
         assert!(!policy.fallback.remote_cache_check());
 
         let cfg = config("order = ['primary','build','last_known_good']").unwrap();
-        let spec = serde_json::json!({"fallback":{"allowLastKnownGood":false,"allowSecondary":true,"remoteCacheCheck":true}});
+        let spec = serde_json::json!({"version":1,"fallback":{"allowLastKnownGood":false,"allowSecondary":true,"remoteCacheCheck":true}});
         let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
         assert_eq!(policy.fallback.steps(), [Primary, Build]);
         assert!(!policy.fallback.remote_cache_check());
     }
 
     #[test]
-    fn omitted_and_explicit_module_fields_preserve_their_meaning() {
+    fn module_spec_requires_version_1_and_merges_explicit_fields_only() {
         let cfg = config("prefer_binary_cache = false\nremote_cache_check = true\nremote_caches = ['https://cache.example.org']").unwrap();
-        for spec in [
-            serde_json::json!({"version":2}),
-            serde_json::json!({"version":1, "inputs":{"primary":"nixpkgs","secondary":null},"buildCommand":null,"fallback":{"preferBinaryCache":true,"remoteCacheCheck":false,"remoteCaches":[]}}),
+
+        // Missing version or version != 1 (such as 2) must be rejected.
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"version": 2}),
+            serde_json::json!({"version": "1"}),
         ] {
-            let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
-            assert_eq!(policy.inputs.primary, "rolling");
-            assert_eq!(policy.inputs.secondary.as_deref(), Some("stable"));
-            assert_eq!(policy.build_command, cfg.build_command);
-            assert!(!policy.fallback.prefer_binary_cache());
-            assert!(policy.fallback.remote_cache_check());
-            assert_eq!(
-                policy.fallback.remote_caches(),
-                ["https://cache.example.org"]
-            );
-            assert_eq!(policy.packages.include, ["qutebrowser"]);
+            let err = EffectivePolicy::from_nix_spec(&bad, &cfg)
+                .expect_err("unsupported spec version must fail");
+            assert!(err.to_string().contains("version"), "{err}");
         }
 
-        let spec = serde_json::json!({
-            "version":2, "inputs":{"primary":"nixpkgs","secondary":null}, "buildCommand":null,
-            "fallback":{"preferBinaryCache":true,"remoteCacheCheck":false,"remoteCaches":[]},
-            "packages":{"include":[]}
+        // Minimal v1 spec omits packages/inputs -> inherits TOML values.
+        let omitted = EffectivePolicy::from_nix_spec(&serde_json::json!({"version": 1}), &cfg)
+            .expect("v1 spec with omitted fields");
+        assert_eq!(omitted.inputs.primary, "rolling");
+        assert_eq!(omitted.inputs.secondary.as_deref(), Some("stable"));
+        assert_eq!(omitted.build_command, cfg.build_command);
+        assert_eq!(omitted.packages.include, ["qutebrowser"]);
+
+        // Explicit defaults in v1 (such as `include = []`, `secondary = null`, `buildCommand = null`) override TOML.
+        let explicit = serde_json::json!({
+            "version": 1,
+            "inputs": {"primary": "nixpkgs", "secondary": null},
+            "buildCommand": null,
+            "fallback": {"preferBinaryCache": true, "remoteCacheCheck": false, "remoteCaches": []},
+            "packages": {"include": []}
         });
-        let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
+        let policy = EffectivePolicy::from_nix_spec(&explicit, &cfg).unwrap();
         assert_eq!(policy.inputs.primary, "nixpkgs");
         assert_eq!(policy.inputs.secondary, None);
         assert_eq!(policy.build_command, None);
@@ -474,6 +445,7 @@ attr = "nixosConfigurations.lambda"
         )
         .unwrap();
         let spec = serde_json::json!({
+            "version": 1,
             "inputs": { "secondary": "nixpkgs-stable" },
             "fallback": { "enable": true, "allowSecondary": true }
         });
@@ -499,6 +471,7 @@ attr = "nixosConfigurations.host"
         )
         .expect("valid base config");
         let spec = serde_json::json!({
+            "version": 1,
             "buildCommand": "nom",
             "inputs": { "primary": "nixpkgs", "secondary": null },
             "fallback": {
@@ -513,7 +486,7 @@ attr = "nixosConfigurations.host"
             "packages": { "mode": "auto", "exclude": ["fish"] }
         });
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).expect("valid spec");
-        assert!(policy.from_nix_module);
+        assert_eq!(policy.inputs.secondary, None);
         assert_eq!(policy.inputs.secondary, None);
         assert_eq!(
             policy.build_command,
@@ -560,6 +533,7 @@ attr = "nixosConfigurations.host"
         )
         .expect("valid base config");
         let spec = serde_json::json!({
+            "version": 1,
             "inputs": { "primary": "  " }
         });
         let err = EffectivePolicy::from_nix_spec(&spec, &base).expect_err("empty primary");

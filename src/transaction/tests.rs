@@ -417,14 +417,6 @@ impl PackageDiscoveryPort for MockNix<'_> {
         Ok(None)
     }
 
-    fn discover_packages_via_module(
-        &self,
-        _: &Path,
-        _: &TargetConfig,
-    ) -> NixResult<Vec<ManagedPackage>> {
-        unreachable!()
-    }
-
     fn discover_packages_auto_standalone(
         &self,
         _: &Path,
