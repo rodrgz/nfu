@@ -42,10 +42,6 @@ checks = true
 
 [fallback]
 enable = true
-prefer_binary_cache = true
-allow_secondary = true
-allow_last_known_good = true
-remote_cache_check = false
 
 [packages]
 mode = "explicit"
@@ -459,10 +455,6 @@ impl BuildProbePort for MockNix<'_> {
             .unwrap_or_else(|| Ok(DryRunPlan::default()))
     }
 
-    fn configured_substituters(&self, _: &Path) -> Vec<String> {
-        vec!["https://cache.nixos.org".to_string()]
-    }
-
     fn missing_remote_path(&self, _: &Path, _: &str, _: &[String]) -> NixResult<Option<String>> {
         Ok(None)
     }
@@ -648,7 +640,7 @@ fn promote_with_history(
     candidate_bytes: &str,
     history: &mut TestHistory,
 ) -> Result<RunReport> {
-    let config = config(false);
+    let config = config();
     let target = config.select_target(None).unwrap();
     let candidate = candidate_bytes.parse().unwrap();
     let snapshot = "base".to_string();
@@ -708,7 +700,7 @@ fn history_failure_propagates_without_clearing_diagnostics() {
     let repo = workspace(true, false);
     let diagnostics = MemoryDiagnostics::default();
     diagnostics.write("existing failure\n").unwrap();
-    let config = config(false);
+    let config = config();
     let target = config.select_target(None).unwrap();
     let candidate = FLAKE_LOCK.parse().unwrap();
     let snapshot = "base".to_string();
@@ -998,7 +990,7 @@ fn successful_promotion_clears_stale_diagnostic_log() {
     assert!(diagnostics.existing_path().is_some());
 
     let repo = workspace(true, false);
-    let config = config(false);
+    let config = config();
     let target = config.select_target(None).unwrap();
     let candidate = FLAKE_LOCK.parse().unwrap();
     let snapshot = "base".to_string();
@@ -1182,7 +1174,7 @@ fn prepare_append_failure_aborts_before_writing_locks() {
         fail_prepare: true,
         ..Default::default()
     };
-    let cfg = config(false);
+    let cfg = config();
     let target = cfg.select_target(None).unwrap();
     let candidate = FLAKE_LOCK.parse().unwrap();
     let snapshot = "base".to_string();
@@ -1215,7 +1207,7 @@ fn prepare_append_failure_aborts_before_writing_locks() {
 
 #[test]
 fn commit_append_failure_after_lock_write_distinguishes_write_and_fsync() {
-    let cfg = config(false);
+    let cfg = config();
     let target = cfg.select_target(None).unwrap();
     let candidate: FlakeLock = base_flake().parse().unwrap();
     let snapshot = "base".to_string();

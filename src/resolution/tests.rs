@@ -6,7 +6,7 @@ use crate::history::{
     LastKnownGood, PreparedHistoryAppend,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
-use crate::policy::{EffectivePolicy, FallbackStrategy, LegacyFallbackOptions, RepoConfig};
+use crate::policy::{EffectivePolicy, RepoConfig};
 use crate::shared::observer::{RunEvent, RunObserverPort};
 
 use super::*;
@@ -114,10 +114,6 @@ impl BuildProbePort for TestNix {
             .borrow_mut()
             .pop_front()
             .expect("unexpected dry run")
-    }
-
-    fn configured_substituters(&self, _: &Path) -> Vec<String> {
-        vec!["https://cache.nixos.org".to_string()]
     }
 
     fn missing_remote_path(
@@ -291,8 +287,8 @@ impl RunObserverPort for TestObserver {
     fn emit(&self, _: RunEvent<'_>) {}
 }
 
-pub(crate) fn config(remote_cache_check: bool) -> RepoConfig {
-    RepoConfig::parse_toml(&format!(
+pub(crate) fn config() -> RepoConfig {
+    RepoConfig::parse_toml(
         r#"
 version = 1
 lock_file = "nfu.lock"
@@ -308,16 +304,12 @@ checks = true
 
 [fallback]
 enable = true
-prefer_binary_cache = true
-allow_secondary = true
-allow_last_known_good = true
-remote_cache_check = {remote_cache_check}
 
 [packages]
 mode = "explicit"
 include = ["firefox"]
-"#
-    ))
+"#,
+    )
     .unwrap()
 }
 
@@ -352,10 +344,9 @@ pub(crate) const FLAKE_LOCK_WITH_SECONDARY: &str = r#"{
 fn evaluate(
     nix: &TestNix,
     history: &TestHistory,
-    remote: bool,
     writes: &mut Vec<NfuLock>,
 ) -> Result<CandidateEvalResult, EvalDiag> {
-    evaluate_with_config(nix, history, config(remote), writes)
+    evaluate_with_config(nix, history, config(), writes)
 }
 
 fn evaluate_with_config(
@@ -404,7 +395,7 @@ fn primary_passes_without_overrides() {
     };
     let history = TestHistory::default();
     assert!(
-        evaluate(&nix, &history, false, &mut Vec::new())
+        evaluate(&nix, &history, &mut Vec::new())
             .unwrap()
             .selected_overrides
             .is_empty()
@@ -414,7 +405,7 @@ fn primary_passes_without_overrides() {
 
 #[test]
 fn missing_primary_input_fails_before_discovery_or_probes() {
-    let mut cfg = config(false);
+    let mut cfg = config();
     cfg.inputs.primary = "missing-primary".to_string();
     let nix = TestNix::default();
     let history = TestHistory::default();
@@ -432,14 +423,16 @@ fn missing_primary_input_fails_before_discovery_or_probes() {
 
 #[test]
 fn fallback_priority_controls_probe_order() {
+    use crate::policy::FallbackStep::*;
+
     for prefer_secondary_over_last_known_good in [false, true] {
         for first_fails in [false, true] {
-            let mut cfg = config(false);
-            let FallbackStrategy::Legacy(legacy) = &mut cfg.fallback.strategy else {
-                panic!("expected legacy fallback strategy");
-            };
-            assert!(!legacy.prefer_secondary_over_last_known_good);
-            legacy.prefer_secondary_over_last_known_good = prefer_secondary_over_last_known_good;
+            let mut cfg = config();
+            if prefer_secondary_over_last_known_good {
+                cfg.fallback.order = Some(vec![Primary, Secondary, LastKnownGood]);
+            } else {
+                cfg.fallback.order = None;
+            }
             let nix = TestNix::default();
             nix.dry_runs
                 .borrow_mut()
@@ -478,13 +471,14 @@ fn fallback_priority_controls_probe_order() {
 
 #[test]
 fn disabled_fallback_is_skipped() {
+    use crate::policy::FallbackStep::*;
+
     for allow_secondary in [false, true] {
-        let mut cfg = config(false);
-        cfg.fallback.allow_secondary = allow_secondary;
-        cfg.fallback.allow_last_known_good = !allow_secondary;
-        cfg.fallback.strategy = FallbackStrategy::Legacy(LegacyFallbackOptions {
-            prefer_secondary_over_last_known_good: !allow_secondary,
-            ..LegacyFallbackOptions::default()
+        let mut cfg = config();
+        cfg.fallback.order = Some(if allow_secondary {
+            vec![Primary, Secondary]
+        } else {
+            vec![Primary, LastKnownGood]
         });
         let nix = TestNix::default();
         nix.dry_runs
@@ -523,7 +517,7 @@ fn aborts_without_fallback(failure_kind: NixFailureKind, expected_kind: EvalFail
     };
     let mut writes = Vec::new();
     let history = TestHistory::default();
-    let result = evaluate(&nix, &history, false, &mut writes);
+    let result = evaluate(&nix, &history, &mut writes);
     assert!(matches!(result, Err(ref diag) if diag.kind == expected_kind));
     assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
     assert_eq!(history.lookups.get(), 0);
@@ -549,7 +543,7 @@ fn baseline_probe_failure(failure_kind: NixFailureKind, expected_kind: EvalFailu
         ..Default::default()
     };
     let mut writes = Vec::new();
-    let result = evaluate(&nix, &TestHistory::default(), false, &mut writes);
+    let result = evaluate(&nix, &TestHistory::default(), &mut writes);
     assert!(
         matches!(result, Err(ref diag) if diag.kind == expected_kind && diag.log.contains("fixture stderr"))
     );
@@ -563,73 +557,62 @@ fn allow_local_build_dry_run_records_planned_local_build() {
         allow_local_build: true,
         ..Default::default()
     };
-    let result = evaluate(&nix, &TestHistory::default(), false, &mut Vec::new()).unwrap();
+    let result = evaluate(&nix, &TestHistory::default(), &mut Vec::new()).unwrap();
     assert_eq!(result.planned_local_builds, ["firefox"]);
     assert!(result.selected_overrides.is_empty());
 }
 
 #[test]
-fn remote_cache_check_triggers_fallback_on_missing_closure() {
+fn allow_local_build_applies_only_to_primary_not_fallbacks() {
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    // 1. Primary eval ok + allow_local_build = true -> plans local build on Primary (no override).
     let nix = TestNix {
-        dry_runs: RefCell::new(VecDeque::from([(); 3].map(|_| Ok(DryRunPlan::default())))),
-        remote: RefCell::new(VecDeque::from([false, true])),
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
+        allow_local_build: true,
         ..Default::default()
     };
-    let result = evaluate(&nix, &TestHistory::default(), true, &mut Vec::new()).unwrap();
-    assert!(matches!(
-        &result.selected_overrides["firefox"].source,
-        OverrideSource::LastKnownGood { .. }
-    ));
-    assert!(nix.remote.borrow().is_empty());
-}
+    let result = evaluate(&nix, &TestHistory::default(), &mut Vec::new()).unwrap();
+    assert_eq!(result.planned_local_builds, ["firefox"]);
+    assert!(result.selected_overrides.is_empty());
 
-#[test]
-fn planned_local_build_recorded_when_resolved_via_secondary() {
+    // 2. Primary eval_ok = false + allow_local_build = true across Cache, LKG, and Secondary ->
+    //    NONE of the fallback steps may allow a local build on cache miss; resolution fails.
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
+        Primary,
+        Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
+        LastKnownGood,
+        Secondary,
+    ]);
+    let releases = TestReleaseArchive {
+        limit: Some(1),
+        entries: vec![Ok(locked_rev("release-1"))],
+        ..Default::default()
+    };
     let nix = TestNix {
         packages: Some(vec![ManagedPackage {
             eval_ok: false,
             ..package(true)
         }]),
-        dry_runs: RefCell::new(VecDeque::from([cache_miss()])),
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss(), cache_miss()])),
+        revisions: RefCell::new(VecDeque::from(["release-1".into(), "known-good".into()])),
         ..Default::default()
     };
-    let history = TestHistory::default();
-    let mut cfg = config(false);
-    cfg.fallback.strategy = FallbackStrategy::Legacy(LegacyFallbackOptions {
-        prefer_secondary_over_last_known_good: true,
-        ..LegacyFallbackOptions::default()
-    });
-    let result = evaluate_with_config(&nix, &history, cfg, &mut Vec::new()).unwrap();
-    assert!(matches!(
-        &result.selected_overrides["firefox"].source,
-        OverrideSource::Input { .. }
-    ));
-    assert_eq!(result.planned_local_builds, ["firefox"]);
-    assert_eq!(history.lookups.get(), 0);
-    assert!(nix.dry_runs.borrow().is_empty());
-}
-
-#[test]
-fn failed_history_probe_can_plan_a_secondary_build() {
-    let nix = TestNix {
-        packages: Some(vec![ManagedPackage {
-            eval_ok: false,
-            ..package(true)
-        }]),
-        dry_runs: RefCell::new(VecDeque::from([
-            Err(failure(NixFailureKind::EvalOrBuildFailure)),
-            cache_miss(),
-        ])),
-        ..Default::default()
-    };
-    let history = TestHistory::default();
-    let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
-    assert!(matches!(
-        result.selected_overrides["firefox"].source,
-        OverrideSource::Input { .. }
-    ));
-    assert_eq!(result.planned_local_builds, ["firefox"]);
-    assert_eq!(history.lookups.get(), 1);
+    let err = evaluate_with_releases(
+        &nix,
+        &releases,
+        &TestHistory::default(),
+        cfg,
+        &mut Vec::new(),
+    )
+    .err()
+    .expect("fallbacks must require binary cache even when allow_local_build = true");
+    assert!(
+        err.headline.contains("requires local build"),
+        "{}",
+        err.headline
+    );
     assert!(nix.dry_runs.borrow().is_empty());
 }
 
@@ -649,7 +632,7 @@ fn batch_eval_failure_isolates_broken_package_to_last_known_good() {
         ..Default::default()
     };
     let history = TestHistory::default();
-    let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
+    let result = evaluate(&nix, &history, &mut Vec::new()).unwrap();
     assert_eq!(result.selected_overrides.len(), 1);
     assert!(!result.selected_overrides.contains_key("hello"));
     assert!(matches!(
@@ -673,7 +656,7 @@ fn batch_healthy_path_makes_single_dry_run_call() {
         ..Default::default()
     };
     let history = TestHistory::default();
-    let result = evaluate(&nix, &history, false, &mut Vec::new()).unwrap();
+    let result = evaluate(&nix, &history, &mut Vec::new()).unwrap();
     assert_eq!(nix.dry_run_calls.get(), 1);
     assert_eq!(nix.preflight_calls.get(), 1);
     assert!(result.selected_overrides.is_empty());
@@ -700,7 +683,7 @@ fn batch_eval_failure_aborts_without_fallback_on_global_preflight_error() {
     };
     let mut writes = Vec::new();
     let history = TestHistory::default();
-    let result = evaluate(&nix, &history, false, &mut writes);
+    let result = evaluate(&nix, &history, &mut writes);
     assert!(matches!(result, Err(ref diag) if diag.kind == EvalFailureKind::LocalModule));
     assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
     assert_eq!(history.lookups.get(), 0);
@@ -729,7 +712,7 @@ fn batch_network_and_interrupted_abort_without_fallback() {
         };
         let mut writes = Vec::new();
         let history = TestHistory::default();
-        let result = evaluate(&nix, &history, false, &mut writes);
+        let result = evaluate(&nix, &history, &mut writes);
         assert!(matches!(result, Err(ref diag) if diag.kind == expected_kind));
         assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
         assert_eq!(history.lookups.get(), 0);
@@ -746,8 +729,8 @@ fn ordered_build_stops_at_its_position_and_primary_only_rejects_misses() {
         (vec![Primary], false),
         (vec![Primary, Build, LastKnownGood], true),
     ] {
-        let mut cfg = config(false);
-        cfg.fallback.strategy = FallbackStrategy::Ordered(order);
+        let mut cfg = config();
+        cfg.fallback.order = Some(order);
         let nix = TestNix {
             dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss(), cache_miss()])),
             ..Default::default()
@@ -765,7 +748,7 @@ fn ordered_build_stops_at_its_position_and_primary_only_rejects_misses() {
 
 #[test]
 fn disabled_resolution_goes_directly_to_system_validation() {
-    let mut cfg = config(true);
+    let mut cfg = config();
     cfg.fallback.enable = false;
     let nix = TestNix {
         discovery_failure: Some(NixFailureKind::NetworkInconclusive),
@@ -791,8 +774,8 @@ fn locked_rev(rev: &str) -> LockedSource {
 fn cache_step_resolves_from_earlier_release_and_records_release_override() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
-    let mut cfg = config(false);
-    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
         Primary,
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
@@ -831,8 +814,8 @@ fn cache_step_resolves_from_earlier_release_and_records_release_override() {
 fn cache_step_exhaustion_falls_through_to_last_known_good() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
-    let mut cfg = config(false);
-    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
         Primary,
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
@@ -870,8 +853,8 @@ fn cache_step_exhaustion_falls_through_to_last_known_good() {
 fn cache_step_inconclusive_network_error_aborts_without_fallback() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
-    let mut cfg = config(false);
-    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
         Primary,
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
@@ -899,8 +882,8 @@ fn cache_step_inconclusive_network_error_aborts_without_fallback() {
 fn cache_step_reuses_evaluated_pin_across_distinct_cache_steps() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
-    let mut cfg = config(false);
-    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
         Primary,
         Cache(CacheUrl::parse("https://cache-a.example").unwrap()),
         Cache(CacheUrl::parse("https://cache-b.example").unwrap()),
@@ -938,12 +921,12 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
     use crate::policy::FallbackStep::*;
 
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
-    let target = config(false).select_target(None).unwrap().clone();
+    let target = config().select_target(None).unwrap().clone();
 
     // 1. secondary = "absent", order = ["primary", "secondary"] -> fails without probing secondary.
-    let mut cfg = config(false);
+    let mut cfg = config();
     cfg.inputs.secondary = Some("absent".into());
-    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![Primary, Secondary]);
+    cfg.fallback.order = Some(vec![Primary, Secondary]);
     let nix = TestNix {
         dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
         ..Default::default()
@@ -978,7 +961,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
     );
 
     // 2. secondary = "absent", order = ["primary", "secondary", "last_known_good"] -> skips to LKG.
-    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![Primary, Secondary, LastKnownGood]);
+    cfg.fallback.order = Some(vec![Primary, Secondary, LastKnownGood]);
     let nix = TestNix {
         dry_runs: RefCell::new(VecDeque::from([
             cache_miss(),
@@ -1049,8 +1032,8 @@ fn secondary_probe_and_combined_verification_require_base_drv_path() {
     let base_ver_key = ".#nixosConfigurations.lambda.pkgs.editor.version".to_string();
 
     // 1. check_attr passes dry-run, but base {editor}.drvPath fails evaluation -> secondary rejected.
-    let mut cfg = config(false);
-    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![Primary, Secondary]);
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![Primary, Secondary]);
     let nix = TestNix {
         packages: Some(vec![editor.clone()]),
         dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),

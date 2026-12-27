@@ -504,8 +504,9 @@ mod tests {
 
     #[test]
     fn serializes_typed_package_source_as_kebab_case() {
-        let value = serde_json::to_value(record(PackageSource::LastKnownGood, "hello"))
-            .expect("serialize history");
+        let mut lkg_record = record(PackageSource::LastKnownGood, "hello");
+        lkg_record.packages.get_mut("hello").unwrap().locked = Some(locked());
+        let value = serde_json::to_value(lkg_record).expect("serialize history");
         assert_eq!(value["packages"]["hello"]["source"], "last-known-good");
         let parsed: ApprovedBuildRecord = serde_json::from_value(value).expect("parse history");
         assert_eq!(
@@ -680,5 +681,77 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err_sync, HistoryCommitError::Sync(_)));
+    }
+
+    #[test]
+    fn rejects_pinless_release_and_lkg_entries_while_accepting_primary() {
+        for source in ["last-known-good", "release"] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = JsonlHistoryStore::new(temp.path());
+            store.ensure_dir().unwrap();
+            let line = serde_json::json!({
+                "schemaVersion": 1,
+                "validatedAt": "2026-12-25T00:00:00Z",
+                "target": "lambda",
+                "commit": "deadbeef",
+                "primaryInput": "nixpkgs",
+                "primaryLocked": {
+                    "type": "github",
+                    "owner": "nixos",
+                    "repo": "nixpkgs",
+                    "rev": "abc123",
+                    "narHash": "sha256-abc"
+                },
+                "packages": {
+                    "hello": {
+                        "source": source
+                    }
+                }
+            });
+            fs::write(store.history_path(), format!("{line}\n")).unwrap();
+            let err_latest = store
+                .latest_for_target("lambda")
+                .expect_err("pinless fallback history must fail");
+            assert!(
+                matches!(err_latest, HistoryError::Invalid(_)),
+                "{err_latest:?}"
+            );
+            let err_lkg = store
+                .last_working_primary("lambda", "nixpkgs", "hello")
+                .expect_err("pinless fallback history must fail lookup");
+            assert!(matches!(err_lkg, HistoryError::Invalid(_)), "{err_lkg:?}");
+        }
+
+        // Primary entry with `locked: null` and `commit: null` is accepted and resolves via primary_locked.
+        let temp = tempfile::tempdir().unwrap();
+        let store = JsonlHistoryStore::new(temp.path());
+        store.ensure_dir().unwrap();
+        let primary_line = serde_json::json!({
+            "schemaVersion": 1,
+            "validatedAt": "2026-12-25T00:00:00Z",
+            "target": "lambda",
+            "commit": null,
+            "primaryInput": "nixpkgs",
+            "primaryLocked": {
+                "type": "github",
+                "owner": "nixos",
+                "repo": "nixpkgs",
+                "rev": "abc123",
+                "narHash": "sha256-abc"
+            },
+            "packages": {
+                "hello": {
+                    "source": "primary",
+                    "locked": null
+                }
+            }
+        });
+        fs::write(store.history_path(), format!("{primary_line}\n")).unwrap();
+        let lkg = store
+            .last_working_primary("lambda", "nixpkgs", "hello")
+            .expect("primary history should load")
+            .expect("primary entry resolves");
+        assert_eq!(lkg.locked, locked());
+        assert_eq!(lkg.approved_commit, None);
     }
 }

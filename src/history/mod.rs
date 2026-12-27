@@ -71,7 +71,7 @@ pub(crate) enum PackageSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(try_from = "RawPackageHistoryEntry", rename_all = "camelCase")]
 pub(crate) struct PackageHistoryEntry {
     pub(crate) source: PackageSource,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -82,6 +82,48 @@ pub(crate) struct PackageHistoryEntry {
     pub(crate) rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) locked: Option<LockedSource>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPackageHistoryEntry {
+    source: PackageSource,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default)]
+    rev: Option<String>,
+    #[serde(default)]
+    locked: Option<LockedSource>,
+}
+
+impl TryFrom<RawPackageHistoryEntry> for PackageHistoryEntry {
+    type Error = HistoryError;
+
+    fn try_from(raw: RawPackageHistoryEntry) -> Result<Self> {
+        if matches!(
+            raw.source,
+            PackageSource::Release | PackageSource::LastKnownGood
+        ) && raw.locked.is_none()
+        {
+            return Err(HistoryError::Invalid(format!(
+                "history entry with source '{}' requires a 'locked' source pin",
+                match raw.source {
+                    PackageSource::Release => "release",
+                    PackageSource::LastKnownGood => "last-known-good",
+                    PackageSource::Primary | PackageSource::Input => unreachable!(),
+                }
+            )));
+        }
+        Ok(Self {
+            source: raw.source,
+            version: raw.version,
+            input: raw.input,
+            rev: raw.rev,
+            locked: raw.locked,
+        })
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -104,8 +146,7 @@ pub(crate) struct LastKnownGood {
 }
 
 impl ApprovedBuildRecord {
-    /// Older last-known-good records lack a full pin. Never substitute
-    /// the global candidate revision for a missing package pin.
+    /// Returns the last-known-good primary revision pin recorded for this package.
     pub(crate) fn approved_primary(&self, entry: &PackageHistoryEntry) -> Option<LastKnownGood> {
         let locked = match entry.source {
             PackageSource::Primary => &self.primary_locked,

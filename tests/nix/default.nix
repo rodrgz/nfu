@@ -184,8 +184,8 @@ let
 
   moduleLockFile = builtins.toFile "nfu-module-test.lock" (builtins.toJSON multiTargetLock);
 
-  evalSystemModule =
-    module:
+  evalSystemModuleWith =
+    module: extraConfig:
     lib.evalModules {
       specialArgs.inputs.nixpkgs-stable = fakeStableSrc;
       modules = [
@@ -228,19 +228,17 @@ let
               primary = "nixpkgs";
               secondary = "nixpkgs-stable";
             };
-            fallback.remoteCaches = [
-              "https://cache.nixos.org"
-              "https://custom.cachix.org"
-            ];
-            fallback.remoteCacheCheck = false;
             packages = {
               mode = "explicit";
               include = [ "hello" ];
             };
           };
         }
+        extraConfig
       ];
     };
+
+  evalSystemModule = module: evalSystemModuleWith module { };
 
   evalNixosModule = evalSystemModule self.nixosModules.default;
   evalDarwinModule = evalSystemModule self.darwinModules.default;
@@ -622,26 +620,49 @@ in
             "-L"
             "{target}"
           ]
-        &&
-          evalNixosModule.config.programs.nfu._internal.spec.fallback.remoteCaches == [
-            "https://cache.nixos.org"
-            "https://custom.cachix.org"
-          ]
         && evalNixosModule.config.programs.nfu._internal.spec.packages.include == [ "hello" ]
         && evalNixosModule.config.programs.nfu.target == "lambda"
         && evalNixosModule.config.programs.nfu.applyOverlay == true
         && moduleOverlayApplied.qutebrowser.name == "qutebrowser-stable"
         && builtins.elem nfuPackage evalNixosModule.config.environment.systemPackages;
-      message = "nixosModules.default must export _internal.spec (including buildCommand and remoteCaches) and install nfu package";
+      message = "nixosModules.default must export _internal.spec (including buildCommand) and install nfu package";
     }
     {
       condition =
         darwinOverlayApplied.qutebrowser.name == "qutebrowser-stable"
-        && evalDarwinModule.config.programs.nfu._internal.spec.fallback.remoteCacheCheck == false
-        && !(evalDarwinModule.config.programs.nfu._internal.spec.fallback ? order)
+        && evalDarwinModule.config.programs.nfu._internal.spec.fallback == { }
         && !(evalDarwinModule.config.programs.nfu._internal.spec.packages ? exclude)
         && builtins.elem nfuPackage evalDarwinModule.config.environment.systemPackages;
       message = "darwinModules.default must apply the selected target overlay and install nfu";
+    }
+    {
+      condition =
+        (builtins.tryEval (
+          builtins.deepSeq
+            (evalSystemModuleWith self.nixosModules.default { }).config.programs.nfu._internal.spec
+            true
+        )).success
+        &&
+          lib.all
+            (
+              cfg:
+              !(builtins.tryEval (
+                builtins.deepSeq
+                  (evalSystemModuleWith self.nixosModules.default {
+                    programs.nfu.fallback = cfg;
+                  }).config.programs.nfu._internal.spec
+                  true
+              )).success
+            )
+            [
+              { preferBinaryCache = false; }
+              { preferSecondaryOverLastKnownGood = true; }
+              { allowSecondary = false; }
+              { allowLastKnownGood = false; }
+              { remoteCacheCheck = true; }
+              { remoteCaches = [ "https://cache.nixos.org" ]; }
+            ];
+      message = "removed legacy fallback module options must fail module evaluation";
     }
     {
       condition =

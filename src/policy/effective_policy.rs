@@ -1,11 +1,11 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::order::parse_order;
 use super::repo_config::{
-    FallbackConfig, FallbackStrategy, InputsConfig, LegacyFallbackOptions, PackagesConfig,
-    RawBuildCommand, RawFallback, RawPackages, RepoConfig,
+    FallbackConfig, InputsConfig, PackagesConfig, RawBuildCommand, RawPackages, RepoConfig,
 };
-use super::{PolicyError, Result, redacted_cache};
+use super::{FallbackStep, PolicyError, Result};
 
 /// Merged policy for a single target.
 #[derive(Debug, Clone)]
@@ -35,6 +35,14 @@ struct RawNixInputs {
     secondary: Option<Option<String>>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNixFallback {
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    order: Option<Option<Vec<String>>>,
+    enable: Option<bool>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawNixSpec {
@@ -43,7 +51,7 @@ struct RawNixSpec {
     #[serde(default)]
     inputs: RawNixInputs,
     #[serde(default)]
-    fallback: RawFallback,
+    fallback: RawNixFallback,
     #[serde(default)]
     packages: RawPackages,
 }
@@ -93,19 +101,29 @@ impl EffectivePolicy {
         }
 
         let mut fallback = base.fallback.clone();
-        parsed
-            .fallback
-            .apply_to(&mut fallback, "programs.nfu.fallback", &mut explicit)?;
+        match parsed.fallback.order {
+            Some(Some(order)) => {
+                fallback.order = Some(parse_order(&order, "programs.nfu.fallback")?);
+                explicit.push("order");
+            }
+            Some(None) => {
+                fallback.order = None;
+                explicit.push("order");
+            }
+            None => {}
+        }
+        if let Some(enable) = parsed.fallback.enable {
+            fallback.enable = enable;
+            explicit.push("enable");
+        }
         fallback.enable &= base.fallback.enable;
-        fallback.allow_secondary &= base.fallback.allow_secondary;
-        fallback.allow_last_known_good &= base.fallback.allow_last_known_good;
 
         let mut packages = base.packages.clone();
         parsed.packages.apply_to(&mut packages, &mut explicit);
         let mut diagnostics = base.diagnostics(&explicit, &inputs, &fallback);
         if explicit.contains(&"order")
-            && base.fallback.is_ordered()
-            && base.fallback.strategy != fallback.strategy
+            && base.fallback.order.is_some()
+            && base.fallback.order != fallback.order
         {
             diagnostics.push(
                 "conflicting fallback.order lists; applying the complete programs.nfu list".into(),
@@ -119,6 +137,10 @@ impl EffectivePolicy {
             fallback,
             packages,
         })
+    }
+
+    pub(crate) fn fallback_steps(&self) -> Vec<FallbackStep> {
+        self.fallback.steps(self.inputs.secondary.is_some())
     }
 }
 
@@ -154,78 +176,24 @@ impl RepoConfig {
         ] {
             messages.push(format!("{key} from {}", origin(key)));
         }
-        let mut flag = |name: &str, value: bool, base: bool, veto: bool| {
-            let source = if veto && !base && self.explicit.contains(&name) {
-                "nfu.toml"
-            } else {
-                origin(name)
-            };
-            messages.push(format!("fallback.{name}={value} ({source})"));
-            if base != value && module.contains(&name) && self.explicit.contains(&name) {
-                messages.push(format!("conflicting fallback.{name}; applying {source}"));
-            }
+        let enable_source = if !self.fallback.enable && self.explicit.contains(&"enable") {
+            "nfu.toml"
+        } else {
+            origin("enable")
         };
-        flag("enable", fallback.enable, self.fallback.enable, true);
-        flag(
-            "allow_secondary",
-            fallback.allow_secondary,
-            self.fallback.allow_secondary,
-            true,
-        );
-        flag(
-            "allow_last_known_good",
-            fallback.allow_last_known_good,
-            self.fallback.allow_last_known_good,
-            true,
-        );
-        match &fallback.strategy {
-            FallbackStrategy::Ordered(_) => {
-                messages.push(format!("fallback.order from {}", origin("order")));
-            }
-            FallbackStrategy::Legacy(legacy) => {
-                let default_legacy = LegacyFallbackOptions::default();
-                let base_legacy = match &self.fallback.strategy {
-                    FallbackStrategy::Legacy(base) => base,
-                    FallbackStrategy::Ordered(_) => &default_legacy,
-                };
-                flag(
-                    "prefer_binary_cache",
-                    legacy.prefer_binary_cache,
-                    base_legacy.prefer_binary_cache,
-                    false,
-                );
-                flag(
-                    "prefer_secondary_over_last_known_good",
-                    legacy.prefer_secondary_over_last_known_good,
-                    base_legacy.prefer_secondary_over_last_known_good,
-                    false,
-                );
-                flag(
-                    "remote_cache_check",
-                    legacy.remote_cache_check,
-                    base_legacy.remote_cache_check,
-                    false,
-                );
-                let caches = legacy
-                    .remote_caches
-                    .iter()
-                    .map(|url| redacted_cache(url))
-                    .collect::<Vec<_>>();
-                messages.push(format!(
-                    "fallback.remote_caches={caches:?} ({})",
-                    origin("remote_caches")
-                ));
-                if self.explicit.contains(&"remote_caches")
-                    && module.contains(&"remote_caches")
-                    && base_legacy.remote_caches != legacy.remote_caches
-                {
-                    messages.push(
-                        "conflicting remote_caches; applying programs.nfu.fallback.remoteCaches"
-                            .into(),
-                    );
-                }
-            }
+        messages.push(format!(
+            "fallback.enable={} ({enable_source})",
+            fallback.enable
+        ));
+        if self.fallback.enable != fallback.enable
+            && module.contains(&"enable")
+            && self.explicit.contains(&"enable")
+        {
+            messages.push(format!(
+                "conflicting fallback.enable; applying {enable_source}"
+            ));
         }
+        messages.push(format!("fallback.order from {}", origin("order")));
         messages
     }
 }
@@ -301,7 +269,7 @@ attr = "nixosConfigurations.lambda"
     }
 
     #[test]
-    fn rejects_invalid_order_and_migration_conflicts() {
+    fn rejects_invalid_order_entries() {
         for invalid in [
             "[]",
             r#"["secondary"]"#,
@@ -317,17 +285,6 @@ attr = "nixosConfigurations.lambda"
         ] {
             assert!(config(&format!("order = {invalid}")).is_err(), "{invalid}");
         }
-        let err = config("order = ['primary']\nallow_secondary = false\nremote_caches = []")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("allow_secondary")
-                && err.contains("remote_caches")
-                && err.contains("migrate")
-        );
-        let spec = serde_json::json!({"version":1,"fallback":{"order":["primary"],"remoteCacheCheck":false}});
-        let err = EffectivePolicy::from_nix_spec(&spec, &config("").unwrap()).unwrap_err();
-        assert!(err.to_string().contains("remote_cache_check"));
     }
 
     #[test]
@@ -337,7 +294,7 @@ attr = "nixosConfigurations.lambda"
             "order = ['primary','cache:{url}','build','cache:http://[::1]:8000','last_known_good']"
         ))
         .unwrap();
-        let steps = cfg.fallback.steps();
+        let steps = cfg.fallback_policy().fallback_steps();
         assert_eq!(
             steps,
             vec![
@@ -351,7 +308,7 @@ attr = "nixosConfigurations.lambda"
         assert_eq!(steps[1].to_string(), "cache:https://example.org:1234");
         let spec = serde_json::json!({"version":1,"fallback":{"order":["primary"]}});
         let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
-        assert_eq!(policy.fallback.steps(), [Primary]);
+        assert_eq!(policy.fallback_steps(), [Primary]);
         assert!(
             policy
                 .diagnostics
@@ -362,27 +319,8 @@ attr = "nixosConfigurations.lambda"
     }
 
     #[test]
-    fn order_does_not_inherit_legacy_permissions_or_checks() {
-        let cfg = config(
-            "prefer_binary_cache = false\nallow_secondary = false\nremote_cache_check = true",
-        )
-        .unwrap();
-        let spec = serde_json::json!({"version":1,"fallback":{"order":["primary","secondary","last_known_good"]}});
-        let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
-        assert_eq!(policy.fallback.steps(), [Primary, LastKnownGood]);
-        assert!(policy.fallback.prefer_binary_cache());
-        assert!(!policy.fallback.remote_cache_check());
-
-        let cfg = config("order = ['primary','build','last_known_good']").unwrap();
-        let spec = serde_json::json!({"version":1,"fallback":{"allowLastKnownGood":false,"allowSecondary":true,"remoteCacheCheck":true}});
-        let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
-        assert_eq!(policy.fallback.steps(), [Primary, Build]);
-        assert!(!policy.fallback.remote_cache_check());
-    }
-
-    #[test]
     fn module_spec_requires_version_1_and_merges_explicit_fields_only() {
-        let cfg = config("prefer_binary_cache = false\nremote_cache_check = true\nremote_caches = ['https://cache.example.org']").unwrap();
+        let cfg = config("order = ['primary', 'last_known_good']").unwrap();
 
         // Missing version or version != 1 (such as 2) must be rejected.
         for bad in [
@@ -395,29 +333,34 @@ attr = "nixosConfigurations.lambda"
             assert!(err.to_string().contains("version"), "{err}");
         }
 
-        // Minimal v1 spec omits packages/inputs -> inherits TOML values.
+        // Minimal v1 spec omits packages/inputs/fallback -> inherits TOML values.
         let omitted = EffectivePolicy::from_nix_spec(&serde_json::json!({"version": 1}), &cfg)
             .expect("v1 spec with omitted fields");
         assert_eq!(omitted.inputs.primary, "rolling");
         assert_eq!(omitted.inputs.secondary.as_deref(), Some("stable"));
         assert_eq!(omitted.build_command, cfg.build_command);
         assert_eq!(omitted.packages.include, ["qutebrowser"]);
+        assert_eq!(omitted.fallback_steps(), [Primary, LastKnownGood]);
 
         // Explicit defaults in v1 (such as `include = []`, `secondary = null`, `buildCommand = null`) override TOML.
         let explicit = serde_json::json!({
             "version": 1,
             "inputs": {"primary": "nixpkgs", "secondary": null},
             "buildCommand": null,
-            "fallback": {"preferBinaryCache": true, "remoteCacheCheck": false, "remoteCaches": []},
+            "fallback": {"order": ["primary", "cache:https://cache.example.org"]},
             "packages": {"include": []}
         });
         let policy = EffectivePolicy::from_nix_spec(&explicit, &cfg).unwrap();
         assert_eq!(policy.inputs.primary, "nixpkgs");
         assert_eq!(policy.inputs.secondary, None);
         assert_eq!(policy.build_command, None);
-        assert!(policy.fallback.prefer_binary_cache());
-        assert!(!policy.fallback.remote_cache_check());
-        assert!(policy.fallback.remote_caches().is_empty());
+        assert_eq!(
+            policy.fallback_steps(),
+            [
+                Primary,
+                Cache(CacheUrl::parse("https://cache.example.org").unwrap())
+            ]
+        );
         assert!(policy.packages.include.is_empty());
         assert_eq!(
             policy.packages.policy["qutebrowser"].allow_local_build,
@@ -427,7 +370,7 @@ attr = "nixosConfigurations.lambda"
             policy
                 .diagnostics
                 .iter()
-                .any(|m| m.contains("conflicting remote_caches"))
+                .any(|m| m.contains("conflicting fallback.order"))
         );
     }
 
@@ -437,7 +380,6 @@ attr = "nixosConfigurations.lambda"
             r#"
 [fallback]
 enable = false
-allow_secondary = false
 [targets.lambda]
 type = "nixos"
 attr = "nixosConfigurations.lambda"
@@ -447,15 +389,16 @@ attr = "nixosConfigurations.lambda"
         let spec = serde_json::json!({
             "version": 1,
             "inputs": { "secondary": "nixpkgs-stable" },
-            "fallback": { "enable": true, "allowSecondary": true }
+            "fallback": { "enable": true }
         });
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
         assert!(!policy.fallback.enable);
+        assert_eq!(policy.fallback_steps(), [Primary]);
 
         base.fallback.enable = true;
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
         assert!(policy.fallback.enable);
-        assert!(!policy.fallback.allow_secondary);
+        assert_eq!(policy.fallback_steps(), [Primary, LastKnownGood, Secondary]);
     }
 
     #[test]
@@ -464,6 +407,8 @@ attr = "nixosConfigurations.lambda"
             r#"
 [inputs]
 secondary = "release"
+[fallback]
+order = ["primary", "secondary"]
 [targets.host]
 type = "nixos"
 attr = "nixosConfigurations.host"
@@ -476,17 +421,11 @@ attr = "nixosConfigurations.host"
             "inputs": { "primary": "nixpkgs", "secondary": null },
             "fallback": {
                 "enable": false,
-                "preferBinaryCache": false,
-                "preferSecondaryOverLastKnownGood": true,
-                "allowSecondary": false,
-                "allowLastKnownGood": false,
-                "remoteCacheCheck": true,
-                "remoteCaches": ["https://cache.nixos.org"]
+                "order": ["primary", "build", "last_known_good"]
             },
             "packages": { "mode": "auto", "exclude": ["fish"] }
         });
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).expect("valid spec");
-        assert_eq!(policy.inputs.secondary, None);
         assert_eq!(policy.inputs.secondary, None);
         assert_eq!(
             policy.build_command,
@@ -499,18 +438,88 @@ attr = "nixosConfigurations.host"
             ])
         );
         assert!(!policy.fallback.enable);
-        assert!(!policy.fallback.prefer_binary_cache());
-        assert!(matches!(
-            &policy.fallback.strategy,
-            FallbackStrategy::Legacy(legacy) if legacy.prefer_secondary_over_last_known_good
-        ));
-        assert!(!policy.fallback.allow_secondary);
-        assert!(!policy.fallback.allow_last_known_good);
-        assert!(policy.fallback.remote_cache_check());
-        assert_eq!(policy.fallback.remote_caches(), ["https://cache.nixos.org"]);
+        assert_eq!(
+            policy.fallback.order,
+            Some(vec![Primary, Build, LastKnownGood])
+        );
+        assert_eq!(policy.fallback_steps(), [Primary]);
         assert_eq!(policy.packages.mode, PackageMode::Auto);
         assert_eq!(policy.packages.exclude, vec!["fish".to_string()]);
         assert_eq!(base.targets["host"].target_type, TargetType::Nixos);
+    }
+
+    #[test]
+    fn order_only_fallback_rejects_legacy_keys_and_computes_default_steps() {
+        for legacy_toml_key in [
+            "prefer_binary_cache = false",
+            "prefer_secondary_over_last_known_good = true",
+            "allow_secondary = false",
+            "allow_last_known_good = false",
+            "remote_cache_check = true",
+            r#"remote_caches = ["https://cache.nixos.org"]"#,
+        ] {
+            let err = config(legacy_toml_key).expect_err("legacy TOML key must fail");
+            let msg = err.to_string();
+            let key_name = legacy_toml_key.split([' ', '=']).next().unwrap();
+            assert!(msg.contains(key_name), "expected {key_name} in {msg}");
+        }
+
+        let base = config("").unwrap();
+        for legacy_nix_key in [
+            serde_json::json!({"version": 1, "fallback": {"preferBinaryCache": false}}),
+            serde_json::json!({"version": 1, "fallback": {"preferSecondaryOverLastKnownGood": true}}),
+            serde_json::json!({"version": 1, "fallback": {"allowSecondary": false}}),
+            serde_json::json!({"version": 1, "fallback": {"allowLastKnownGood": false}}),
+            serde_json::json!({"version": 1, "fallback": {"remoteCacheCheck": true}}),
+            serde_json::json!({"version": 1, "fallback": {"remoteCaches": ["https://cache.nixos.org"]}}),
+        ] {
+            assert!(
+                EffectivePolicy::from_nix_spec(&legacy_nix_key, &base).is_err(),
+                "legacy nix key must fail: {legacy_nix_key}"
+            );
+        }
+
+        // Omitted order with secondary configured -> [Primary, LastKnownGood, Secondary]
+        assert_eq!(
+            base.fallback_policy().fallback_steps(),
+            vec![Primary, LastKnownGood, Secondary]
+        );
+
+        // Omitted order without secondary (or secondary = "") -> [Primary, LastKnownGood]
+        let no_secondary = RepoConfig::parse_toml(
+            r#"
+[inputs]
+primary = "nixpkgs"
+secondary = ""
+[targets.lambda]
+type = "nixos"
+attr = "nixosConfigurations.lambda"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            no_secondary.fallback_policy().fallback_steps(),
+            vec![Primary, LastKnownGood]
+        );
+
+        // Nix module overrides secondary = null and order = null -> clears inherited order/secondary
+        let with_order = config("order = ['primary', 'secondary']").unwrap();
+        let cleared = EffectivePolicy::from_nix_spec(
+            &serde_json::json!({
+                "version": 1,
+                "inputs": { "secondary": null },
+                "fallback": { "order": null }
+            }),
+            &with_order,
+        )
+        .unwrap();
+        assert_eq!(cleared.inputs.secondary, None);
+        assert_eq!(cleared.fallback.order, None);
+        assert_eq!(cleared.fallback_steps(), vec![Primary, LastKnownGood]);
+
+        // fallback.enable = false -> [Primary]
+        let disabled = config("enable = false").unwrap();
+        assert_eq!(disabled.fallback_policy().fallback_steps(), vec![Primary]);
     }
 
     #[test]

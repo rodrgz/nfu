@@ -40,23 +40,17 @@ In a module, use the same strings in `programs.nfu.fallback.order`. Each package
 | `last_known_good` | Probe the last approved primary revision for this target, input and attribute against the new configuration. |
 | `secondary` | Probe the named secondary input when configured. |
 
-A package policy with `allow_local_build = true` permits an immediate primary build. With an explicit order, history and secondary must pass the binary check. The legacy configuration applies the per-package permission to all three inputs. The archive always requires a binary closure. The cache URL selects a store for inspection. Nix still uses your own substituters and trust settings during validation. A publication can exist while its package or a dependency is missing. If a query is inconclusive, the transaction stops.
+A package policy with `allow_local_build = true` permits an immediate local build on `primary`. Earlier archive, `last_known_good`, and `secondary` attempts still require a binary cache hit. The archive always requires a binary closure. The cache URL selects a store for inspection. Nix still uses your own substituters and trust settings during validation. A publication can exist while its package or a dependency is missing. If a query is inconclusive, the transaction stops.
 
 The channel comes from the original reference and resolved GitHub source for NixOS/nixpkgs in the candidate lock. The CLI reads the public nix-releases S3 index using curl, verifies full revisions and asks Nix for their fixed sources. It shares listing pages and pins across probes. Forks, ambiguous channels and candidates absent from the archive skip this step. Use `-v` to see policy sources, revisions, rejected attempts and listing costs. The lookup uses no Git history walk and needs no npc installation.
 
-Apply the overlay to the same package set the target exposes, including when setting `applyOverlay = false`. The CLI checks the pinned revision on the selected package. Commit both locks. Lock format 1 accepts `source = "release"`. Upgrade both the CLI and the Nix library together. Older readers reject this source. The overlay uses the stored revision and narHash directly, so another checkout can build without the CLI, the release index or local history.
+Apply the overlay to the same package set the target exposes, including when setting `applyOverlay = false`. The CLI checks the pinned revision on the selected package. Commit both locks. Lock format 1 accepts `source = "release"`. The overlay uses the stored revision and narHash directly, so another checkout can build without the CLI, the release index or local history.
 
-### Migrating fallback settings
-
-Without an explicit order, the existing primary, history and optional secondary policy applies. Publication search is opt-in. Replace the legacy keys in the same configuration source together.
-
-- Replace `prefer_secondary_over_last_known_good` with the desired list order. Omit a disabled step in place of `allow_secondary` or `allow_last_known_good`.
-- Replace `prefer_binary_cache = false` with an explicit `build` position to permit a primary build after a miss.
-- `remote_cache_check` and `remote_caches` verify known candidates. Keep that configuration for the previous behavior. A `cache:<url>` step searches earlier revisions after the primary fails.
+When `order` is omitted, the default order is `["primary", "last_known_good", "secondary"]` if `inputs.secondary` is configured, and `["primary", "last_known_good"]` when `inputs.secondary` is omitted or null. Unknown keys in `[fallback]` fail configuration parsing.
 
 The module specification exports only explicitly defined options (`version = 1`). An explicit empty list or null clears an inherited value where the option permits it.
 
-Explicit module values take priority over TOML, followed by defaults. A module list replaces the entire TOML list. Neither source can re-enable fallback or alternatives vetoed by the other source. A declared secondary input alone cannot add a step to an explicit list.
+Explicit module values take priority over TOML, followed by defaults. A module list replaces the entire TOML list. Neither source can re-enable `fallback.enable` if the other source sets it to `false`. A declared secondary input alone cannot add a step to an explicit list.
 
 ### Validation and recovery
 
@@ -155,7 +149,7 @@ exclude = []
 - `build_command` accepts an executable shorthand or an argument list. `{target}` expands to the build installable. It applies to streamed builds with `-v`. `--json` disables streaming and uses the standard build command.
 - `checks` defaults to `true`. Set it to `false` under a target to skip `nix flake check` for that target. The final build still runs.
 - `packages.include` adds package names. `packages.exclude` filters auto discovery. A `[packages.policy."foo.bar"]` table can set `allow_local_build` and `check_attr`. Unknown keys fail parsing. Check the reported table and key when upgrading.
-- With the module enabled, the exported policy can override the TOML defaults. Setting `fallback.enable = false` or `fallback.allow_secondary = false` in TOML takes precedence even when the module enables that option. Keep target definitions and lock paths in `nfu.toml`.
+- With the module enabled, the exported policy can override the TOML defaults. Setting `fallback.enable = false` in TOML takes precedence even when the module enables that option. Keep target definitions and lock paths in `nfu.toml`.
 
 Omitting `secondary` in `[inputs]` or setting it to `""` disables the secondary input. `nfu init` fills it in when it finds a separate root input named `secondary`, `nixpkgs-stable`, or `stable` in `flake.lock`. A hand-written file without `packages.mode` defaults to `explicit`. To manage a nested package and probe a different attribute, replace the packages table above with this example.
 

@@ -1,5 +1,4 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -252,32 +251,6 @@ impl BuildProbePort for NixCliAdapter {
         let output = Self::run_raw_command(cwd, &args, false)?;
         let (_, stderr) = check_command_output(|| format_command("nix", &args), &output, None)?;
         Ok(parse_dry_run_output(&stderr))
-    }
-
-    fn configured_substituters(&self, cwd: &Path) -> Vec<String> {
-        let mut urls = Vec::new();
-        let mut seen = HashSet::new();
-        for key in ["substituters", "extra-substituters"] {
-            let args = ["config", "show", key];
-            let Ok(output) = Self::run_raw_command(cwd, &args, false) else {
-                continue;
-            };
-            if !output.status.success() {
-                continue;
-            }
-            let stdout = output.stdout_lossy();
-            for token in stdout.split_whitespace() {
-                if !token.is_empty() && !seen.contains(token) {
-                    let owned = token.to_owned();
-                    seen.insert(owned.clone());
-                    urls.push(owned);
-                }
-            }
-        }
-        if urls.is_empty() {
-            urls.push(remote_cache::DEFAULT_REMOTE_CACHE.to_string());
-        }
-        urls
     }
 
     fn missing_remote_path(
@@ -608,7 +581,7 @@ error:
 
        error: The option `programs.nfu.fallback.allowStable' does not exist.
 
-       Did you mean `programs.nfu.fallback.allowSecondary'?
+       Did you mean `programs.nfu.fallback.order'?
 ";
         assert_eq!(
             first_meaningful_line(trace).as_deref(),

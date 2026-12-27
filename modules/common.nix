@@ -95,7 +95,9 @@ in
         description = ''
           Ordered package attempts starting with primary. Subsequent entries
           may be cache:<url>, last_known_good, secondary or build.
-          Leave null to inherit the TOML order or use legacy settings.
+          Leave null to inherit the TOML order or default to
+          ["primary", "last_known_good", "secondary"] when inputs.secondary is
+          configured (otherwise ["primary", "last_known_good"]).
         '';
       };
 
@@ -103,45 +105,6 @@ in
         type = types.bool;
         default = true;
         description = "Enable automatic per-package fallback when the primary package cannot be used.";
-      };
-
-      preferBinaryCache = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Query binary caches before allowing local builds on managed packages.";
-      };
-
-      preferSecondaryOverLastKnownGood = mkOption {
-        type = types.bool;
-        default = false;
-        description = "Try the secondary input before the last validated primary revision when both are enabled.";
-      };
-
-      allowSecondary = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Allow falling back to the configured secondary nixpkgs input.";
-      };
-
-      allowLastKnownGood = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Allow falling back to the last validated primary nixpkgs revision for a package.";
-      };
-
-      remoteCacheCheck = mkOption {
-        type = types.bool;
-        default = false;
-        description = "When true, also verify transitive closure availability on remote binary caches.";
-      };
-
-      remoteCaches = mkOption {
-        type = types.listOf types.str;
-        default = [ ];
-        description = ''
-          Remote binary cache URLs checked when remoteCacheCheck is true.
-          When empty, nfu uses the configured Nix substituters (falling back to https://cache.nixos.org).
-        '';
       };
     };
 

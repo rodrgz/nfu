@@ -9,7 +9,7 @@ Each update starts with the new primary revision in an isolated Git worktree. Wh
 order = ["primary", "cache:https://cache.nixos.org", "last_known_good"]
 ```
 
-The search checks up to ten earlier publications of the same official channel. It runs only when you include a cache step. A successful update records the selected source in `nfu.lock`. When the primary recovers, the next validated update removes the override. See [fallback order and migration](docs/reference.md#inputs-and-fallback-order).
+The search checks up to ten earlier publications of the same official channel. It runs only when you include a cache step. A successful update records the selected source in `nfu.lock`. When the primary recovers, the next validated update removes the override. See [fallback order](docs/reference.md#inputs-and-fallback-order).
 
 ## Guarantees
 

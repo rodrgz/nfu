@@ -80,9 +80,6 @@ checks = true
 
 [fallback]
 enable = true
-prefer_binary_cache = true
-allow_secondary = true
-allow_last_known_good = true
 
 [packages]
 mode = "explicit"
@@ -115,11 +112,7 @@ qb_override_source() {{
   if [ ! -f "$lock_file" ]; then echo "primary"; return; fi
   if grep -q '"source": "input"' "$lock_file"; then
     echo "stable"
-  elif grep -q '"source": "release"' "$lock_file"; then
-    if [ -f "$STATE_DIR/old-reader" ]; then
-      echo "error: nfu.lock: override 'qutebrowser' has unsupported source 'release' (expected 'input' or 'last-known-good')" >&2
-      return 1
-    fi
+  elif [ "$lock_file" != "primary" ] && grep -q '"source": "release"' "$lock_file"; then
     sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1
   elif grep -q '"source": "last-known-good"' "$lock_file"; then
     rev=$(sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1)
@@ -689,8 +682,8 @@ fn custom_inputs_can_swap_roles_without_reusing_the_previous_primary_history() {
         .replace("primary = \"nixpkgs\"", "primary = \"rolling\"")
         .replace("secondary = \"nixpkgs-stable\"", "secondary = \"release\"")
         .replace(
-            "allow_secondary = true",
-            "prefer_secondary_over_last_known_good = true",
+            "[fallback]\nenable = true",
+            "[fallback]\nenable = true\norder = [\"primary\", \"secondary\", \"last_known_good\"]",
         );
     fs::write(&path, &config).unwrap();
     h.git(&["commit", "-am", "test: configure custom inputs"]);
@@ -717,8 +710,8 @@ fn custom_inputs_can_swap_roles_without_reusing_the_previous_primary_history() {
                     .replace(r#"primary = "rolling""#, r#"primary = "release""#)
                     .replace(r#"secondary = "release""#, r#"secondary = "rolling""#)
                     .replace(
-                        "prefer_secondary_over_last_known_good = true",
-                        "prefer_secondary_over_last_known_good = false",
+                        r#"order = ["primary", "secondary", "last_known_good"]"#,
+                        r#"order = ["primary", "last_known_good", "secondary"]"#,
                     ),
             )
             .unwrap();
@@ -866,12 +859,9 @@ fn verbose_build_in_pipe_preserves_network_diagnostic_and_aborts_fallback() {
     h.set_state("rule-rev-N:primary", "cache-miss");
     h.set_state("build-rev-N:primary", "network");
     let config_path = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&config_path).unwrap();
-    fs::write(
-        config_path,
-        config.replace("prefer_binary_cache = true", "prefer_binary_cache = false"),
-    )
-    .unwrap();
+    let mut config = fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[packages.policy.qutebrowser]\nallow_local_build = true\n");
+    fs::write(config_path, config).unwrap();
 
     let before = h.read_flake_lock();
     let out = h.run_nfu(&["update", "-v"]);
@@ -1129,64 +1119,6 @@ include = []
 }
 
 #[test]
-fn multiple_remote_caches_support_split_closures_and_detect_missing_deps() {
-    let h = TestHarness::new("multi-remote-cache");
-    fs::write(
-        h.repo_dir.join("nfu.toml"),
-        r#"version = 1
-lock_file = "nfu.lock"
-
-[inputs]
-primary = "nixpkgs"
-secondary = "nixpkgs-stable"
-
-[targets.lambda]
-type = "nixos"
-attr = "nixosConfigurations.lambda"
-checks = true
-
-[fallback]
-enable = true
-prefer_binary_cache = true
-allow_secondary = true
-allow_last_known_good = true
-remote_cache_check = true
-remote_caches = ["https://cache.nixos.org", "https://custom.cachix.org"]
-
-[packages]
-mode = "explicit"
-include = ["qutebrowser"]
-"#,
-    )
-    .unwrap();
-    h.git(&["add", "nfu.toml"]);
-    h.git(&["commit", "-m", "chore: enable multi-cache remote check"]);
-
-    // 1. Package hosted on custom.cachix.org referencing base-glibc on cache.nixos.org -> passes primary!
-    h.set_next_flake_lock("rev-SPLIT", "sha256-hash-SPLIT=", "other-SPLIT");
-    let out_split = h.run_nfu(&["plan"]);
-    assert!(
-        out_split.status.success(),
-        "split-cache plan failed: {}",
-        String::from_utf8_lossy(&out_split.stderr)
-    );
-    let stdout_split = String::from_utf8_lossy(&out_split.stdout);
-    assert!(stdout_split.contains("Overrides: none active"));
-
-    // 2. Package references missing-dep absent from ALL caches -> falls back to nixpkgs-stable!
-    h.set_next_flake_lock("rev-MISS", "sha256-hash-MISS=", "other-MISS");
-    let out_miss = h.run_nfu(&["plan"]);
-    assert!(
-        out_miss.status.success(),
-        "missing-dep plan failed: {}",
-        String::from_utf8_lossy(&out_miss.stderr)
-    );
-    let stdout_miss = String::from_utf8_lossy(&out_miss.stdout);
-    assert!(stdout_miss.contains("[opened] qutebrowser"));
-    assert!(stdout_miss.contains("nixpkgs-stable"));
-}
-
-#[test]
 fn toctou_aborts_if_base_repo_changes_during_validation() {
     let h = TestHarness::new("toctou");
     // Seed initial history so bootstrap doesn't trigger the hook prematurely.
@@ -1363,7 +1295,7 @@ fn sequential_input_updates_before_commit_preserve_previous_edits() {
 }
 
 #[test]
-fn plan_preserves_local_build_notice_when_fallback_resolves_via_stable() {
+fn plan_allows_local_build_only_on_primary_not_secondary() {
     let h = TestHarness::new("plan-local-build-stable");
     let config_path = h.repo_dir.join("nfu.toml");
     let mut config = fs::read_to_string(&config_path).unwrap();
@@ -1372,9 +1304,9 @@ fn plan_preserves_local_build_notice_when_fallback_resolves_via_stable() {
     h.git(&["add", "nfu.toml"]);
     h.git(&["commit", "-m", "chore: allow local build for qutebrowser"]);
 
+    // 1. Primary cache miss with allow_local_build = true plans local build on primary with notice.
     h.set_next_flake_lock("rev-LB", "sha256-hash-LB=", "other-LB");
-    h.set_state("rule-rev-LB:primary", "eval-fail");
-    h.set_state("rule-rev-LB:stable", "cache-miss");
+    h.set_state("rule-rev-LB:primary", "cache-miss");
 
     let out = h.run_nfu(&["plan", "--json"]);
     assert!(
@@ -1383,9 +1315,10 @@ fn plan_preserves_local_build_notice_when_fallback_resolves_via_stable() {
         String::from_utf8_lossy(&out.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid plan JSON");
-    assert_eq!(
-        report["activeOverrides"]["qutebrowser"]["input"],
-        "nixpkgs-stable"
+    assert!(
+        report["activeOverrides"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
     );
     let notes = report["notes"].as_array().expect("notes array");
     assert!(
@@ -1395,6 +1328,14 @@ fn plan_preserves_local_build_notice_when_fallback_resolves_via_stable() {
         }),
         "expected local build note for qutebrowser, got: {notes:?}"
     );
+
+    // 2. Secondary cache miss rejects local build even when allow_local_build = true.
+    h.set_state("rule-rev-LB:primary", "eval-fail");
+    h.set_state("rule-rev-LB:stable", "cache-miss");
+    let out_sec = h.run_nfu(&["plan", "--json"]);
+    assert!(!out_sec.status.success());
+    let stderr = String::from_utf8_lossy(&out_sec.stderr);
+    assert!(stderr.contains("requires local build"), "{stderr}");
 }
 
 #[test]
@@ -1799,16 +1740,11 @@ fn archive_fixture() -> TestHarness {
     let h = TestHarness::new("archive");
     let config = h.repo_dir.join("nfu.toml");
     let original = fs::read_to_string(&config).unwrap();
-    let start = original.find("prefer_binary_cache").unwrap();
-    let end = original.find("[packages]").unwrap();
     fs::write(
         &config,
-        format!(
-            r#"{}order = ["primary", "cache:https://cache.nixos.org", "last_known_good"]
-
-{}"#,
-            &original[..start],
-            &original[end..]
+        original.replace(
+            "[fallback]\nenable = true",
+            "[fallback]\nenable = true\norder = [\"primary\", \"cache:https://cache.nixos.org\", \"last_known_good\"]",
         ),
     )
     .unwrap();
@@ -1895,26 +1831,6 @@ fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
         reused.contains("last-known-good") && reused.contains(&"c".repeat(40)),
         "{reused}"
     );
-}
-
-#[test]
-fn old_lock_reader_identifies_the_target_library_before_promotion() {
-    let h = archive_fixture();
-    let before = (h.read_flake_lock(), h.read_nfu_lock());
-    h.set_state("old-reader", "1");
-    let out = h.run_nfu(&["update"]);
-    let message = String::from_utf8_lossy(&out.stderr);
-    let rev = "b".repeat(40);
-    assert!(!out.status.success());
-    assert!(
-        message.contains(&format!("cannot verify 'qutebrowser' at {rev}"))
-            && message.contains("Update the target flake's nfu input"),
-        "{message}"
-    );
-    assert!(!message.contains("applies nfu.lib.mkOverlay"), "{message}");
-    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), before);
-    let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
-    assert!(log.contains("has unsupported source 'release'"), "{log}");
 }
 
 #[test]

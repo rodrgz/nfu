@@ -13,9 +13,7 @@ checks = false
 
 [fallback]
 enable = true
-prefer_binary_cache = true
-allow_secondary = true
-allow_last_known_good = true
+order = ["primary", "last_known_good", "secondary"]
 
 [packages]
 mode = "explicit"

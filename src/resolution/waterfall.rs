@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::history::HistoryReadPort;
@@ -40,9 +40,8 @@ pub(crate) struct EvaluationContext<'a> {
 }
 
 struct BatchDryRunSummary {
-    raw_built_set: HashSet<String>,
+    batch_failed_eval: bool,
     has_non_trivial_builds: bool,
-    force_individual_probe: bool,
 }
 
 #[derive(Default)]
@@ -56,7 +55,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
 ) -> Result<CandidateEvalResult, EvalDiag> {
     let mut worktree_lock = context.worktree_lock.clone();
     let policy = prepare_candidate_policy(context, &mut worktree_lock)?;
-    let steps = policy.fallback.steps();
+    let steps = policy.fallback_steps();
     log_policy_overview(context, &policy, &steps);
 
     if !policy.fallback.enable {
@@ -317,18 +316,11 @@ fn run_batch_primary_dry_run(
             batch_plan.will_be_fetched.len()
         )));
     }
-    let raw_built_set: HashSet<String> = batch_plan.will_be_built.into_iter().collect();
     let has_non_trivial_builds = !non_trivial_batch.is_empty();
-    let any_direct_drv_match = packages
-        .iter()
-        .any(|p| p.eval_ok && !p.drv_path.is_empty() && raw_built_set.contains(&p.drv_path));
-    let force_individual_probe =
-        batch_failed_eval || (has_non_trivial_builds && !any_direct_drv_match);
 
     Ok(BatchDryRunSummary {
-        raw_built_set,
+        batch_failed_eval,
         has_non_trivial_builds,
-        force_individual_probe,
     })
 }
 
@@ -367,13 +359,8 @@ impl PackageResolver<'_> {
             .pkg_installable(&pkg.check_attr)
             .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
 
-        let primary_needs_probe = !pkg.eval_ok
-            || batch.force_individual_probe
-            || (policy.fallback.is_ordered() && batch.has_non_trivial_builds)
-            || (batch.has_non_trivial_builds
-                && !pkg.drv_path.is_empty()
-                && batch.raw_built_set.contains(&pkg.drv_path))
-            || policy.fallback.remote_cache_check();
+        let primary_needs_probe =
+            !pkg.eval_ok || batch.batch_failed_eval || batch.has_non_trivial_builds;
 
         if !primary_needs_probe {
             // Fast path: 0 local builds in batched dry-run -> approved on primary!
@@ -706,19 +693,9 @@ fn package_installable(target: &TargetConfig, attr: &str) -> Result<String, Eval
 }
 
 fn overlay_failure(attr: &str, rev: &str, error: Option<&NixFailure>) -> EvalDiag {
-    let context = format!("cannot verify '{attr}' at {rev}");
-    let message = if error.is_some_and(|e| {
-        e.summary.starts_with("error: nfu.lock: override '")
-            && e.summary.contains("' has unsupported source 'release'")
-    }) {
-        format!(
-            "{context}. The target flake uses an older nfu library. Update the target flake's nfu input to a revision that supports release overrides"
-        )
-    } else {
-        format!(
-            "{context}: check that the target applies nfu.lib.mkOverlay with the candidate lock and matching target"
-        )
-    };
+    let message = format!(
+        "cannot verify '{attr}' at {rev}: check that the target applies nfu.lib.mkOverlay with the candidate lock and matching target"
+    );
     match error {
         Some(e) => EvalDiag::from_nix(
             e,

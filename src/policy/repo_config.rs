@@ -22,110 +22,38 @@ impl Default for InputsConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LegacyFallbackOptions {
-    pub(crate) prefer_binary_cache: bool,
-    pub(crate) prefer_secondary_over_last_known_good: bool,
-    pub(crate) remote_cache_check: bool,
-    pub(crate) remote_caches: Vec<String>,
-}
-
-impl Default for LegacyFallbackOptions {
-    fn default() -> Self {
-        Self {
-            prefer_binary_cache: true,
-            prefer_secondary_over_last_known_good: false,
-            remote_cache_check: false,
-            remote_caches: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FallbackStrategy {
-    Ordered(Vec<FallbackStep>),
-    Legacy(LegacyFallbackOptions),
-}
-
-impl Default for FallbackStrategy {
-    fn default() -> Self {
-        Self::Legacy(LegacyFallbackOptions::default())
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct FallbackConfig {
     pub(crate) enable: bool,
-    pub(crate) allow_secondary: bool,
-    pub(crate) allow_last_known_good: bool,
-    pub(crate) strategy: FallbackStrategy,
+    pub(crate) order: Option<Vec<FallbackStep>>,
 }
 
 impl Default for FallbackConfig {
     fn default() -> Self {
         Self {
             enable: true,
-            allow_secondary: true,
-            allow_last_known_good: true,
-            strategy: FallbackStrategy::default(),
+            order: None,
         }
     }
 }
 
 impl FallbackConfig {
-    pub(crate) const fn is_ordered(&self) -> bool {
-        matches!(self.strategy, FallbackStrategy::Ordered(_))
-    }
-
-    pub(crate) const fn prefer_binary_cache(&self) -> bool {
-        match &self.strategy {
-            FallbackStrategy::Ordered(_) => true,
-            FallbackStrategy::Legacy(legacy) => legacy.prefer_binary_cache,
-        }
-    }
-
-    pub(crate) const fn remote_cache_check(&self) -> bool {
-        match &self.strategy {
-            FallbackStrategy::Ordered(_) => false,
-            FallbackStrategy::Legacy(legacy) => legacy.remote_cache_check,
-        }
-    }
-
-    pub(crate) fn remote_caches(&self) -> &[String] {
-        match &self.strategy {
-            FallbackStrategy::Ordered(_) => &[],
-            FallbackStrategy::Legacy(legacy) => &legacy.remote_caches,
-        }
-    }
-
-    pub(crate) fn steps(&self) -> Vec<FallbackStep> {
+    pub(crate) fn steps(&self, has_secondary: bool) -> Vec<FallbackStep> {
         if !self.enable {
             return vec![FallbackStep::Primary];
         }
-        let mut steps = match &self.strategy {
-            FallbackStrategy::Ordered(order) => order.clone(),
-            FallbackStrategy::Legacy(legacy) => {
-                if legacy.prefer_secondary_over_last_known_good {
-                    vec![
-                        FallbackStep::Primary,
-                        FallbackStep::Secondary,
-                        FallbackStep::LastKnownGood,
-                    ]
-                } else {
-                    vec![
-                        FallbackStep::Primary,
-                        FallbackStep::LastKnownGood,
-                        FallbackStep::Secondary,
-                    ]
-                }
-            }
-        };
-        steps.retain(|step| match step {
-            FallbackStep::Secondary => self.allow_secondary,
-            FallbackStep::LastKnownGood => self.allow_last_known_good,
-            FallbackStep::Primary | FallbackStep::Cache(_) | FallbackStep::Build => true,
-        });
-        steps
+        if let Some(order) = &self.order {
+            return order.clone();
+        }
+        if has_secondary {
+            vec![
+                FallbackStep::Primary,
+                FallbackStep::LastKnownGood,
+                FallbackStep::Secondary,
+            ]
+        } else {
+            vec![FallbackStep::Primary, FallbackStep::LastKnownGood]
+        }
     }
 }
 
@@ -206,18 +134,6 @@ struct RawTomlInputs {
 pub(super) struct RawFallback {
     order: Option<Vec<String>>,
     enable: Option<bool>,
-    #[serde(alias = "preferBinaryCache")]
-    prefer_binary_cache: Option<bool>,
-    #[serde(alias = "preferSecondaryOverLastKnownGood")]
-    prefer_secondary_over_last_known_good: Option<bool>,
-    #[serde(alias = "allowSecondary")]
-    allow_secondary: Option<bool>,
-    #[serde(alias = "allowLastKnownGood")]
-    allow_last_known_good: Option<bool>,
-    #[serde(alias = "remoteCacheCheck")]
-    remote_cache_check: Option<bool>,
-    #[serde(alias = "remoteCaches")]
-    remote_caches: Option<Vec<String>>,
 }
 
 impl RawFallback {
@@ -227,64 +143,14 @@ impl RawFallback {
         source: &str,
         explicit: &mut Vec<&'static str>,
     ) -> Result<()> {
-        let legacy_flags = [
-            ("prefer_binary_cache", self.prefer_binary_cache.is_some()),
-            (
-                "prefer_secondary_over_last_known_good",
-                self.prefer_secondary_over_last_known_good.is_some(),
-            ),
-            ("allow_secondary", self.allow_secondary.is_some()),
-            (
-                "allow_last_known_good",
-                self.allow_last_known_good.is_some(),
-            ),
-            ("remote_cache_check", self.remote_cache_check.is_some()),
-            ("remote_caches", self.remote_caches.is_some()),
-        ];
-        let conflicts: Vec<_> = legacy_flags
-            .into_iter()
-            .filter_map(|(key, present)| present.then_some(key))
-            .collect();
         if let Some(order) = self.order {
-            if !conflicts.is_empty() {
-                return Err(PolicyError::Invalid(format!(
-                    "{source}.order conflicts with legacy options: {}. Remove these keys to migrate: order uses build to permit compilation and cache:<url> to search previous releases. Omit order to keep current-revision remote checks.",
-                    conflicts.join(", ")
-                )));
-            }
-            target.strategy = FallbackStrategy::Ordered(super::order::parse_order(&order, source)?);
+            target.order = Some(super::order::parse_order(&order, source)?);
             explicit.push("order");
         }
         if let Some(enable) = self.enable {
             target.enable = enable;
             explicit.push("enable");
         }
-        // An ordered policy never inherits legacy probes or build permissions.
-        // An explicit veto at either level still applies.
-        match &mut target.strategy {
-            FallbackStrategy::Ordered(_) => {
-                target.allow_secondary &= self.allow_secondary.unwrap_or(true);
-                target.allow_last_known_good &= self.allow_last_known_good.unwrap_or(true);
-            }
-            FallbackStrategy::Legacy(legacy) => {
-                legacy.prefer_binary_cache = self
-                    .prefer_binary_cache
-                    .unwrap_or(legacy.prefer_binary_cache);
-                legacy.prefer_secondary_over_last_known_good = self
-                    .prefer_secondary_over_last_known_good
-                    .unwrap_or(legacy.prefer_secondary_over_last_known_good);
-                target.allow_secondary = self.allow_secondary.unwrap_or(target.allow_secondary);
-                target.allow_last_known_good = self
-                    .allow_last_known_good
-                    .unwrap_or(target.allow_last_known_good);
-                legacy.remote_cache_check =
-                    self.remote_cache_check.unwrap_or(legacy.remote_cache_check);
-                if let Some(caches) = self.remote_caches {
-                    legacy.remote_caches = caches;
-                }
-            }
-        }
-        explicit.extend(conflicts);
         Ok(())
     }
 }
@@ -562,11 +428,7 @@ secondary = "nixpkgs-stable"
 
 [fallback]
 enable = false
-prefer_binary_cache = false
-allow_secondary = false
-allow_last_known_good = false
-remote_cache_check = true
-remote_caches = ["https://cache.nixos.org"]
+order = ["primary", "last_known_good"]
 
 [targets."erik@lambda"]
 type = "home-manager"
@@ -587,11 +449,10 @@ allow_local_build = true
             TargetType::HomeManager
         );
         assert!(!config.fallback.enable);
-        assert!(!config.fallback.prefer_binary_cache());
-        assert!(!config.fallback.allow_secondary);
-        assert!(!config.fallback.allow_last_known_good);
-        assert!(config.fallback.remote_cache_check());
-        assert_eq!(config.fallback.remote_caches(), ["https://cache.nixos.org"]);
+        assert_eq!(
+            config.fallback.order,
+            Some(vec![FallbackStep::Primary, FallbackStep::LastKnownGood])
+        );
         assert_eq!(config.packages.include.len(), 2);
         assert_eq!(
             config.packages.policy["codex"].allow_local_build,

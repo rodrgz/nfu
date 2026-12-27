@@ -7,7 +7,7 @@ use crate::resolution::{BuildProbePort, NixFailure, NixFailureKind};
 
 use super::{NixCliAdapter, check_command_output, contains_ascii_ci, format_command};
 
-pub(crate) const DEFAULT_REMOTE_CACHE: &str = "https://cache.nixos.org";
+const DEFAULT_REMOTE_CACHE: &str = "https://cache.nixos.org";
 
 const MISSING_PATH_PATTERNS: &[&str] = &[
     "does not exist",

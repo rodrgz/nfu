@@ -99,7 +99,6 @@ pub(crate) trait BuildProbePort {
         cwd: &Path,
         installables: &[String],
     ) -> Result<DryRunPlan, NixFailure>;
-    fn configured_substituters(&self, cwd: &Path) -> Vec<String>;
     fn missing_remote_path(
         &self,
         cwd: &Path,

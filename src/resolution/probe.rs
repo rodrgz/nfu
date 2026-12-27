@@ -86,7 +86,7 @@ impl ProbeContext<'_> {
         }
 
         // Non-trivial derivations need to be built locally.
-        if self.must_have_binary(step, pkg) {
+        if must_have_binary(step, pkg) {
             let drvs = drv_short_names(&non_trivial_builds, 4);
             return Ok(ProbeOutcome::Failed {
                 reason: OverrideReason::CacheMiss,
@@ -101,20 +101,6 @@ impl ProbeContext<'_> {
         self.try_local_build(installable, pkg, source_label)
     }
 
-    const fn must_have_binary(&self, step: &FallbackStep, pkg: &ManagedPackage) -> bool {
-        match step {
-            FallbackStep::Cache(_) => true,
-            FallbackStep::Build => false,
-            FallbackStep::Primary => {
-                self.policy.fallback.prefer_binary_cache() && !pkg.allow_local_build
-            }
-            FallbackStep::Secondary | FallbackStep::LastKnownGood => {
-                self.policy.fallback.is_ordered()
-                    || (self.policy.fallback.prefer_binary_cache() && !pkg.allow_local_build)
-            }
-        }
-    }
-
     fn check_remote_caches(
         &self,
         installable: &str,
@@ -122,26 +108,11 @@ impl ProbeContext<'_> {
         source_label: &str,
         cache: Option<&CacheUrl>,
     ) -> Result<ProbeOutcome, EvalDiag> {
-        if cache.is_none() && !self.policy.fallback.remote_cache_check() {
+        let Some(url) = cache else {
             return Ok(ProbeOutcome::Passed);
-        }
-        let configured_caches = self.policy.fallback.remote_caches();
-        let caches = if let Some(url) = cache {
-            vec![url.as_str().to_string()]
-        } else if configured_caches.is_empty() {
-            self.nix.configured_substituters(self.wt_path)
-        } else {
-            configured_caches.to_vec()
         };
-        let display = if let Some(url) = cache {
-            url.redacted()
-        } else {
-            caches
-                .iter()
-                .map(|url| crate::policy::redacted_cache(url))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let caches = [url.as_str().to_string()];
+        let display = url.redacted();
         match self
             .nix
             .missing_remote_path(self.wt_path, installable, &caches)
@@ -156,17 +127,12 @@ impl ProbeContext<'_> {
                     "Remote cache check failed for {installable} ({source_label}) across [{display}]: {missing}\n"
                 ),
             }),
-            Err(e) if cache.is_some() || e.aborts_resolution() => Err(EvalDiag::from_nix(
+            Err(e) => Err(EvalDiag::from_nix(
                 &e,
                 &format!("network error checking remote cache for '{}'", pkg.attr),
                 "inconclusive remote cache query",
                 EvalFailureKind::Other,
             )),
-            Err(e) => Ok(ProbeOutcome::Failed {
-                reason: OverrideReason::EvalFailure,
-                detail: format!("{source_label} remote cache query failed ({})", e.summary),
-                log: e.format_diagnostic(),
-            }),
         }
     }
 
@@ -207,6 +173,14 @@ impl ProbeContext<'_> {
                 log: e.format_diagnostic(),
             }),
         }
+    }
+}
+
+const fn must_have_binary(step: &FallbackStep, pkg: &ManagedPackage) -> bool {
+    match step {
+        FallbackStep::Primary => !pkg.allow_local_build,
+        FallbackStep::Build => false,
+        FallbackStep::Cache(_) | FallbackStep::Secondary | FallbackStep::LastKnownGood => true,
     }
 }
 

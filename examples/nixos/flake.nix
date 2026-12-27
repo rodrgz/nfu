@@ -39,9 +39,11 @@
               };
               fallback = {
                 enable = true;
-                preferBinaryCache = true;
-                allowSecondary = true;
-                allowLastKnownGood = true;
+                order = [
+                  "primary"
+                  "last_known_good"
+                  "secondary"
+                ];
               };
               packages = {
                 mode = "explicit";
