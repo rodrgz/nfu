@@ -62,6 +62,13 @@ pub(crate) enum TransactionError {
         write_error: workspace::GitError,
         restore_error: workspace::GitError,
     },
+    #[error(
+        "{write_error}\nflake.lock was modified concurrently after write; preserved the external edit instead of overwriting it"
+    )]
+    ConcurrentFlakeLockRecovery {
+        #[source]
+        write_error: workspace::GitError,
+    },
 }
 
 pub(crate) struct TransactionDeps<'a, G> {

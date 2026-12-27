@@ -2593,9 +2593,12 @@ fn verbose_tee_interrupt_cleans_descendants_and_worktree_on_pipe_and_pty() {
             // Confirm background descendant in the private process group was terminated.
             let alive = Command::new("kill")
                 .args(["-0", &desc_pid])
-                .status()
+                .output()
                 .unwrap();
-            assert!(!alive.success(), "descendant {desc_pid} survived {signal}");
+            assert!(
+                !alive.status.success(),
+                "descendant {desc_pid} survived {signal}"
+            );
         }
     }
 
@@ -2623,5 +2626,112 @@ fn verbose_tee_interrupt_cleans_descendants_and_worktree_on_pipe_and_pty() {
         out.status.success(),
         "large tee retry -v failed: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn rollback_handles_mm_index_state_without_modifying_index() {
+    let h = TestHarness::new("rollback-mm");
+    let rev1 = make_flake_lock("rev-1", "sha256-1=", "other-1");
+    let rev2 = make_flake_lock("rev-2", "sha256-2=", "other-2");
+    let rev3 = make_flake_lock("rev-3", "sha256-3=", "other-3");
+
+    fs::write(h.repo_dir.join("flake.lock"), &rev1).unwrap();
+    h.git(&["commit", "-am", "chore: lock rev 1"]);
+    fs::write(h.repo_dir.join("flake.lock"), &rev2).unwrap();
+    h.git(&["commit", "-am", "chore: lock rev 2"]);
+
+    // Enter MM state: HEAD = rev2, index = rev3, disk = rev2.
+    fs::write(h.repo_dir.join("flake.lock"), &rev3).unwrap();
+    h.git(&["add", "flake.lock"]);
+    fs::write(h.repo_dir.join("flake.lock"), &rev2).unwrap();
+    assert!(
+        h.git(&["status", "--short", "flake.lock"])
+            .starts_with("MM ")
+    );
+
+    // 1. MM alone: selects HEAD (rev2), keeps disk at rev2 and index at rev3, returns noop.
+    let out_noop = h.run_nfu(&["rollback", "--json"]);
+    assert!(
+        out_noop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_noop.stderr)
+    );
+    let report_noop: serde_json::Value = serde_json::from_slice(&out_noop.stdout).unwrap();
+    assert_eq!(report_noop["mode"], "noop");
+    assert_eq!(h.read_flake_lock(), rev2);
+    assert_eq!(h.git(&["show", ":flake.lock"]), rev3);
+
+    // 2. MM on flake.lock + unstaged edit on nfu.lock -> restores nfu.lock to HEAD, keeps index at rev3.
+    let head_nfu = h.read_nfu_lock();
+    fs::write(
+        h.repo_dir.join("nfu.lock"),
+        "{\"overrides\":{},\"version\":1}\n",
+    )
+    .unwrap();
+    let out_uncommitted = h.run_nfu(&["rollback", "--json"]);
+    assert!(out_uncommitted.status.success());
+    let report_uncommitted: serde_json::Value =
+        serde_json::from_slice(&out_uncommitted.stdout).unwrap();
+    assert_eq!(report_uncommitted["mode"], "uncommitted");
+    assert_eq!(h.read_nfu_lock(), head_nfu);
+    assert_eq!(h.read_flake_lock(), rev2);
+    assert_eq!(h.git(&["show", ":flake.lock"]), rev3);
+
+    // 3. Clean HEAD == index == disk -> previous-lock (rev1).
+    h.git(&["checkout", "HEAD", "--", "flake.lock"]);
+    assert!(h.git(&["status", "--short"]).trim().is_empty());
+    let out_prev = h.run_nfu(&["rollback", "--json"]);
+    assert!(out_prev.status.success());
+    let report_prev: serde_json::Value = serde_json::from_slice(&out_prev.stdout).unwrap();
+    assert_eq!(report_prev["mode"], "previous-lock");
+    assert_eq!(h.read_flake_lock(), rev1);
+}
+
+#[test]
+fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let h = TestHarness::new("rollback-absent-flake-lock");
+    let locks_dir = h.repo_dir.join("locks");
+    let locks_file = locks_dir.join("nfu.lock");
+    fs::create_dir_all(&locks_dir).unwrap();
+    fs::write(
+        &locks_file,
+        "{\n  \"overrides\": {},\n  \"version\": 1\n}\n",
+    )
+    .unwrap();
+    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        config.replace("lock_file = \"nfu.lock\"", "lock_file = \"locks/nfu.lock\""),
+    )
+    .unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "chore: move nfu lock under locks/"]);
+
+    // Delete flake.lock and dirty locks/nfu.lock while locks/ is read-only -> rollback --all
+    // recreates flake.lock, fails writing locks/nfu.lock, and must unlink recreated flake.lock!
+    fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
+    fs::write(
+        &locks_file,
+        "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n",
+    )
+    .unwrap();
+    let _restore_guard = RestoreDirMode(locks_dir.clone());
+    fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = h.run_nfu(&["rollback", "--all"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        !h.repo_dir.join("flake.lock").exists(),
+        "recreated flake.lock must be removed when second write fails"
     );
 }

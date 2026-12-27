@@ -167,8 +167,18 @@ impl GitWorkspacePort for GitCliAdapter {
         if !self.has_commits() {
             return Ok(false);
         }
-        let output = self.run_git(&["diff", "HEAD", "--quiet", "--", relative_path])?;
-        Ok(!output.status.success())
+        let cached_args: &[&str] = &["diff", "--cached", "--quiet", "--", relative_path];
+        let worktree_args: &[&str] = &["diff", "--quiet", "--", relative_path];
+        let mut dirty = false;
+        for args in [cached_args, worktree_args] {
+            let output = self.run_git(args)?;
+            match output.status.code() {
+                Some(0) => {}
+                Some(1) => dirty = true,
+                _ => return Err(command_failed(args, &output)),
+            }
+        }
+        Ok(dirty)
     }
 
     fn dirty_tracked_files(&self) -> Result<Vec<TrackedFileChange>, GitError> {
@@ -297,6 +307,15 @@ impl GitWorkspacePort for GitCliAdapter {
         let resolved = self.resolve_path(path);
         fs_atomic::atomic_write_file(&resolved, content)?;
         Ok(())
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<(), GitError> {
+        let resolved = self.resolve_path(path);
+        match fs::remove_file(&resolved) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(FsError::new("remove", resolved, error).into()),
+        }
     }
 
     fn file_exists(&self, path: &Path) -> bool {
@@ -463,5 +482,44 @@ mod tests {
             ),
             "expected GitError::CommandFailed(128), got: {err:?}"
         );
+    }
+
+    #[test]
+    fn is_file_dirty_detects_mm_and_propagates_git_errors() {
+        let (dir, adapter) = init_git_repo();
+        let root = dir.path();
+
+        // Clean file -> false.
+        assert!(!adapter.is_file_dirty("tracked.nix").unwrap());
+
+        // Staged modification -> true.
+        fs::write(root.join("tracked.nix"), "\"rev3\"\n").unwrap();
+        run_git_checked(root, &["add", "tracked.nix"]).unwrap();
+        assert!(adapter.is_file_dirty("tracked.nix").unwrap());
+
+        // MM state: HEAD = "\"base\"\n", index = "\"rev3\"\n", disk = "\"base\"\n".
+        fs::write(root.join("tracked.nix"), "\"base\"\n").unwrap();
+        assert!(
+            adapter.is_file_dirty("tracked.nix").unwrap(),
+            "MM state must be reported dirty"
+        );
+        // Index must remain untouched at rev3.
+        assert_eq!(
+            run_git_checked(root, &["show", ":tracked.nix"]).unwrap(),
+            "\"rev3\"\n"
+        );
+
+        // Corrupt index -> GitError::CommandFailed(128).
+        fs::write(root.join(".git/index"), b"corrupt").unwrap();
+        let err = adapter
+            .is_file_dirty("tracked.nix")
+            .expect_err("corrupt index must fail");
+        assert!(matches!(
+            err,
+            GitError::CommandFailed {
+                status: Some(128),
+                ..
+            }
+        ));
     }
 }

@@ -57,14 +57,30 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
     if let Some(next_nfu) = nfu_content.filter(|_| nfu_changed)
         && let Err(write_error) = repo.write_file(&nfu_path, next_nfu)
     {
-        if flake_changed
-            && let Some(prev_flake) = cur_flake.as_deref()
-            && let Err(restore_error) = repo.write_file(&flake_path, prev_flake)
-        {
-            return Err(TransactionError::RestoreFlakeLock {
-                write_error,
-                restore_error,
-            });
+        if let Some(written_flake) = flake_content.filter(|_| flake_changed) {
+            match repo.read_file(&flake_path) {
+                Ok(current) if current.as_deref() == Some(written_flake) => {
+                    let recovery = match cur_flake.as_deref() {
+                        Some(prev_flake) => repo.write_file(&flake_path, prev_flake),
+                        None => repo.remove_file(&flake_path),
+                    };
+                    if let Err(restore_error) = recovery {
+                        return Err(TransactionError::RestoreFlakeLock {
+                            write_error,
+                            restore_error,
+                        });
+                    }
+                }
+                Ok(_) => {
+                    return Err(TransactionError::ConcurrentFlakeLockRecovery { write_error });
+                }
+                Err(restore_error) => {
+                    return Err(TransactionError::RestoreFlakeLock {
+                        write_error,
+                        restore_error,
+                    });
+                }
+            }
         }
         return Err(write_error.into());
     }

@@ -14,7 +14,7 @@ use crate::resolution::{
 };
 use crate::shared::fs_atomic::FsError;
 
-use super::promote::{Promotion, build_history_record};
+use super::promote::{Promotion, build_history_record, write_lock_pair};
 use super::workspace::{
     DiagnosticStorePort, GitError, GitWorkspacePort, TrackedFileChange, WorktreeHandle,
 };
@@ -58,6 +58,8 @@ struct MemoryWorkspace {
     flake_writes: Cell<usize>,
     fail_nfu_write: bool,
     fail_flake_restore: bool,
+    fail_flake_remove: bool,
+    concurrent_flake_on_nfu_write: Option<String>,
     snapshot_intact: bool,
     head: String,
     dirty_files: Vec<PathBuf>,
@@ -116,6 +118,13 @@ impl GitWorkspacePort for MemoryWorkspace {
         let name = path.to_str().unwrap().to_string();
         if name.starts_with("/base/") {
             self.writes.borrow_mut().push(name.clone());
+            if path.ends_with("nfu.lock")
+                && let Some(external) = &self.concurrent_flake_on_nfu_write
+            {
+                self.files
+                    .borrow_mut()
+                    .insert("/base/flake.lock".to_string(), external.clone());
+            }
             if self.fail_nfu_write && path.ends_with("nfu.lock") {
                 return Err(workspace_error("failed to write nfu.lock"));
             }
@@ -128,6 +137,15 @@ impl GitWorkspacePort for MemoryWorkspace {
             }
         }
         self.files.borrow_mut().insert(name, value.to_string());
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &Path) -> GitResult<()> {
+        let name = path.to_str().unwrap().to_string();
+        if self.fail_flake_remove && path.ends_with("flake.lock") {
+            return Err(workspace_error("failed to remove flake.lock"));
+        }
+        self.files.borrow_mut().remove(&name);
         Ok(())
     }
 
@@ -1033,4 +1051,81 @@ fn build_history_record_requires_resolvable_input_override() {
     )
     .expect_err("unresolvable input override must error");
     assert!(err.to_string().contains("absent"), "{err}");
+}
+
+#[test]
+fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() {
+    // 1. Originally Present("old") + nfu.lock write error -> restores "old".
+    let repo = MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([
+            ("/base/flake.lock".to_string(), "old".to_string()),
+            ("/base/nfu.lock".to_string(), "old-nfu".to_string()),
+        ])),
+        snapshot_intact: true,
+        fail_nfu_write: true,
+        ..Default::default()
+    };
+    let err = write_lock_pair(&repo, None, "nfu.lock", Some("new"), Some("new-nfu"))
+        .err()
+        .expect("nfu write failure must error");
+    assert!(err.to_string().contains("failed to write nfu.lock"));
+    assert_eq!(repo.files.borrow()["/base/flake.lock"], "old");
+
+    // 2. Originally Absent + nfu.lock write error -> removes recreated flake.lock.
+    let repo = MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([(
+            "/base/nfu.lock".to_string(),
+            "old-nfu".to_string(),
+        )])),
+        snapshot_intact: true,
+        fail_nfu_write: true,
+        ..Default::default()
+    };
+    let err = write_lock_pair(&repo, None, "nfu.lock", Some("new"), Some("new-nfu"))
+        .err()
+        .expect("nfu write failure must error");
+    assert!(err.to_string().contains("failed to write nfu.lock"));
+    assert!(!repo.files.borrow().contains_key("/base/flake.lock"));
+
+    // 3. External concurrent edit to flake.lock between writes -> preserved with dual notice.
+    let repo = MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([
+            ("/base/flake.lock".to_string(), "old".to_string()),
+            ("/base/nfu.lock".to_string(), "old-nfu".to_string()),
+        ])),
+        snapshot_intact: true,
+        fail_nfu_write: true,
+        concurrent_flake_on_nfu_write: Some("external".to_string()),
+        ..Default::default()
+    };
+    let err = write_lock_pair(&repo, None, "nfu.lock", Some("new"), Some("new-nfu"))
+        .err()
+        .expect("concurrent edit recovery must error");
+    assert!(matches!(
+        err,
+        TransactionError::ConcurrentFlakeLockRecovery { .. }
+    ));
+    let msg = err.to_string();
+    assert!(msg.contains("failed to write nfu.lock"), "{msg}");
+    assert!(msg.contains("concurrently"), "{msg}");
+    assert_eq!(repo.files.borrow()["/base/flake.lock"], "external");
+
+    // 4. Recovery unlink fails -> dual error reporting both write and recovery errors.
+    let repo = MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([(
+            "/base/nfu.lock".to_string(),
+            "old-nfu".to_string(),
+        )])),
+        snapshot_intact: true,
+        fail_nfu_write: true,
+        fail_flake_remove: true,
+        ..Default::default()
+    };
+    let err = write_lock_pair(&repo, None, "nfu.lock", Some("new"), Some("new-nfu"))
+        .err()
+        .expect("failed recovery must return dual error");
+    assert!(matches!(err, TransactionError::RestoreFlakeLock { .. }));
+    let msg = err.to_string();
+    assert!(msg.contains("failed to write nfu.lock"), "{msg}");
+    assert!(msg.contains("failed to remove flake.lock"), "{msg}");
 }

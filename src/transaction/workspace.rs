@@ -77,6 +77,7 @@ pub(crate) trait GitWorkspacePort {
     fn root(&self) -> &Path;
     fn read_file(&self, path: &Path) -> Result<Option<String>>;
     fn write_file(&self, path: &Path, content: &str) -> Result<()>;
+    fn remove_file(&self, path: &Path) -> Result<()>;
     fn file_exists(&self, path: &Path) -> bool;
     fn check_safe_path(&self, relative_path: &Path) -> Result<()>;
     fn acquire_run_lock(&self) -> Result<Self::RunLock>;
