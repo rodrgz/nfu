@@ -21,6 +21,32 @@ let
 
   isNonEmptyString = value: builtins.isString value && value != "";
 
+  isNonBlankString = value: builtins.isString value && builtins.match "[ \t\r\n]*" value == null;
+
+  validReasons = [
+    "cache-miss"
+    "build-failure"
+    "eval-failure"
+  ];
+
+  validateCommonFields =
+    name: entry:
+    if
+      builtins.hasAttr "reason" entry
+      && (!(builtins.isString entry.reason) || !(builtins.elem entry.reason validReasons))
+    then
+      throw "nfu.lock: override '${name}' has invalid 'reason'"
+    else if builtins.hasAttr "detail" entry && !(builtins.isString entry.detail) then
+      throw "nfu.lock: override '${name}' field 'detail' must be a string"
+    else if
+      builtins.hasAttr "candidateNixpkgsRev" entry
+      && entry.candidateNixpkgsRev != null
+      && !(builtins.isString entry.candidateNixpkgsRev)
+    then
+      throw "nfu.lock: override '${name}' field 'candidateNixpkgsRev' must be a string or null"
+    else
+      entry;
+
   sanitizeLocked =
     name: locked:
     if !(builtins.isAttrs locked) then
@@ -65,20 +91,31 @@ let
       throw "nfu.lock: override '${name}' must be an object"
     else if !(builtins.hasAttr "source" entry) || !(isNonEmptyString entry.source) then
       throw "nfu.lock: override '${name}' is missing 'source'"
-    else if entry.source == "input" then
-      if !(builtins.hasAttr "input" entry) || !(isNonEmptyString entry.input) then
-        throw "nfu.lock: override '${name}' with source 'input' must specify non-empty 'input'"
-      else
-        entry
-    else if entry.source == "release" && !(isNonEmptyString (entry.locked.rev or null)) then
-      throw "nfu.lock: release override '${name}' requires a locked rev"
-    else if entry.source == "last-known-good" || entry.source == "release" then
-      entry
-      // {
-        locked = sanitizeLocked name (entry.locked or null);
-      }
     else
-      throw "nfu.lock: override '${name}' has unsupported source '${entry.source}' (expected 'input', 'release' or 'last-known-good')";
+      let
+        checked = validateCommonFields name entry;
+      in
+      if checked.source == "input" then
+        if !(builtins.hasAttr "input" checked) || !(isNonBlankString checked.input) then
+          throw "nfu.lock: override '${name}' with source 'input' must specify non-empty 'input'"
+        else
+          checked
+      else if checked.source == "release" && !(isNonEmptyString (checked.locked.rev or null)) then
+        throw "nfu.lock: release override '${name}' requires a locked rev"
+      else if
+        checked.source == "last-known-good"
+        && builtins.hasAttr "approvedCommit" checked
+        && checked.approvedCommit != null
+        && !(builtins.isString checked.approvedCommit)
+      then
+        throw "nfu.lock: override '${name}' field 'approvedCommit' must be a string or null"
+      else if checked.source == "last-known-good" || checked.source == "release" then
+        checked
+        // {
+          locked = sanitizeLocked name (checked.locked or null);
+        }
+      else
+        throw "nfu.lock: override '${name}' has unsupported source '${checked.source}' (expected 'input', 'release' or 'last-known-good')";
 
   validateOverridesMap =
     context: overrides:

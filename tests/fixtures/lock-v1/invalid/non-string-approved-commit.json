@@ -1,0 +1,16 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "last-known-good",
+      "locked": {
+        "type": "github",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "narHash": "sha256-test="
+      },
+      "approvedCommit": 42
+    }
+  },
+  "version": 1
+}

@@ -1,0 +1,9 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "input",
+      "input": "nixpkgs-stable"
+    }
+  },
+  "version": 1
+}

@@ -1,0 +1,14 @@
+{
+  "overrides": {},
+  "targets": {
+    "lambda": {
+      "overrides": {
+        "hello": {
+          "source": "input",
+          "input": " \t "
+        }
+      }
+    }
+  },
+  "version": 1
+}
