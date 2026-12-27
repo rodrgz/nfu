@@ -2052,3 +2052,223 @@ fn worktree_git_diff_failure_aborts_leaving_locks_untouched() {
         assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
     }
 }
+
+#[test]
+fn rollback_input_resolves_node_key_collision_preserving_sibling_inputs() {
+    let h = TestHarness::new("rollback-collision");
+    let baseline = r#"{
+  "nodes": {
+    "common": {
+      "locked": {
+        "narHash": "sha256-common-old=",
+        "owner": "example",
+        "repo": "common",
+        "rev": "common-old",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "narHash": "sha256-nixpkgs=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "nixpkgs-rev",
+        "type": "github"
+      }
+    },
+    "nixpkgs-stable": {
+      "locked": {
+        "narHash": "sha256-stable=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "stable-rev",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-stable": "nixpkgs-stable",
+        "z": "common"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+    let current = r#"{
+  "nodes": {
+    "a": {
+      "inputs": {
+        "common": "common"
+      },
+      "locked": {
+        "narHash": "sha256-a=",
+        "owner": "example",
+        "repo": "a",
+        "rev": "a-rev",
+        "type": "github"
+      }
+    },
+    "common": {
+      "locked": {
+        "narHash": "sha256-common-distinct=",
+        "owner": "example",
+        "repo": "common",
+        "rev": "common-distinct",
+        "type": "github"
+      }
+    },
+    "common_2": {
+      "locked": {
+        "narHash": "sha256-common-new=",
+        "owner": "example",
+        "repo": "common",
+        "rev": "common-new",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "narHash": "sha256-nixpkgs=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "nixpkgs-rev",
+        "type": "github"
+      }
+    },
+    "nixpkgs-stable": {
+      "locked": {
+        "narHash": "sha256-stable=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "stable-rev",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "a": "a",
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-stable": "nixpkgs-stable",
+        "z": "common_2"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+    fs::write(h.repo_dir.join("flake.lock"), baseline).unwrap();
+    h.git(&["commit", "-am", "chore: baseline lock with z -> common"]);
+    fs::write(h.repo_dir.join("flake.lock"), current).unwrap();
+    h.git(&[
+        "commit",
+        "-am",
+        "chore: add a -> common and update z -> common_2",
+    ]);
+
+    let out = h.run_nfu(&["rollback", "--input", "z", "--json"]);
+    assert!(
+        out.status.success(),
+        "rollback --input z failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&h.read_flake_lock()).unwrap();
+    assert_eq!(parsed["nodes"]["root"]["inputs"]["a"], "a");
+    assert_eq!(parsed["nodes"]["a"]["inputs"]["common"], "common");
+    assert_eq!(
+        parsed["nodes"]["common"]["locked"]["rev"],
+        "common-distinct"
+    );
+    let z_node = parsed["nodes"]["root"]["inputs"]["z"].as_str().unwrap();
+    assert_ne!(z_node, "common");
+    assert_eq!(parsed["nodes"][z_node]["locked"]["rev"], "common-old");
+}
+
+#[test]
+fn rollback_input_aborts_on_broken_follows_leaving_locks_unchanged() {
+    let h = TestHarness::new("rollback-broken-follows");
+    let baseline = r#"{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "narHash": "sha256-nixpkgs=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "nixpkgs-rev",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "z": "z"
+      }
+    },
+    "z": {
+      "inputs": {
+        "broken": ["removed_root"]
+      },
+      "locked": {
+        "narHash": "sha256-z-old=",
+        "owner": "example",
+        "repo": "z",
+        "rev": "z-old",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+    let current = r#"{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "narHash": "sha256-nixpkgs=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "nixpkgs-rev",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "z": "z"
+      }
+    },
+    "z": {
+      "locked": {
+        "narHash": "sha256-z-new=",
+        "owner": "example",
+        "repo": "z",
+        "rev": "z-new",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+    fs::write(h.repo_dir.join("flake.lock"), baseline).unwrap();
+    h.git(&["commit", "-am", "chore: baseline with follows"]);
+    fs::write(h.repo_dir.join("flake.lock"), current).unwrap();
+    h.git(&["commit", "-am", "chore: current without broken follows"]);
+
+    let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
+    let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
+    let out = h.run_nfu(&["rollback", "--input", "z", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("broken follows"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
+    assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
+}
