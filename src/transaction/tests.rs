@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::history::{
-    ApprovedBuildRecord, HistoryError, HistoryLedgerPort, HistoryReadPort, LastKnownGood,
+    ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
+    LastKnownGood, PreparedHistoryAppend,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
@@ -251,9 +252,18 @@ impl GitWorkspacePort for MemoryWorkspace {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CommitFailureKind {
+    WriteCleanRollback,
+    WriteDirtyRollback,
+    Sync,
+}
+
 #[derive(Default)]
 struct MemoryHistory {
     records: Vec<ApprovedBuildRecord>,
+    fail_prepare: bool,
+    commit_failure: Option<CommitFailureKind>,
 }
 
 impl HistoryReadPort for MemoryHistory {
@@ -289,9 +299,51 @@ impl HistoryReadPort for MemoryHistory {
 }
 
 impl HistoryLedgerPort for MemoryHistory {
-    fn append(&mut self, record: &ApprovedBuildRecord) -> std::result::Result<(), HistoryError> {
-        self.records.push(record.clone());
-        Ok(())
+    fn prepare_append(&mut self) -> std::result::Result<PreparedHistoryAppend, HistoryError> {
+        if self.fail_prepare {
+            return Err(HistoryError::Invalid("read-only history".to_string()));
+        }
+        Ok(PreparedHistoryAppend::noop())
+    }
+
+    fn commit_append(
+        &mut self,
+        _: PreparedHistoryAppend,
+        record: &ApprovedBuildRecord,
+    ) -> std::result::Result<(), HistoryCommitError> {
+        match self.commit_failure.take() {
+            Some(CommitFailureKind::WriteCleanRollback) => Err(HistoryCommitError::Write {
+                path: PathBuf::from(".git/nfu/history.jsonl"),
+                write_error: FsError::new(
+                    "write",
+                    ".git/nfu/history.jsonl",
+                    std::io::Error::other("disk full"),
+                ),
+                rollback_error: None,
+            }),
+            Some(CommitFailureKind::WriteDirtyRollback) => Err(HistoryCommitError::Write {
+                path: PathBuf::from(".git/nfu/history.jsonl"),
+                write_error: FsError::new(
+                    "write",
+                    ".git/nfu/history.jsonl",
+                    std::io::Error::other("disk full"),
+                ),
+                rollback_error: Some(FsError::new(
+                    "truncate",
+                    ".git/nfu/history.jsonl",
+                    std::io::Error::other("truncate failed"),
+                )),
+            }),
+            Some(CommitFailureKind::Sync) => Err(HistoryCommitError::Sync(FsError::new(
+                "fsync",
+                ".git/nfu/history.jsonl",
+                std::io::Error::other("fsync failed"),
+            ))),
+            None => {
+                self.records.push(record.clone());
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1128,4 +1180,185 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
     let msg = err.to_string();
     assert!(msg.contains("failed to write nfu.lock"), "{msg}");
     assert!(msg.contains("failed to remove flake.lock"), "{msg}");
+}
+
+#[test]
+fn prepare_append_failure_aborts_before_writing_locks() {
+    let repo = workspace(true, false);
+    let before = repo.files.borrow().clone();
+    let mut history = MemoryHistory {
+        fail_prepare: true,
+        ..Default::default()
+    };
+    let cfg = config(false);
+    let target = cfg.select_target(None).unwrap();
+    let candidate = FLAKE_LOCK.parse().unwrap();
+    let snapshot = "base".to_string();
+    let eval = CandidateEvalResult {
+        policy: cfg.fallback_policy(),
+        packages: Vec::new(),
+        selected_overrides: BTreeMap::new(),
+        planned_local_builds: Vec::new(),
+    };
+    let diagnostics = MemoryDiagnostics::default();
+    let err = deps(&repo, &TestNix::default(), &mut history, &diagnostics)
+        .promote_validated_result(Promotion {
+            config: &cfg,
+            target,
+            snapshot: &snapshot,
+            old_nfu_lock: &NfuLock::empty(),
+            old_overrides: &BTreeMap::new(),
+            candidate_bytes: FLAKE_LOCK,
+            candidate_lock: &candidate,
+            eval: &eval,
+            input_diffs: Vec::new(),
+            action: RunAction::Retry,
+            notes: Vec::new(),
+        })
+        .unwrap_err();
+    assert!(matches!(err, TransactionError::History(_)));
+    assert!(repo.writes.borrow().is_empty());
+    assert_eq!(*repo.files.borrow(), before);
+}
+
+#[test]
+fn commit_append_failure_after_lock_write_distinguishes_write_and_fsync() {
+    let cfg = config(false);
+    let target = cfg.select_target(None).unwrap();
+    let candidate: FlakeLock = base_flake().parse().unwrap();
+    let snapshot = "base".to_string();
+    let eval = CandidateEvalResult {
+        policy: cfg.fallback_policy(),
+        packages: Vec::new(),
+        selected_overrides: BTreeMap::new(),
+        planned_local_builds: Vec::new(),
+    };
+    let diagnostics = MemoryDiagnostics::default();
+
+    // 1. Only nfu.lock written + Write failure (clean rollback) -> names nfu.lock and advises `nfu retry`.
+    let repo_nfu = MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([(
+            "/base/flake.lock".to_string(),
+            base_flake(),
+        )])),
+        snapshot_intact: true,
+        ..Default::default()
+    };
+    let mut history_write = MemoryHistory {
+        commit_failure: Some(CommitFailureKind::WriteCleanRollback),
+        ..Default::default()
+    };
+    let err_write = deps(
+        &repo_nfu,
+        &TestNix::default(),
+        &mut history_write,
+        &diagnostics,
+    )
+    .promote_validated_result(Promotion {
+        config: &cfg,
+        target,
+        snapshot: &snapshot,
+        old_nfu_lock: &NfuLock::empty(),
+        old_overrides: &BTreeMap::new(),
+        candidate_bytes: &base_flake(),
+        candidate_lock: &candidate,
+        eval: &eval,
+        input_diffs: Vec::new(),
+        action: RunAction::Retry,
+        notes: Vec::new(),
+    })
+    .unwrap_err();
+    let msg_write = err_write.to_string();
+    assert!(msg_write.contains("nfu.lock"), "{msg_write}");
+    assert!(!msg_write.contains("flake.lock"), "{msg_write}");
+    assert!(msg_write.contains("failed to write history"), "{msg_write}");
+    assert!(msg_write.contains("nfu retry"), "{msg_write}");
+
+    // Follow-up retry records exactly 1 approval.
+    let ok = deps(
+        &repo_nfu,
+        &TestNix::default(),
+        &mut history_write,
+        &diagnostics,
+    )
+    .promote_validated_result(Promotion {
+        config: &cfg,
+        target,
+        snapshot: &snapshot,
+        old_nfu_lock: &NfuLock::empty(),
+        old_overrides: &BTreeMap::new(),
+        candidate_bytes: &base_flake(),
+        candidate_lock: &candidate,
+        eval: &eval,
+        input_diffs: Vec::new(),
+        action: RunAction::Retry,
+        notes: Vec::new(),
+    })
+    .unwrap();
+    assert!(!ok.promoted);
+    assert_eq!(history_write.records.len(), 1);
+
+    // 2. Write + rollback failure -> reports both errors.
+    let repo_dirty = workspace(true, false);
+    let mut history_dirty = MemoryHistory {
+        commit_failure: Some(CommitFailureKind::WriteDirtyRollback),
+        ..Default::default()
+    };
+    let cand_new: FlakeLock = FLAKE_LOCK.parse().unwrap();
+    let err_dirty = deps(
+        &repo_dirty,
+        &TestNix::default(),
+        &mut history_dirty,
+        &diagnostics,
+    )
+    .promote_validated_result(Promotion {
+        config: &cfg,
+        target,
+        snapshot: &snapshot,
+        old_nfu_lock: &NfuLock::empty(),
+        old_overrides: &BTreeMap::new(),
+        candidate_bytes: FLAKE_LOCK,
+        candidate_lock: &cand_new,
+        eval: &eval,
+        input_diffs: Vec::new(),
+        action: RunAction::Update,
+        notes: Vec::new(),
+    })
+    .unwrap_err();
+    let msg_dirty = err_dirty.to_string();
+    assert!(msg_dirty.contains("flake.lock and nfu.lock"), "{msg_dirty}");
+    assert!(msg_dirty.contains("disk full"), "{msg_dirty}");
+    assert!(msg_dirty.contains("truncate failed"), "{msg_dirty}");
+
+    // 3. Both locks written + fsync failure -> names both locks, identifies fsync, advises `nfu status`.
+    let repo_sync = workspace(true, false);
+    let mut history_sync = MemoryHistory {
+        commit_failure: Some(CommitFailureKind::Sync),
+        ..Default::default()
+    };
+    let err_sync = deps(
+        &repo_sync,
+        &TestNix::default(),
+        &mut history_sync,
+        &diagnostics,
+    )
+    .promote_validated_result(Promotion {
+        config: &cfg,
+        target,
+        snapshot: &snapshot,
+        old_nfu_lock: &NfuLock::empty(),
+        old_overrides: &BTreeMap::new(),
+        candidate_bytes: FLAKE_LOCK,
+        candidate_lock: &cand_new,
+        eval: &eval,
+        input_diffs: Vec::new(),
+        action: RunAction::Update,
+        notes: Vec::new(),
+    })
+    .unwrap_err();
+    let msg_sync = err_sync.to_string();
+    assert!(msg_sync.contains("flake.lock and nfu.lock"), "{msg_sync}");
+    assert!(msg_sync.contains("fsync failed"), "{msg_sync}");
+    assert!(msg_sync.contains("durability is unconfirmed"), "{msg_sync}");
+    assert!(msg_sync.contains("nfu status"), "{msg_sync}");
 }

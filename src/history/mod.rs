@@ -1,17 +1,62 @@
 //! Approved-build ledger and its in-memory lookup index.
 
+use std::path::PathBuf;
+
 use crate::lockfile::LockedSource;
+use crate::shared::fs_atomic::FsError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HistoryError {
     #[error(transparent)]
-    Fs(#[from] crate::shared::fs_atomic::FsError),
+    Fs(#[from] FsError),
 
     #[error("failed to parse or serialize JSON: {0}")]
     Json(#[from] serde_json::Error),
 
     #[error("{0}")]
     Invalid(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HistoryCommitError {
+    #[error("failed to serialize history record: {0}")]
+    Serialize(#[from] serde_json::Error),
+
+    #[error(
+        "failed to write history '{path}': {write_error}{}",
+        rollback_suffix(.rollback_error.as_ref())
+    )]
+    Write {
+        path: PathBuf,
+        #[source]
+        write_error: FsError,
+        rollback_error: Option<FsError>,
+    },
+
+    #[error(transparent)]
+    Sync(FsError),
+}
+
+fn rollback_suffix(err: Option<&FsError>) -> String {
+    match err {
+        Some(err) => format!("; rollback to pre-write length also failed: {err}"),
+        None => String::new(),
+    }
+}
+
+impl From<HistoryCommitError> for HistoryError {
+    fn from(err: HistoryCommitError) -> Self {
+        match err {
+            HistoryCommitError::Serialize(e) => Self::Json(e),
+            HistoryCommitError::Write {
+                rollback_error: None,
+                write_error,
+                ..
+            } => Self::Fs(write_error),
+            HistoryCommitError::Write { .. } => Self::Invalid(err.to_string()),
+            HistoryCommitError::Sync(e) => Self::Fs(e),
+        }
+    }
 }
 
 pub(crate) type Result<T> = std::result::Result<T, HistoryError>;
@@ -94,9 +139,18 @@ pub(crate) trait HistoryReadPort {
 
 /// Port used by the transaction core to read and append approved builds.
 pub(crate) trait HistoryLedgerPort: HistoryReadPort {
-    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()>;
+    fn prepare_append(&mut self) -> Result<PreparedHistoryAppend>;
+    fn commit_append(
+        &mut self,
+        prepared: PreparedHistoryAppend,
+        record: &ApprovedBuildRecord,
+    ) -> std::result::Result<(), HistoryCommitError>;
+    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()> {
+        let prepared = self.prepare_append()?;
+        self.commit_append(prepared, record).map_err(Into::into)
+    }
 }
 
 mod jsonl_store;
 
-pub(crate) use jsonl_store::JsonlHistoryStore;
+pub(crate) use jsonl_store::{JsonlHistoryStore, PreparedHistoryAppend};

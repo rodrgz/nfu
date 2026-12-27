@@ -2735,3 +2735,73 @@ fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
         "recreated flake.lock must be removed when second write fails"
     );
 }
+
+#[test]
+fn retry_repairs_history_jsonl_missing_trailing_newline() {
+    let h = TestHarness::new("history-no-trailing-nl");
+    let seed = h.run_nfu(&["retry"]);
+    assert!(seed.status.success());
+
+    let history_path = h.repo_dir.join(".git/nfu/history.jsonl");
+    let raw = fs::read_to_string(&history_path).unwrap();
+    let without_nl = raw.trim_end_matches('\n');
+    fs::write(&history_path, without_nl).unwrap();
+
+    // 1. status succeeds on 1-line history lacking trailing newline.
+    let status1 = h.run_nfu(&["status", "--json"]);
+    assert!(
+        status1.status.success(),
+        "status1 failed: {}",
+        String::from_utf8_lossy(&status1.stderr)
+    );
+
+    // 2. retry succeeds and repairs the newline boundary instead of writing `}{`.
+    let retry = h.run_nfu(&["retry", "--json"]);
+    assert!(
+        retry.status.success(),
+        "retry failed: {}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+
+    // 3. Fresh status exits 0 and reads cleanly; file has 2 valid JSON lines.
+    let status2 = h.run_nfu(&["status", "--json"]);
+    assert!(
+        status2.status.success(),
+        "status2 failed after append: {}",
+        String::from_utf8_lossy(&status2.stderr)
+    );
+    let final_raw = fs::read_to_string(&history_path).unwrap();
+    assert!(!final_raw.contains("}{"), "{final_raw}");
+    assert_eq!(final_raw.lines().count(), 2, "{final_raw}");
+}
+
+#[test]
+fn retry_readonly_history_fails_before_mutating_locks() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let h = TestHarness::new("readonly-history");
+    let override_lock = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
+    fs::write(h.repo_dir.join("nfu.lock"), override_lock).unwrap();
+    h.git(&["commit", "-am", "chore: seed removable override"]);
+
+    let nfu_dir = h.repo_dir.join(".git/nfu");
+    fs::create_dir_all(&nfu_dir).unwrap();
+    let history_path = nfu_dir.join("history.jsonl");
+    fs::write(&history_path, b"").unwrap();
+    let _restore = RestoreMode(history_path.clone());
+    fs::set_permissions(&history_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let out = h.run_nfu(&["retry", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        h.read_nfu_lock(),
+        override_lock,
+        "nfu.lock must stay unchanged when history prepare fails"
+    );
+    assert!(fs::read(&history_path).unwrap().is_empty());
+}

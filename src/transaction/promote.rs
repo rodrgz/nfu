@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::history::{ApprovedBuildRecord, PackageHistoryEntry, PackageSource};
+use crate::history::{ApprovedBuildRecord, HistoryCommitError, PackageHistoryEntry, PackageSource};
 use crate::lockfile::{
     FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideSource, diff_transitions,
 };
@@ -248,6 +248,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             &promotion.eval.packages,
             &promotion.eval.selected_overrides,
         )?;
+        let prepared_history = self.history.prepare_append()?;
 
         // Check the snapshot after reads and Git queries, just before the first mutation.
         let outcome = write_lock_pair(
@@ -258,7 +259,53 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             nfu_lock_changed.then_some(new_nfu_bytes.as_str()),
         )?;
 
-        self.history.append(&history_record)?;
+        if let Err(commit_error) = self
+            .history
+            .commit_append(prepared_history, &history_record)
+        {
+            let mut written_paths = Vec::with_capacity(2);
+            if outcome.flake_written {
+                written_paths.push("flake.lock");
+            }
+            if outcome.nfu_written {
+                written_paths.push(promotion.config.lock_file.as_str());
+            }
+            if written_paths.is_empty() {
+                return Err(TransactionError::History(commit_error.into()));
+            }
+            let written = written_paths.join(" and ");
+            let message = match commit_error {
+                HistoryCommitError::Serialize(err) => {
+                    format!(
+                        "updated {written} in the working tree, but failed to serialize history: {err}"
+                    )
+                }
+                HistoryCommitError::Write {
+                    write_error,
+                    rollback_error: None,
+                    ..
+                } => {
+                    format!(
+                        "updated {written} in the working tree, but failed to write history ({write_error}); history was not recorded, so run `nfu retry` to record this approval"
+                    )
+                }
+                HistoryCommitError::Write {
+                    write_error,
+                    rollback_error: Some(rollback_err),
+                    ..
+                } => {
+                    format!(
+                        "updated {written} in the working tree, but failed to write history ({write_error}) and failed to truncate partial write ({rollback_err}); inspect history before running `nfu retry`"
+                    )
+                }
+                HistoryCommitError::Sync(sync_error) => {
+                    format!(
+                        "updated {written} in the working tree, and wrote the history record to OS buffers, but fsync failed ({sync_error}); durability is unconfirmed—check `nfu status` before re-running `nfu retry`"
+                    )
+                }
+            };
+            return Err(TransactionError::Failure(message));
+        }
         self.diagnostics.clear();
 
         append_empty_packages_warning(promotion.eval, &mut promotion.notes);

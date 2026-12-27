@@ -2,7 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::history::{
-    ApprovedBuildRecord, HistoryError, HistoryLedgerPort, HistoryReadPort, LastKnownGood,
+    ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
+    LastKnownGood, PreparedHistoryAppend,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
 use crate::policy::{FallbackStrategy, LegacyFallbackOptions, RepoConfig};
@@ -233,12 +234,20 @@ impl HistoryReadPort for TestHistory {
 }
 
 impl HistoryLedgerPort for TestHistory {
-    fn append(&mut self, record: &ApprovedBuildRecord) -> Result<(), HistoryError> {
+    fn prepare_append(&mut self) -> Result<PreparedHistoryAppend, HistoryError> {
         if self.fail_append {
             return Err(HistoryError::Invalid(
-                "failed to append history".to_string(),
+                "failed to prepare history".to_string(),
             ));
         }
+        Ok(PreparedHistoryAppend::noop())
+    }
+
+    fn commit_append(
+        &mut self,
+        _: PreparedHistoryAppend,
+        record: &ApprovedBuildRecord,
+    ) -> Result<(), HistoryCommitError> {
         self.records.push(record.clone());
         Ok(())
     }
