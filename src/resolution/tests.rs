@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::history::{
     ApprovedBuildRecord, HistoryError, HistoryLedgerPort, HistoryReadPort, LastKnownGood,
@@ -23,6 +23,7 @@ pub(crate) struct TestNix {
     eval_rev_calls: Cell<usize>,
     allow_local_build: bool,
     remote: RefCell<VecDeque<bool>>,
+    raw_responses: RefCell<BTreeMap<String, VecDeque<Result<String, NixFailure>>>>,
 }
 
 impl FlakeInspectorPort for TestNix {
@@ -92,6 +93,14 @@ impl PackageDiscoveryPort for TestNix {
 
 impl BuildProbePort for TestNix {
     fn eval_raw(&self, _: &Path, attr: &str) -> Result<String, NixFailure> {
+        if let Some(result) = self
+            .raw_responses
+            .borrow_mut()
+            .get_mut(attr)
+            .and_then(VecDeque::pop_front)
+        {
+            return result;
+        }
         if attr.ends_with(".passthru.nfuRevision") {
             self.eval_rev_calls.set(self.eval_rev_calls.get() + 1);
             return Ok(self
@@ -323,6 +332,22 @@ pub(crate) const FLAKE_LOCK: &str = r#"{
     }
 }"#;
 
+pub(crate) const FLAKE_LOCK_WITH_SECONDARY: &str = r#"{
+    "version": 7,
+    "root": "root",
+    "nodes": {
+        "root": {"inputs": {"nixpkgs": "nixpkgs", "nixpkgs-stable": "nixpkgs-stable"}},
+        "nixpkgs": {"locked": {
+            "type": "github", "owner": "NixOS", "repo": "nixpkgs",
+            "rev": "candidate", "narHash": "sha256-candidate="
+        }},
+        "nixpkgs-stable": {"locked": {
+            "type": "github", "owner": "NixOS", "repo": "nixpkgs",
+            "rev": "stable", "narHash": "sha256-stable="
+        }}
+    }
+}"#;
+
 fn evaluate(
     nix: &TestNix,
     history: &TestHistory,
@@ -348,7 +373,7 @@ fn evaluate_with_releases(
     config: RepoConfig,
     writes: &mut Vec<NfuLock>,
 ) -> Result<CandidateEvalResult, EvalDiag> {
-    let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
+    let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
     let writes = RefCell::new(writes);
     evaluate_candidate_in_worktree(&EvaluationContext {
         nix,
@@ -905,4 +930,195 @@ fn cache_step_reuses_evaluated_pin_across_distinct_cache_steps() {
     // writing the combined lock.
     assert_eq!(nix.eval_rev_calls.get(), 2);
     assert_eq!(nix.dry_run_calls.get(), 3);
+}
+
+#[test]
+fn missing_secondary_input_skips_step_or_fails_without_promotion() {
+    use crate::policy::FallbackStep::*;
+
+    let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
+    let target = config(false).select_target(None).unwrap().clone();
+
+    // 1. secondary = "absent", order = ["primary", "secondary"] -> fails without probing secondary.
+    let mut cfg = config(false);
+    cfg.inputs.secondary = Some("absent".into());
+    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![Primary, Secondary]);
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
+        ..Default::default()
+    };
+    let writes = RefCell::new(Vec::new());
+    let err = evaluate_candidate_in_worktree(&EvaluationContext {
+        nix: &nix,
+        releases: &TestReleaseArchive::default(),
+        history: &TestHistory::default(),
+        observer: &TestObserver,
+        worktree: Path::new("/worktree"),
+        config: &cfg,
+        target: &target,
+        candidate_flake_lock: &candidate_flake_lock,
+        worktree_lock: NfuLock::empty(),
+        write_lock: &|lock| {
+            writes.borrow_mut().push(lock.clone());
+            Ok(())
+        },
+        discover_baseline: &|_| Ok(vec![package(false)]),
+        dry_run_only: true,
+        verbose: false,
+    })
+    .err()
+    .expect("missing secondary with no remaining step must fail");
+    assert!(err.headline.contains("absent"), "{}", err.headline);
+    assert!(
+        writes
+            .borrow()
+            .iter()
+            .all(|lock| lock.global_overrides().is_empty())
+    );
+
+    // 2. secondary = "absent", order = ["primary", "secondary", "last_known_good"] -> skips to LKG.
+    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![Primary, Secondary, LastKnownGood]);
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let res = evaluate_candidate_in_worktree(&EvaluationContext {
+        nix: &nix,
+        releases: &TestReleaseArchive::default(),
+        history: &history,
+        observer: &TestObserver,
+        worktree: Path::new("/worktree"),
+        config: &cfg,
+        target: &target,
+        candidate_flake_lock: &candidate_flake_lock,
+        worktree_lock: NfuLock::empty(),
+        write_lock: &|_| Ok(()),
+        discover_baseline: &|_| Ok(vec![package(false)]),
+        dry_run_only: true,
+        verbose: false,
+    })
+    .expect("should fall through to LKG");
+    assert!(matches!(
+        res.selected_overrides["firefox"].source,
+        OverrideSource::LastKnownGood { .. }
+    ));
+
+    // 3. secondary = "absent" when primary passes -> succeeds without touching secondary.
+    let nix = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
+        ..Default::default()
+    };
+    let res = evaluate_candidate_in_worktree(&EvaluationContext {
+        nix: &nix,
+        releases: &TestReleaseArchive::default(),
+        history: &TestHistory::default(),
+        observer: &TestObserver,
+        worktree: Path::new("/worktree"),
+        config: &cfg,
+        target: &target,
+        candidate_flake_lock: &candidate_flake_lock,
+        worktree_lock: NfuLock::empty(),
+        write_lock: &|_| Ok(()),
+        discover_baseline: &|_| Ok(vec![package(false)]),
+        dry_run_only: true,
+        verbose: false,
+    })
+    .expect("primary passing should ignore missing secondary");
+    assert!(res.selected_overrides.is_empty());
+}
+
+#[test]
+fn secondary_probe_and_combined_verification_require_base_drv_path() {
+    use crate::policy::FallbackStep::*;
+
+    let editor = ManagedPackage {
+        attr: "editor".to_string(),
+        check_attr: "check".to_string(),
+        allow_local_build: false,
+        eval_ok: true,
+        drv_path: DRV.to_string(),
+        version: "1".to_string(),
+    };
+    let base_drv_key = ".#nixosConfigurations.lambda.pkgs.editor.drvPath".to_string();
+    let base_ver_key = ".#nixosConfigurations.lambda.pkgs.editor.version".to_string();
+
+    // 1. check_attr passes dry-run, but base {editor}.drvPath fails evaluation -> secondary rejected.
+    let mut cfg = config(false);
+    cfg.fallback.strategy = FallbackStrategy::Ordered(vec![Primary, Secondary]);
+    let nix = TestNix {
+        packages: Some(vec![editor.clone()]),
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
+        raw_responses: RefCell::new(BTreeMap::from([(
+            base_drv_key.clone(),
+            VecDeque::from([Err(failure(NixFailureKind::EvalOrBuildFailure))]),
+        )])),
+        ..Default::default()
+    };
+    let err = evaluate_with_config(&nix, &TestHistory::default(), cfg.clone(), &mut Vec::new())
+        .err()
+        .expect("missing editor.drvPath must reject secondary");
+    assert!(
+        err.headline.contains("failed evaluation"),
+        "{}",
+        err.headline
+    );
+
+    // 2. Probe succeeds, then combined-lock verification fails on {base}.drvPath -> fails promotion.
+    let nix = TestNix {
+        packages: Some(vec![editor.clone()]),
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ])),
+        raw_responses: RefCell::new(BTreeMap::from([(
+            base_drv_key.clone(),
+            VecDeque::from([
+                Ok(DRV.to_string()),
+                Err(failure(NixFailureKind::EvalOrBuildFailure)),
+            ]),
+        )])),
+        ..Default::default()
+    };
+    let err = evaluate_with_config(&nix, &TestHistory::default(), cfg.clone(), &mut Vec::new())
+        .err()
+        .expect("combined verification must check base.drvPath");
+    assert!(
+        err.headline.contains("cannot verify 'editor'"),
+        "{}",
+        err.headline
+    );
+
+    // 3. Valid {base}.drvPath with missing {base}.version -> succeeds with version = "".
+    let nix = TestNix {
+        packages: Some(vec![editor]),
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ])),
+        raw_responses: RefCell::new(BTreeMap::from([
+            (
+                base_drv_key,
+                VecDeque::from([Ok(DRV.to_string()), Ok(DRV.to_string())]),
+            ),
+            (
+                base_ver_key,
+                VecDeque::from([Err(failure(NixFailureKind::EvalOrBuildFailure))]),
+            ),
+        ])),
+        ..Default::default()
+    };
+    let res = evaluate_with_config(&nix, &TestHistory::default(), cfg, &mut Vec::new())
+        .expect("missing version must remain non-fatal");
+    assert!(matches!(
+        res.selected_overrides["editor"].source,
+        OverrideSource::Input { .. }
+    ));
+    assert_eq!(res.packages[0].version, "");
 }

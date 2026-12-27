@@ -545,6 +545,38 @@ impl PackageResolver<'_> {
         probe_entry: Option<&OverrideEntry>,
         cache: &mut ProbeCache,
     ) -> Result<ProbeOutcome, EvalDiag> {
+        if matches!(
+            probe_entry.map(|entry| &entry.source),
+            Some(OverrideSource::Input { .. })
+        ) {
+            let base = package_installable(self.context.target, &pkg.attr)?;
+            match self
+                .context
+                .nix
+                .eval_raw(self.context.worktree, &format!("{base}.drvPath"))
+            {
+                Ok(_) => {}
+                Err(e) if e.aborts_resolution() => {
+                    return Err(EvalDiag::from_nix(
+                        &e,
+                        &format!(
+                            "inconclusive network error evaluating '{}' ({label})",
+                            pkg.attr
+                        ),
+                        "",
+                        EvalFailureKind::Other,
+                    ));
+                }
+                Err(e) => {
+                    return Ok(ProbeOutcome::Failed {
+                        reason: OverrideReason::EvalFailure,
+                        detail: format!("{label} failed evaluation ({})", e.summary),
+                        log: e.format_diagnostic(),
+                    });
+                }
+            }
+        }
+
         let pinned = probe_entry.and_then(|entry| pinned_revision(&entry.source));
         let Some(rev) = pinned else {
             return self
@@ -600,13 +632,33 @@ fn verify_combined_lock_and_versions(
             continue;
         };
         let base = package_installable(context.target, &pkg.attr)?;
-        if let Some(expected) = pinned_revision(&entry.source) {
-            let actual = context
-                .nix
-                .eval_raw(context.worktree, &format!("{base}.passthru.nfuRevision"))
-                .map_err(|e| overlay_failure(&pkg.attr, expected, Some(&e)))?;
-            if actual.trim() != expected {
-                return Err(overlay_failure(&pkg.attr, expected, None));
+        match &entry.source {
+            OverrideSource::Release { locked } | OverrideSource::LastKnownGood { locked, .. } => {
+                if let Some(expected) = locked.rev() {
+                    let actual = context
+                        .nix
+                        .eval_raw(context.worktree, &format!("{base}.passthru.nfuRevision"))
+                        .map_err(|e| overlay_failure(&pkg.attr, expected, Some(&e)))?;
+                    if actual.trim() != expected {
+                        return Err(overlay_failure(&pkg.attr, expected, None));
+                    }
+                }
+            }
+            OverrideSource::Input { input } => {
+                context
+                    .nix
+                    .eval_raw(context.worktree, &format!("{base}.drvPath"))
+                    .map_err(|e| {
+                        EvalDiag::from_nix(
+                            &e,
+                            &format!("network error verifying '{}' from '{input}'", pkg.attr),
+                            &format!(
+                                "cannot verify '{}' from secondary input '{input}'",
+                                pkg.attr
+                            ),
+                            EvalFailureKind::LocalModule,
+                        )
+                    })?;
             }
         }
         match context
@@ -698,6 +750,11 @@ fn candidate_for_step(
             let Some(input) = policy.inputs.secondary.as_ref() else {
                 return Ok(Candidate::Skip("secondary input is not configured".into()));
             };
+            if let Err(err) = context.candidate_flake_lock.root_input_locked(input) {
+                return Ok(Candidate::Skip(format!(
+                    "secondary input '{input}' not found in flake.lock ({err})"
+                )));
+            }
             (
                 Some(OverrideSource::Input {
                     input: input.clone(),

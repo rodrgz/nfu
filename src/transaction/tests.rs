@@ -14,7 +14,7 @@ use crate::resolution::{
 };
 use crate::shared::fs_atomic::FsError;
 
-use super::promote::Promotion;
+use super::promote::{Promotion, build_history_record};
 use super::workspace::{
     DiagnosticStorePort, GitError, GitWorkspacePort, TrackedFileChange, WorktreeHandle,
 };
@@ -963,4 +963,74 @@ fn successful_promotion_clears_stale_diagnostic_log() {
         })
         .unwrap();
     assert!(diagnostics.existing_path().is_none());
+}
+
+#[test]
+fn build_history_record_requires_resolvable_input_override() {
+    use crate::history::PackageSource;
+    use crate::lockfile::{OverrideEntry, OverrideReason};
+    use crate::resolution::tests::FLAKE_LOCK_WITH_SECONDARY;
+
+    let flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
+    let primary_locked = flake_lock.root_input_locked("nixpkgs").unwrap();
+    let packages = vec![ManagedPackage {
+        attr: "editor".to_string(),
+        check_attr: "check".to_string(),
+        allow_local_build: false,
+        eval_ok: true,
+        drv_path: TEST_DRV.to_string(),
+        version: "1.0".to_string(),
+    }];
+
+    let valid_overrides = BTreeMap::from([(
+        "editor".to_string(),
+        OverrideEntry {
+            source: OverrideSource::Input {
+                input: "nixpkgs-stable".to_string(),
+            },
+            reason: OverrideReason::CacheMiss,
+            detail: String::new(),
+            candidate_nixpkgs_rev: None,
+        },
+    )]);
+    let record = build_history_record(
+        "lambda",
+        None,
+        "nixpkgs",
+        primary_locked.clone(),
+        &flake_lock,
+        &packages,
+        &valid_overrides,
+    )
+    .expect("valid input override must build history record");
+    let entry = &record.packages["editor"];
+    assert_eq!(entry.source, PackageSource::Input);
+    assert_eq!(entry.input.as_deref(), Some("nixpkgs-stable"));
+    assert_eq!(
+        entry.locked,
+        Some(flake_lock.root_input_locked("nixpkgs-stable").unwrap())
+    );
+
+    let missing_overrides = BTreeMap::from([(
+        "editor".to_string(),
+        OverrideEntry {
+            source: OverrideSource::Input {
+                input: "absent".to_string(),
+            },
+            reason: OverrideReason::CacheMiss,
+            detail: String::new(),
+            candidate_nixpkgs_rev: None,
+        },
+    )]);
+    let err = build_history_record(
+        "lambda",
+        None,
+        "nixpkgs",
+        primary_locked,
+        &flake_lock,
+        &packages,
+        &missing_overrides,
+    )
+    .expect_err("unresolvable input override must error");
+    assert!(err.to_string().contains("absent"), "{err}");
 }

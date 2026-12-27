@@ -173,7 +173,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             verbose,
         )
         .map_err(BaselineError::nix)?;
-        Ok(build_history_record(
+        build_history_record(
             &target.name,
             None,
             &policy.inputs.primary,
@@ -181,7 +181,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             &flake_lock,
             &packages,
             &overrides,
-        ))
+        )
+        .map_err(|err| BaselineError::Failed(err.to_string()))
     }
 
     pub(super) fn promote_validated_result(
@@ -222,6 +223,16 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .candidate_lock
             .root_input_locked(&promotion.eval.policy.inputs.primary)?;
 
+        let history_record = build_history_record(
+            &promotion.target.name,
+            None,
+            &promotion.eval.policy.inputs.primary,
+            primary_locked,
+            promotion.candidate_lock,
+            &promotion.eval.packages,
+            &promotion.eval.selected_overrides,
+        )?;
+
         // Check the snapshot after reads and Git queries, just before the first mutation.
         let outcome = write_lock_pair(
             repo,
@@ -231,15 +242,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             nfu_lock_changed.then_some(new_nfu_bytes.as_str()),
         )?;
 
-        self.history.append(&build_history_record(
-            &promotion.target.name,
-            None,
-            &promotion.eval.policy.inputs.primary,
-            primary_locked,
-            promotion.candidate_lock,
-            &promotion.eval.packages,
-            &promotion.eval.selected_overrides,
-        ))?;
+        self.history.append(&history_record)?;
         self.diagnostics.clear();
 
         append_empty_packages_warning(promotion.eval, &mut promotion.notes);
@@ -272,7 +275,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     }
 }
 
-fn build_history_record(
+pub(super) fn build_history_record(
     target: &str,
     commit: Option<String>,
     primary_input: &str,
@@ -280,7 +283,7 @@ fn build_history_record(
     flake_lock: &FlakeLock,
     packages: &[ManagedPackage],
     overrides: &BTreeMap<String, OverrideEntry>,
-) -> ApprovedBuildRecord {
+) -> Result<ApprovedBuildRecord> {
     let mut pkg_map = BTreeMap::new();
     for p in packages {
         let (source, input, locked) = match overrides.get(&p.attr).map(|ov| &ov.source) {
@@ -289,7 +292,7 @@ fn build_history_record(
             Some(OverrideSource::Input { input }) => (
                 PackageSource::Input,
                 input.as_str(),
-                flake_lock.root_input_locked(input).ok(),
+                Some(flake_lock.root_input_locked(input)?),
             ),
             Some(OverrideSource::Release { locked }) => {
                 (PackageSource::Release, primary_input, Some(locked.clone()))
@@ -314,7 +317,7 @@ fn build_history_record(
         };
         pkg_map.insert(p.attr.clone(), entry);
     }
-    ApprovedBuildRecord {
+    Ok(ApprovedBuildRecord {
         schema_version: 1,
         validated_at: now_utc_iso8601(),
         target: target.to_string(),
@@ -322,5 +325,5 @@ fn build_history_record(
         primary_input: primary_input.to_string(),
         primary_locked,
         packages: pkg_map,
-    }
+    })
 }

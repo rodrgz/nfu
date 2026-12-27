@@ -226,7 +226,15 @@ case "$sub" in
       echo "${{pinned#lkg:}}"
       exit 0
     fi
-    if echo "$all_args" | grep -q 'qutebrowser.version'; then
+    if echo "$all_args" | grep -q 'editor\.version'; then
+      if [ -f "$STATE_DIR/fail-editor-version" ]; then
+        echo "error: attribute 'version' missing" >&2
+        exit 1
+      fi
+      echo 2.0.0
+      exit 0
+    fi
+    if echo "$all_args" | grep -q 'qutebrowser\.version'; then
       echo 3.6.0
       exit 0
     fi
@@ -244,6 +252,15 @@ case "$sub" in
       printf '/nix/store/00000000000000000000000000000000-hello.drv\n'
       exit 0
     fi
+    if ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "\.drvPath"; then
+      src="$(qb_override_source)"
+      if echo "$all_args" | grep -q "editor\.drvPath" && [ "$src" = "stable" ] && [ -f "$STATE_DIR/fail-secondary-editor-drv" ]; then
+        echo "error: attribute 'editor' missing from stable" >&2
+        exit 1
+      fi
+      printf '/nix/store/11111111111111111111111111111111-pkg.drv\n'
+      exit 0
+    fi
     if echo "$all_args" | grep -q "_internal.spec"; then
       echo "error: flake does not provide attribute 'config.programs.nfu._internal.spec'" >&2
       exit 1
@@ -254,7 +271,9 @@ case "$sub" in
       if echo "$all_args" | grep -q '"qutebrowser" = {{ allowLocalBuild = true;'; then
         allow_local="true"
       fi
-      if echo "$all_args" | grep -q '"hello"'; then
+      if echo "$all_args" | grep -q '"editor"'; then
+        printf '[{{"attr":"editor","checkAttr":"check","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/55555555555555555555555555555555-check-%s.drv","version":"1.0.0"}}]\n' "$rev"
+      elif echo "$all_args" | grep -q '"hello"'; then
         printf '[{{"attr":"hello","checkAttr":"hello","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/00000000000000000000000000000000-hello-%s.drv","version":"2.12.1"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev" "$allow_local" "$rev"
       else
         printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$allow_local" "$rev"
@@ -335,10 +354,12 @@ case "$sub" in
         echo "  /nix/store/11111111111111111111111111111111-qutebrowser-$rev.drv" >&2
         exit 0
       fi
-      # Check scenario table by rev + src when qutebrowser or fclones is requested
+      # Check scenario table by rev + src when qutebrowser, fclones, or check is requested
       if echo "$all_args" | grep -q "fclones"; then
         rule_key="$rev:fclones:$src"
         rule="$(read_flag "rule-$rule_key" "ok")"
+      elif echo "$all_args" | grep -q "\.check"; then
+        rule="$(read_flag "rule-check-$src" "ok")"
       elif echo "$all_args" | grep -q "qutebrowser"; then
         rule_key="$rev:$src"
         rule="$(read_flag "rule-$rule_key" "ok")"
@@ -2271,4 +2292,74 @@ fn rollback_input_aborts_on_broken_follows_leaving_locks_unchanged() {
     );
     assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
     assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
+}
+
+#[test]
+fn retry_rejects_missing_secondary_input_without_mutating_locks() {
+    let h = TestHarness::new("missing-secondary");
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("secondary = \"nixpkgs-stable\"", "secondary = \"absent\"");
+    fs::write(&config_path, config).unwrap();
+    h.set_state("rule-rev-init:primary", "cache-miss");
+
+    let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
+    let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
+    let out = h.run_nfu(&["retry", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("absent"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
+    assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
+    assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
+}
+
+#[test]
+fn retry_validates_secondary_base_drv_path_even_with_separate_check_attr() {
+    let h = TestHarness::new("secondary-drvpath");
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("include = [\"qutebrowser\"]", "include = [\"editor\"]");
+    fs::write(
+        &config_path,
+        format!("{config}\n[packages.policy.editor]\ncheck_attr = \"check\"\n"),
+    )
+    .unwrap();
+    h.set_state("rule-check-primary", "cache-miss");
+    h.set_state("fail-secondary-editor-drv", "1");
+
+    // 1. Secondary fails {base}.drvPath evaluation even though `check` succeeds -> exit 1, locks untouched.
+    let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
+    let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
+    let out_fail = h.run_nfu(&["retry", "--json"]);
+    assert_eq!(out_fail.status.code(), Some(1));
+    assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
+    assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
+    assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
+
+    // 2. Secondary exposes valid {base}.drvPath without `version` -> succeeds with version = "".
+    h.clear_state("fail-secondary-editor-drv");
+    h.set_state("fail-editor-version", "1");
+    let out_ok = h.run_nfu(&["retry", "--json"]);
+    assert!(
+        out_ok.status.success(),
+        "retry failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert_eq!(report["promoted"], true);
+    assert_eq!(
+        report["activeOverrides"]["editor"]["input"],
+        "nixpkgs-stable"
+    );
+    let history_raw = fs::read_to_string(h.repo_dir.join(".git/nfu/history.jsonl")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(history_raw.trim()).unwrap();
+    assert_eq!(record["packages"]["editor"]["source"], "input");
+    assert!(record["packages"]["editor"]["locked"].is_object());
+    assert!(record["packages"]["editor"].get("version").is_none());
 }
