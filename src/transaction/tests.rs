@@ -15,7 +15,9 @@ use crate::resolution::{
 use crate::shared::fs_atomic::FsError;
 
 use super::promote::Promotion;
-use super::workspace::{DiagnosticStorePort, GitError, GitWorkspacePort, WorktreeHandle};
+use super::workspace::{
+    DiagnosticStorePort, GitError, GitWorkspacePort, TrackedFileChange, WorktreeHandle,
+};
 use super::{
     PlanOptions, Result, RetryOptions, RollbackMode, RollbackOptions, RollbackOutcomeMode,
     RollbackReport, RunAction, RunReport, TransactionDeps, TransactionError, UpdateOptions,
@@ -145,8 +147,13 @@ impl GitWorkspacePort for MemoryWorkspace {
         true
     }
 
-    fn dirty_tracked_files(&self) -> GitResult<Vec<PathBuf>> {
-        Ok(self.dirty_files.clone())
+    fn dirty_tracked_files(&self) -> GitResult<Vec<TrackedFileChange>> {
+        Ok(self
+            .dirty_files
+            .iter()
+            .cloned()
+            .map(TrackedFileChange::MirrorFromWorktree)
+            .collect())
     }
 
     fn is_file_dirty(&self, path: &str) -> GitResult<bool> {
@@ -190,13 +197,21 @@ impl GitWorkspacePort for MemoryWorkspace {
     fn overlay_local_tracked_changes(
         &self,
         worktree: &Self::Worktree,
-        paths: &[PathBuf],
+        changes: &[TrackedFileChange],
     ) -> GitResult<()> {
         let mut files = self.files.borrow_mut();
-        for rel in paths {
-            if let Some(content) = files.get(&format!("/base/{}", rel.display())).cloned() {
-                let dst = worktree.path().join(rel).to_str().unwrap().to_string();
-                files.insert(dst, content);
+        for change in changes {
+            match change {
+                TrackedFileChange::RemoveFromIndex(rel) => {
+                    let dst = worktree.path().join(rel).to_str().unwrap().to_string();
+                    files.remove(&dst);
+                }
+                TrackedFileChange::MirrorFromWorktree(rel) => {
+                    if let Some(content) = files.get(&format!("/base/{}", rel.display())).cloned() {
+                        let dst = worktree.path().join(rel).to_str().unwrap().to_string();
+                        files.insert(dst, content);
+                    }
+                }
             }
         }
         Ok(())

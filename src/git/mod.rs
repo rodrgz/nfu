@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use crate::shared::fs_atomic::{self, FsError};
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
 use crate::shared::run_lock::RunLock;
 use crate::shared::signal;
-use crate::transaction::workspace::{GitError, GitWorkspacePort};
+use crate::transaction::workspace::{GitError, GitWorkspacePort, TrackedFileChange};
 
 mod diagnostics;
 mod worktree;
@@ -170,19 +171,48 @@ impl GitWorkspacePort for GitCliAdapter {
         Ok(!output.status.success())
     }
 
-    fn dirty_tracked_files(&self) -> Result<Vec<PathBuf>, GitError> {
-        use std::os::unix::ffi::OsStrExt;
-        let args = ["diff", "HEAD", "--no-renames", "--name-only", "-z", "--"];
-        let output = self.run_git(&args)?;
-        if !output.status.success() {
-            return Err(command_failed(&args, &output));
+    fn dirty_tracked_files(&self) -> Result<Vec<TrackedFileChange>, GitError> {
+        let cached_args = [
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            "--",
+        ];
+        let cached_output = self.run_git(&cached_args)?;
+        if !cached_output.status.success() {
+            return Err(command_failed(&cached_args, &cached_output));
         }
-        Ok(output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|name| !name.is_empty())
-            .map(|name| PathBuf::from(std::ffi::OsStr::from_bytes(name)))
-            .collect())
+        let worktree_args = ["diff", "--no-renames", "--name-status", "-z", "--"];
+        let worktree_output = self.run_git(&worktree_args)?;
+        if !worktree_output.status.success() {
+            return Err(command_failed(&worktree_args, &worktree_output));
+        }
+
+        let mut changes = BTreeMap::new();
+        for (status, path) in parse_name_status_z(&cached_output.stdout)? {
+            let change = if status.as_slice() == b"D" {
+                TrackedFileChange::RemoveFromIndex(path.clone())
+            } else {
+                TrackedFileChange::MirrorFromWorktree(path.clone())
+            };
+            changes.insert(path, change);
+        }
+        for (_, path) in parse_name_status_z(&worktree_output.stdout)? {
+            changes.insert(path.clone(), TrackedFileChange::MirrorFromWorktree(path));
+        }
+
+        let mut removals = Vec::new();
+        let mut mirrors = Vec::new();
+        for change in changes.into_values() {
+            match change {
+                TrackedFileChange::RemoveFromIndex(_) => removals.push(change),
+                TrackedFileChange::MirrorFromWorktree(_) => mirrors.push(change),
+            }
+        }
+        removals.extend(mirrors);
+        Ok(removals)
     }
 
     fn show_file_at(
@@ -281,10 +311,37 @@ impl GitWorkspacePort for GitCliAdapter {
     fn overlay_local_tracked_changes(
         &self,
         worktree: &WorktreeGuard,
-        dirty_files: &[PathBuf],
+        changes: &[TrackedFileChange],
     ) -> Result<(), GitError> {
-        worktree.overlay_local_tracked_changes(&self.root, dirty_files)
+        worktree.overlay_local_tracked_changes(&self.root, changes)
     }
+}
+
+fn parse_name_status_z(stdout: &[u8]) -> Result<Vec<(Vec<u8>, PathBuf)>, GitError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut entries = Vec::new();
+    let mut parts = stdout.split(|byte| *byte == 0);
+    while let Some(status) = parts.next() {
+        if status.is_empty() {
+            continue;
+        }
+        let Some(path) = parts.next() else {
+            return Err(GitError::Message(
+                "unexpected git diff --name-status -z output: missing path".into(),
+            ));
+        };
+        if path.is_empty() {
+            return Err(GitError::Message(
+                "unexpected git diff --name-status -z output: empty path".into(),
+            ));
+        }
+        entries.push((
+            status.to_vec(),
+            PathBuf::from(std::ffi::OsStr::from_bytes(path)),
+        ));
+    }
+    Ok(entries)
 }
 
 pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<CommandOutput, GitError> {
@@ -322,5 +379,89 @@ fn map_process_error(error: ProcessError) -> GitError {
         GitError::Interrupted
     } else {
         GitError::Process(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_git_repo() -> (tempfile::TempDir, GitCliAdapter) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test User"],
+            vec!["config", "user.email", "test@example.com"],
+        ] {
+            run_git_checked(root, &args).expect("git setup");
+        }
+        fs::write(root.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        fs::write(root.join("local.nix"), "\"from-head\"\n").unwrap();
+        fs::write(root.join("old.nix"), "\"old\"\n").unwrap();
+        fs::write(root.join("tracked.nix"), "\"base\"\n").unwrap();
+        run_git_checked(root, &["add", "."]).unwrap();
+        run_git_checked(root, &["commit", "-m", "init"]).unwrap();
+        let adapter = GitCliAdapter::from_dir(root).expect("git adapter");
+        (dir, adapter)
+    }
+
+    #[test]
+    fn dirty_tracked_files_classifies_index_removals_and_worktree_edits() {
+        let (dir, adapter) = init_git_repo();
+        let root = dir.path();
+
+        // git rm --cached keeps file on disk (`D ` / `??`).
+        run_git_checked(root, &["rm", "--cached", "local.nix"]).unwrap();
+        assert!(root.join("local.nix").exists());
+
+        // AM: staged new file then modified on disk.
+        fs::write(root.join("added.nix"), "\"staged\"\n").unwrap();
+        run_git_checked(root, &["add", "added.nix"]).unwrap();
+        fs::write(root.join("added.nix"), "\"edited\"\n").unwrap();
+
+        // AD: staged new file then deleted from disk.
+        fs::write(root.join("deleted.nix"), "\"temp\"\n").unwrap();
+        run_git_checked(root, &["add", "deleted.nix"]).unwrap();
+        fs::remove_file(root.join("deleted.nix")).unwrap();
+
+        // git mv old.nix new.nix.
+        run_git_checked(root, &["mv", "old.nix", "new.nix"]).unwrap();
+
+        // Unstaged modification on tracked file (` M`).
+        fs::write(root.join("tracked.nix"), "\"unstaged\"\n").unwrap();
+
+        let changes = adapter.dirty_tracked_files().expect("dirty changes");
+        assert_eq!(
+            changes,
+            vec![
+                TrackedFileChange::RemoveFromIndex(PathBuf::from("local.nix")),
+                TrackedFileChange::RemoveFromIndex(PathBuf::from("old.nix")),
+                TrackedFileChange::MirrorFromWorktree(PathBuf::from("added.nix")),
+                TrackedFileChange::MirrorFromWorktree(PathBuf::from("deleted.nix")),
+                TrackedFileChange::MirrorFromWorktree(PathBuf::from("new.nix")),
+                TrackedFileChange::MirrorFromWorktree(PathBuf::from("tracked.nix")),
+            ]
+        );
+    }
+
+    #[test]
+    fn dirty_tracked_files_returns_command_failed_on_git_error() {
+        let (dir, adapter) = init_git_repo();
+        // Corrupt the Git index so `git diff --cached` fails with exit 128.
+        fs::write(dir.path().join(".git/index"), b"not-a-git-index").unwrap();
+        let err = adapter
+            .dirty_tracked_files()
+            .expect_err("corrupt index must fail");
+        assert!(
+            matches!(
+                err,
+                GitError::CommandFailed {
+                    status: Some(128),
+                    ..
+                }
+            ),
+            "expected GitError::CommandFailed(128), got: {err:?}"
+        );
     }
 }

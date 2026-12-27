@@ -372,6 +372,26 @@ case "$sub" in
         echo "error: Cannot build '/nix/store/xyz-nixos-system-lambda.drv'." >&2
         exit 1
       fi
+      if [ -f "$STATE_DIR/require-local-nix" ]; then
+        if [ ! -f local.nix ] || ! git ls-files --error-unmatch -- local.nix >/dev/null 2>&1; then
+          echo "error: local.nix missing from flake" >&2
+          exit 1
+        fi
+      fi
+      if [ -f "$STATE_DIR/inspect-index-states" ]; then
+        git ls-files --error-unmatch -- added.nix >/dev/null 2>&1 || exit 51
+        [ "$(cat added.nix)" = "edited-am" ] || exit 52
+        [ ! -e deleted-staged.nix ] && ! git ls-files --error-unmatch -- deleted-staged.nix >/dev/null 2>&1 || exit 53
+        [ ! -e old.nix ] && ! git ls-files --error-unmatch -- old.nix >/dev/null 2>&1 || exit 54
+        git ls-files --error-unmatch -- new.nix >/dev/null 2>&1 || exit 55
+        [ "$(cat new.nix)" = "moved" ] || exit 56
+      fi
+      if [ -f "$STATE_DIR/inspect-untracked-lock" ]; then
+        git ls-files --error-unmatch -- nfu.lock >/dev/null 2>&1 || exit 61
+        [ ! -e local.nix ] && ! git ls-files --error-unmatch -- local.nix >/dev/null 2>&1 || exit 62
+        [ "$(cat default.nix)" = "unstaged-edit" ] || exit 63
+        [ -L link.nix ] && [ "$(readlink link.nix)" = "target-b" ] || exit 64
+      fi
       # Actual full or package build
       rule_key="$rev:$src"
       rule="$(read_flag "build-$rule_key" "ok")"
@@ -1935,4 +1955,100 @@ fn release_update_records_history_without_committing_or_creating_refs() {
     assert_eq!(h.git(&["rev-parse", "HEAD"]), before);
     assert!(!h.has_any_nfu_ref());
     assert!(h.repo_dir.join(".git/nfu/history.jsonl").exists());
+}
+
+#[test]
+fn git_rm_cached_and_index_states_mirror_into_worktree() {
+    let h = TestHarness::new("index-mirror");
+    fs::write(h.repo_dir.join("local.nix"), "\"keep\"\n").unwrap();
+    fs::write(h.repo_dir.join("old.nix"), "moved").unwrap();
+    h.git(&["add", "local.nix", "old.nix"]);
+    h.git(&["commit", "-m", "chore: track local.nix and old.nix"]);
+
+    // 1. `git rm --cached local.nix` while local.nix stays on disk (`D ` / `??`).
+    h.git(&["rm", "--cached", "local.nix"]);
+    assert!(h.repo_dir.join("local.nix").exists());
+    h.set_state("require-local-nix", "1");
+
+    let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
+    let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
+    let out_fail = h.run_nfu(&["retry", "--json"]);
+    assert_eq!(out_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_fail.stderr).contains("local.nix missing"),
+        "{}",
+        String::from_utf8_lossy(&out_fail.stderr)
+    );
+    assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
+    assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
+    assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
+
+    // 2. Verify AM, AD, and `git mv` mirror accurately into the isolated worktree.
+    h.clear_state("require-local-nix");
+    fs::write(h.repo_dir.join("added.nix"), "staged-only").unwrap();
+    h.git(&["add", "added.nix"]);
+    fs::write(h.repo_dir.join("added.nix"), "edited-am").unwrap();
+
+    fs::write(h.repo_dir.join("deleted-staged.nix"), "temp").unwrap();
+    h.git(&["add", "deleted-staged.nix"]);
+    fs::remove_file(h.repo_dir.join("deleted-staged.nix")).unwrap();
+
+    h.git(&["mv", "old.nix", "new.nix"]);
+    h.set_state("inspect-index-states", "1");
+
+    let out_ok = h.run_nfu(&["retry", "--json"]);
+    assert!(
+        out_ok.status.success(),
+        "retry with index states failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+}
+
+#[test]
+fn worktree_tracks_untracked_lock_file_while_respecting_index_and_symlinks() {
+    let h = TestHarness::new("untracked-lock-mirror");
+    fs::write(h.repo_dir.join("local.nix"), "still-on-disk").unwrap();
+    fs::write(h.repo_dir.join("default.nix"), "original").unwrap();
+    symlink("target-a", h.repo_dir.join("link.nix")).unwrap();
+    h.git(&["add", "local.nix", "default.nix", "link.nix"]);
+    h.git(&["commit", "-m", "chore: add tracked files and symlink"]);
+
+    // Untrack nfu.lock and local.nix while leaving both on disk; modify default.nix and symlink.
+    h.git(&["rm", "--cached", "nfu.lock", "local.nix"]);
+    fs::write(h.repo_dir.join("default.nix"), "unstaged-edit").unwrap();
+    fs::remove_file(h.repo_dir.join("link.nix")).unwrap();
+    symlink("target-b", h.repo_dir.join("link.nix")).unwrap();
+    h.set_state("inspect-untracked-lock", "1");
+
+    let out = h.run_nfu(&["retry", "--json"]);
+    assert!(
+        out.status.success(),
+        "retry failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn worktree_git_diff_failure_aborts_leaving_locks_untouched() {
+    let h = TestHarness::new("git-diff-fail");
+    let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
+    let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
+
+    fs::write(h.repo_dir.join(".git/index"), b"corrupt-index").unwrap();
+
+    for cmd in [
+        vec!["plan", "--json"],
+        vec!["update", "--json"],
+        vec!["retry", "--json"],
+    ] {
+        let out = h.run_nfu(&cmd);
+        assert_eq!(out.status.code(), Some(1), "{cmd:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("git diff") && stderr.contains("failed"),
+            "{cmd:?}: {stderr}"
+        );
+        assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
+        assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
+    }
 }

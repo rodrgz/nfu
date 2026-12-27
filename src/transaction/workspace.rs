@@ -34,6 +34,12 @@ impl GitError {
 
 type Result<T> = std::result::Result<T, GitError>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrackedFileChange {
+    MirrorFromWorktree(PathBuf),
+    RemoveFromIndex(PathBuf),
+}
+
 pub(crate) trait DiagnosticStorePort {
     fn existing_path(&self) -> Option<PathBuf>;
     fn write(&self, content: &str) -> std::result::Result<PathBuf, FsError>;
@@ -77,7 +83,7 @@ pub(crate) trait GitWorkspacePort {
     fn head_sha(&self) -> Result<String>;
     fn has_commits(&self) -> bool;
     fn is_file_dirty(&self, path: &str) -> Result<bool>;
-    fn dirty_tracked_files(&self) -> Result<Vec<PathBuf>>;
+    fn dirty_tracked_files(&self) -> Result<Vec<TrackedFileChange>>;
     fn capture_snapshot(&self, lock_file: &str) -> Result<Self::Snapshot>;
     fn snapshot_head<'a>(&self, snapshot: &'a Self::Snapshot) -> &'a str;
     fn verify_snapshot(&self, snapshot: &Self::Snapshot, lock_file: &str) -> Result<()>;
@@ -85,7 +91,7 @@ pub(crate) trait GitWorkspacePort {
     fn overlay_local_tracked_changes(
         &self,
         worktree: &Self::Worktree,
-        paths: &[PathBuf],
+        changes: &[TrackedFileChange],
     ) -> Result<()>;
     fn show_file_at(&self, commit: &str, path: &str) -> Result<Option<String>>;
     fn last_commit_touching(&self, paths: &[&str]) -> Result<Option<String>>;
