@@ -9,12 +9,12 @@ Each update starts with the new primary revision in an isolated Git worktree. Wh
 order = ["primary", "cache:https://cache.nixos.org", "last_known_good"]
 ```
 
-The search checks up to ten earlier publications of the same official channel. It runs only when you include a cache step. A successful update records the selected source in `nfu.lock`. When the primary recovers, the next validated update removes the override. See [fallback order](docs/reference.md#inputs-and-fallback-order).
+The search checks up to ten earlier publications of the same official channel. It runs only when you include a cache step. A successful update records the selected source in `nfu.lock`. When the primary recovers, the next update removes the override. See [fallback order](docs/reference.md#inputs-and-fallback-order).
 
 ## Guarantees
 
-- **Manual activation and commits.** `nfu` writes validated `flake.lock` and `nfu.lock` in your working tree without committing or activating. You review `git diff`, commit, and switch when ready.
-- **Isolated validation.** `nfu` mirrors your tracked and staged edits into a temporary Git worktree, matching how Nix evaluates a Git flake. Network errors and local module syntax errors stop the update before it replaces your locks.
+- **Review before building.** `nfu update` prepares the lock pair. After reviewing `git diff`, run `nfu build` to validate those exact locks. Commit and activate when ready.
+- **Isolated preparation and validation.** Both stages mirror your tracked and staged edits into a temporary Git worktree, matching how Nix evaluates a Git flake. Preparation can fetch input sources and check cache metadata. Build realizes the target and any explicitly managed packages.
 - **Paired lockfiles.** Before writing, `nfu` rechecks HEAD and both locks for concurrent edits. If the second write fails, it tries to restore the first file and reports any recovery failure.
 - **Per-package history.** A successful secondary build preserves the last working primary revision for that package and target.
 - **Reproducible builds.** Commit `flake.lock` and `nfu.lock` together. Anyone who clones your flake can build it with standard Nix commands without installing the CLI.
@@ -29,7 +29,7 @@ Start in a clean Git repository with an existing flake and `flake.lock`. The exa
 nix run github:rodrgz/nfu -- init --target myhost
 ```
 
-Check the target and input names in `nfu.toml`. The default mode discovers applications automatically. To choose packages yourself, use `--mode explicit` during initialization and fill in `packages.include` before planning.
+Check the target and input names in `nfu.toml`. The default mode discovers applications automatically. To choose packages yourself, use `--mode explicit` during initialization and fill in `packages.include` before updating.
 
 ### 2. Apply the overlay
 
@@ -77,23 +77,23 @@ git add flake.nix flake.lock
 git commit -m "feat(flake): integrate nfu"
 ```
 
-### 4. Preview and update
+### 4. Prepare, review and build
 
 ```bash
-nix run github:rodrgz/nfu -- plan
+nfu update
+git diff
+nfu build --out-link result
 ```
 
-Review the input changes and package fallbacks. `plan`, `update`, and `retry` all include local edits to tracked and staged files (just like Nix). `plan` leaves both locks untouched; `update` validates the candidate locks and writes them in the working tree without committing.
+Use `nfu update --dry-run` to save a preview and inspect the report before writing either lock. A subsequent update with the same inputs and base reuses that candidate. Use `nfu update --locked` to recalculate fallbacks while preserving the current input pins.
 
-```bash
-nix run github:rodrgz/nfu -- update
-```
-
-Review `git diff`, commit when ready, and activate the configuration.
+`nfu build` reports store paths. With `--out-link result` it also publishes the NixOS output link. Commit both locks when ready and activate the system separately.
 
 ```bash
 sudo nixos-rebuild switch --flake .#myhost
 ```
+
+For a standalone application flake, use `nfu init --attr packages.x86_64-linux.default` and the same prepare and build sequence. See the [standalone and channel-based examples](docs/reference.md#standalone-application-flakes).
 
 ## Commands
 
@@ -102,10 +102,9 @@ Use `nix run github:rodrgz/nfu -- COMMAND` or [install the CLI with a Nix module
 | Command | Purpose |
 | --- | --- |
 | `nfu init` | Create `nfu.toml` and `nfu.lock` and print integration instructions. |
-| `nfu plan` | Preview input changes and fallbacks. |
-| `nfu update` | Update inputs, check and build the target, then write the locks in the working tree. |
-| `nfu retry` | Validate the current `flake.lock` and tracked/staged edits without updating inputs. |
-| `nfu status` | Show the last successful build, active overrides, and recent failure details. |
+| `nfu update` | Prepare the lock pair. Add `--dry-run` for a reusable preview or `--locked` to keep the pins. |
+| `nfu build` | Validate the checkout's lock pair, report realized paths, and record the build in local history. |
+| `nfu status` | Show current pair validation, the last successful build, active overrides, and recent failure details. |
 | `nfu rollback` | Restore both locks in the working tree by default, or select one input with `--input NAME`. |
 
 **Review `git diff` before running `rollback`.** It discards uncommitted lockfile edits against `HEAD` first, or restores the state prior to the last lock-modifying commit when both locks are clean. It never creates a commit.
