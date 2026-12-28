@@ -136,15 +136,26 @@ pub(super) fn format_run_human(r: &RunReport) -> String {
                 TransitionKind::Kept => CYAN,
                 TransitionKind::Removed => GREEN,
             };
-            let _ = writeln!(
-                out,
-                "  {badge_style}[{}]{badge_style:#} {BOLD}{}{BOLD:#} ({} -> {}): {}",
-                t.kind.as_str(),
-                t.package,
-                t.from,
-                t.to,
-                t.reason
-            );
+            if t.kind == TransitionKind::Kept && t.from == t.to {
+                let _ = writeln!(
+                    out,
+                    "  {badge_style}[{}]{badge_style:#} {BOLD}{}{BOLD:#} ({}): {}",
+                    t.kind.as_str(),
+                    t.package,
+                    t.to,
+                    t.reason
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {badge_style}[{}]{badge_style:#} {BOLD}{}{BOLD:#} ({} -> {}): {}",
+                    t.kind.as_str(),
+                    t.package,
+                    t.from,
+                    t.to,
+                    t.reason
+                );
+            }
         }
     }
 
@@ -218,9 +229,73 @@ pub(super) fn format_rollback_human(r: &RollbackReport) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::lockfile::{OverrideEntry, OverrideReason, OverrideSource};
+    use crate::lockfile::{OverrideEntry, OverrideReason, OverrideSource, OverrideTransition};
+    use crate::transaction::{RunAction, RunPhase};
 
     use super::*;
+
+    #[test]
+    fn run_report_formats_kept_without_redundant_arrow() {
+        let report = RunReport {
+            action: RunAction::Update,
+            phase: RunPhase::Prepared,
+            target: "lambda".to_string(),
+            input_diffs: Vec::new(),
+            transitions: vec![
+                OverrideTransition {
+                    package: "hello".to_string(),
+                    kind: TransitionKind::Opened,
+                    from: "primary".to_string(),
+                    to: "nixpkgs-stable".to_string(),
+                    reason: "cache miss".to_string(),
+                },
+                OverrideTransition {
+                    package: "qutebrowser".to_string(),
+                    kind: TransitionKind::Kept,
+                    from: "release (23bf3288d87f)".to_string(),
+                    to: "release (23bf3288d87f)".to_string(),
+                    reason: "requires local build".to_string(),
+                },
+                OverrideTransition {
+                    package: "git".to_string(),
+                    kind: TransitionKind::Switched,
+                    from: "release (111111111111)".to_string(),
+                    to: "release (222222222222)".to_string(),
+                    reason: "newer release".to_string(),
+                },
+                OverrideTransition {
+                    package: "ripgrep".to_string(),
+                    kind: TransitionKind::Removed,
+                    from: "nixpkgs-stable".to_string(),
+                    to: "primary".to_string(),
+                    reason: "primary package passed".to_string(),
+                },
+            ],
+            active_overrides: BTreeMap::new(),
+            flake_lock_changed: false,
+            nfu_lock_changed: false,
+            planned_local_builds: Vec::new(),
+            preview_reused: false,
+            notes: Vec::new(),
+        };
+
+        let human = anstream::adapter::strip_str(&format_run_human(&report)).to_string();
+        assert!(human.contains("[opened] hello (primary -> nixpkgs-stable): cache miss"));
+        assert!(
+            human.contains("[kept] qutebrowser (release (23bf3288d87f)): requires local build")
+        );
+        assert!(!human.contains("release (23bf3288d87f) -> release (23bf3288d87f)"));
+        assert!(
+            human.contains("[switched] git (release (111111111111) -> release (222222222222))")
+        );
+        assert!(human.contains("[removed] ripgrep (nixpkgs-stable -> primary)"));
+
+        let json: serde_json::Value =
+            serde_json::from_str(&to_pretty_json(&report).unwrap()).unwrap();
+        assert_eq!(json["transitions"][1]["kind"], "kept");
+        assert_eq!(json["transitions"][1]["from"], "release (23bf3288d87f)");
+        assert_eq!(json["transitions"][1]["to"], "release (23bf3288d87f)");
+    }
 
     #[test]
     fn status_report_serializes_expected_json_contract() {
