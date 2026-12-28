@@ -1,4 +1,7 @@
 use std::fs;
+use std::path::Path;
+
+use serde_json::Value;
 
 use crate::resolution::DryRunPlan;
 
@@ -14,6 +17,7 @@ pub(crate) fn parse_dry_run_output(stderr: &str) -> DryRunPlan {
     let mut plan = DryRunPlan {
         will_be_built: Vec::new(),
         will_be_fetched: Vec::new(),
+        output_paths: None,
         raw_stderr: stderr.to_string(),
     };
     let mut section = Section::None;
@@ -50,6 +54,23 @@ pub(crate) fn parse_dry_run_output(stderr: &str) -> DryRunPlan {
         }
     }
     plan
+}
+
+pub(super) fn requested_output_paths(stdout: &str) -> Option<Vec<String>> {
+    let items: Vec<Value> = serde_json::from_str(stdout).ok()?;
+    let mut paths = Vec::new();
+    for item in &items {
+        for output in item.get("outputs")?.as_object()?.values() {
+            let path = output.as_str()?;
+            if !Path::new(path).is_absolute() {
+                return None;
+            }
+            paths.push(path.to_owned());
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    (!paths.is_empty()).then_some(paths)
 }
 
 pub(crate) fn is_trivial_local_drv(drv_path: &str) -> bool {

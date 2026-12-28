@@ -4,7 +4,6 @@ use crate::lockfile::NfuLock;
 use crate::policy::{PackageMode, TargetType};
 use crate::resolution::{FlakeInspectorPort, NixFailureKind};
 
-use super::promote::BaselineError;
 use super::workspace::{self, GitWorkspacePort};
 use super::{InitOptions, InitReport, Result, TransactionDeps, TransactionError};
 
@@ -25,21 +24,26 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
 
         let (primary_input, secondary_input) = self.detect_initial_inputs()?;
-        let DetectedTarget {
-            name: detected_target,
-            kind: detected_type,
-            attr: detected_attr,
-            warning: discovery_warning,
-        } = detect_flake_target(self.nix, repo.root(), opts.target.as_deref())?;
-        // Every section recognized by detect_flake_target supports auto discovery.
-        let effective_mode = opts.mode.unwrap_or(PackageMode::Auto);
+        let detected = if let Some(attr) = &opts.attr {
+            DetectedTarget {
+                name: opts.target.clone().unwrap_or_else(|| "default".to_owned()),
+                kind: TargetType::FlakeAttr,
+                attr: attr.clone(),
+                warning: None,
+            }
+        } else {
+            detect_flake_target(self.nix, repo.root(), opts.target.as_deref())?
+        };
+        let effective_mode = opts.mode.unwrap_or(match detected.kind {
+            TargetType::FlakeAttr => PackageMode::Explicit,
+            _ => PackageMode::Auto,
+        });
 
         let toml_content = render_init_toml(
             &primary_input,
             secondary_input.as_deref(),
-            &detected_target,
-            detected_type,
-            &detected_attr,
+            &detected,
+            opts.pkgs_attr.as_deref(),
             effective_mode,
         );
         repo.write_file(&toml_path, &toml_content)?;
@@ -55,20 +59,24 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             && repo.has_commits()
             && repo.file_exists(&repo.root().join("flake.lock"))
         {
-            self.validate_initial_baseline(&detected_target)?
+            self.validate_initial_baseline(&detected.name)?
         } else {
             false
         };
 
-        let snippet = render_init_snippet(&primary_input, &detected_target, effective_mode);
+        let snippet = if detected.kind == TargetType::FlakeAttr {
+            "git add nfu.toml nfu.lock\nnfu update\ngit diff\nnfu build".to_owned()
+        } else {
+            render_init_snippet(&primary_input, &detected.name, effective_mode)
+        };
 
         Ok(InitReport {
-            discovery_warning,
+            discovery_warning: detected.warning,
             created_toml: true,
             created_lock,
-            detected_target,
-            detected_type,
-            detected_attr,
+            detected_target: detected.name,
+            detected_type: detected.kind,
+            detected_attr: detected.attr,
             primary_input,
             secondary_input,
             baseline_validated,
@@ -105,28 +113,22 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     fn validate_initial_baseline(&mut self, detected_target: &str) -> Result<bool> {
         let cfg = self.load_config()?;
         let target_cfg = cfg.select_target(Some(detected_target))?;
-        let head = self.repo.head_sha()?;
-        match self.confirm_baseline_build(&cfg, target_cfg, &head, false) {
-            Ok(record) => {
-                self.history.append(&record)?;
-                Ok(true)
-            }
-            Err(BaselineError::Fatal(err)) => Err(err),
-            Err(BaselineError::Network(msg) | BaselineError::Failed(msg)) => {
-                Err(TransactionError::Failure(format!(
-                    "baseline validation failed (nfu.toml and nfu.lock were written and kept on disk): {msg}"
-                )))
-            }
-        }
+        self.build_locked(&cfg, target_cfg, None, false)
+            .map_err(|err| match err {
+                TransactionError::Interrupted => err,
+                _ => TransactionError::Failure(format!(
+                    "baseline validation failed after writing nfu.toml and nfu.lock: {err}"
+                )),
+            })?;
+        Ok(true)
     }
 }
 
 fn render_init_toml(
     primary_input: &str,
     secondary_input: Option<&str>,
-    detected_target: &str,
-    detected_type: TargetType,
-    detected_attr: &str,
+    detected: &DetectedTarget,
+    pkgs_attr: Option<&str>,
     effective_mode: PackageMode,
 ) -> String {
     let packages_block = match effective_mode {
@@ -142,6 +144,9 @@ fn render_init_toml(
     } else {
         r#"["primary", "last_known_good"]"#
     };
+    let pkgs_attr_line = pkgs_attr.map_or_else(String::new, |attr| {
+        format!("pkgs_attr = {}\n", toml::Value::String(attr.to_owned()))
+    });
     format!(
         r#"version = 1
 lock_file = "nfu.lock"
@@ -153,7 +158,7 @@ secondary = {secondary}
 [targets.{target}]
 type = "{ttype}"
 attr = {attr}
-checks = true
+{pkgs_attr_line}checks = true
 
 [fallback]
 enable = true
@@ -163,9 +168,9 @@ order = {order}
 {packages_block}"#,
         primary = toml::Value::String(primary_input.to_owned()),
         secondary = toml::Value::String(secondary_input.unwrap_or_default().to_owned()),
-        target = toml::Value::String(detected_target.to_owned()),
-        ttype = detected_type.as_str(),
-        attr = toml::Value::String(detected_attr.to_owned()),
+        target = toml::Value::String(detected.name.clone()),
+        ttype = detected.kind.as_str(),
+        attr = toml::Value::String(detected.attr.clone()),
     )
 }
 
@@ -175,7 +180,7 @@ fn render_init_snippet(
     effective_mode: PackageMode,
 ) -> String {
     let explicit_note = if effective_mode == PackageMode::Explicit {
-        "\n# Note: mode = \"explicit\" starts with include = []. Add package names in nfu.toml\n# before running `nfu plan` / `nfu update` (or re-run `nfu init --mode auto --force`).\n"
+        "\n# Note: mode = \"explicit\" starts with include = []. Add package names in nfu.toml\n# before running `nfu update` (or re-run `nfu init --mode auto --force`).\n"
     } else {
         ""
     };
@@ -197,10 +202,10 @@ nfu = inputs.nfu.lib.mkOverlay {{
 #    inputs.nfu.nixosModules.default (or homeManagerModules / darwinModules)
 #    and set `programs.nfu.enable = true;`.
 {explicit_note}
-# 4. Stage new files, lock the input, and preview your first plan:
+# 4. Stage new files, lock the input, and preview the candidate:
 #   git add nfu.toml nfu.lock
 #   nix flake update nfu
-#   nix run github:rodrgz/nfu -- plan"#,
+#   nix run github:rodrgz/nfu -- update --dry-run"#,
         primary = serde_json::Value::String(primary_input.to_owned()),
         target = serde_json::Value::String(detected_target.to_owned()),
     )

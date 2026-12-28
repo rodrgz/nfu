@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::nfu_lock::OverrideEntry;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum TransitionKind {
     Opened,
@@ -24,7 +24,7 @@ impl TransitionKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OverrideTransition {
     pub(crate) package: String,
@@ -41,6 +41,7 @@ pub(crate) enum RemovalEvidence<'a> {
     FallbackDisabled,
     Evaluated {
         verified_primary_packages: &'a BTreeSet<String>,
+        planned_local_builds: &'a [String],
     },
 }
 
@@ -84,9 +85,15 @@ pub(crate) fn diff_transitions_with_evidence(
                     RemovalEvidence::FallbackDisabled => "override removed (fallback disabled)",
                     RemovalEvidence::Evaluated {
                         verified_primary_packages,
+                        planned_local_builds,
                     } => {
                         if verified_primary_packages.contains(package) {
-                            "primary package passes validation again"
+                            "primary package passed the binary-cache probe"
+                        } else if planned_local_builds
+                            .iter()
+                            .any(|planned| planned == package)
+                        {
+                            "primary package pending build validation"
                         } else {
                             "override removed (not in managed package list)"
                         }
@@ -264,13 +271,13 @@ mod tests {
         )]);
         let new = BTreeMap::new();
 
-        // 1. Evaluated + verified on primary -> primary package passes validation again.
         let verified = BTreeSet::from(["editor".to_string()]);
         let t_verified = diff_transitions_with_evidence(
             &old,
             &new,
             RemovalEvidence::Evaluated {
                 verified_primary_packages: &verified,
+                planned_local_builds: &[],
             },
         );
         assert_eq!(t_verified.len(), 1);
@@ -278,16 +285,16 @@ mod tests {
         assert_eq!(t_verified[0].to, "primary");
         assert_eq!(
             t_verified[0].reason,
-            "primary package passes validation again"
+            "primary package passed the binary-cache probe"
         );
 
-        // 2. Evaluated + absent from verified_primary_packages -> not in managed package list.
         let empty_verified = BTreeSet::new();
         let t_unmanaged = diff_transitions_with_evidence(
             &old,
             &new,
             RemovalEvidence::Evaluated {
                 verified_primary_packages: &empty_verified,
+                planned_local_builds: &[],
             },
         );
         assert_eq!(
@@ -295,12 +302,23 @@ mod tests {
             "override removed (not in managed package list)"
         );
 
-        // 3. FallbackDisabled -> fallback disabled.
+        let t_planned = diff_transitions_with_evidence(
+            &old,
+            &new,
+            RemovalEvidence::Evaluated {
+                verified_primary_packages: &empty_verified,
+                planned_local_builds: &["editor".to_string()],
+            },
+        );
+        assert_eq!(
+            t_planned[0].reason,
+            "primary package pending build validation"
+        );
+
         let t_disabled =
             diff_transitions_with_evidence(&old, &new, RemovalEvidence::FallbackDisabled);
         assert_eq!(t_disabled[0].reason, "override removed (fallback disabled)");
 
-        // 4. Plain diff_transitions (Unspecified) -> generic override removed.
         let t_plain = diff_transitions(&old, &new);
         assert_eq!(t_plain[0].reason, "override removed");
     }

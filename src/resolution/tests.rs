@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::history::{
     ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
-    LastKnownGood, PreparedHistoryAppend,
+    LastKnownGood, LockPairIdentity, PreparedHistoryAppend,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
 use crate::policy::{EffectivePolicy, RepoConfig};
@@ -38,6 +38,14 @@ impl FlakeInspectorPort for TestNix {
 
     fn flake_update(&self, _: &Path, _: &[String]) -> Result<(), NixFailure> {
         Ok(())
+    }
+
+    fn settings_fingerprint(&self, _: &Path) -> Result<String, NixFailure> {
+        unreachable!()
+    }
+
+    fn check_locked_inputs(&self, _: &Path) -> Result<(), NixFailure> {
+        unreachable!()
     }
 }
 
@@ -130,14 +138,35 @@ impl BuildProbePort for TestNix {
         Ok((!present).then(|| "missing".to_string()))
     }
 
-    fn build_no_link(
+    fn build_target(
         &self,
         _: &Path,
         _: &str,
+        _: &Path,
         _: Option<&[String]>,
         _: bool,
+    ) -> Result<Vec<BuildOutput>, NixFailure> {
+        panic!("unexpected target build")
+    }
+
+    fn realize_packages(
+        &self,
+        _: &Path,
+        _: &[String],
+        _: &Path,
+        _: bool,
+        _: bool,
     ) -> Result<(), NixFailure> {
-        panic!("unexpected local build")
+        panic!("unexpected package realization")
+    }
+
+    fn publish_output_links(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: &[BuildOutput],
+    ) -> Result<Vec<String>, NixFailure> {
+        unreachable!()
     }
 
     fn flake_check(&self, _: &Path, _: bool) -> Result<(), NixFailure> {
@@ -218,6 +247,14 @@ impl HistoryReadPort for TestHistory {
 
     fn latest_for_target(&self, _: &str) -> Result<Option<ApprovedBuildRecord>, HistoryError> {
         Ok(None)
+    }
+
+    fn fingerprint(&self) -> Result<Option<String>, HistoryError> {
+        Ok(None)
+    }
+
+    fn has_validation(&self, _: &str, _: &str, _: &LockPairIdentity) -> Result<bool, HistoryError> {
+        Ok(false)
     }
 }
 
@@ -382,7 +419,6 @@ fn evaluate_with_releases(
             Ok(())
         },
         discover_baseline: &|_| Ok(vec![package(false)]),
-        dry_run_only: true,
         verbose: false,
     })
 }
@@ -947,7 +983,6 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
             Ok(())
         },
         discover_baseline: &|_| Ok(vec![package(false)]),
-        dry_run_only: true,
         verbose: false,
     })
     .err()
@@ -983,7 +1018,6 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
         discover_baseline: &|_| Ok(vec![package(false)]),
-        dry_run_only: true,
         verbose: false,
     })
     .expect("should fall through to LKG");
@@ -1009,7 +1043,6 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
         discover_baseline: &|_| Ok(vec![package(false)]),
-        dry_run_only: true,
         verbose: false,
     })
     .expect("primary passing should ignore missing secondary");

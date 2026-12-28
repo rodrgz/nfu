@@ -4,7 +4,7 @@ use anstyle::{AnsiColor, Effects, Style};
 use serde::Serialize;
 
 use crate::lockfile::TransitionKind;
-use crate::transaction::{InitReport, RollbackReport, RunAction, RunReport, StatusReport};
+use crate::transaction::{BuildReport, InitReport, RollbackReport, RunReport, StatusReport};
 
 use super::Result;
 
@@ -24,6 +24,11 @@ pub(super) fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
 pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{BOLD}Target:{BOLD:#} {CYAN}{}{CYAN:#}", r.target);
+    let _ = writeln!(
+        out,
+        "{BOLD}Lock pair:{BOLD:#} {}",
+        r.lock_pair_status.as_str()
+    );
     if !r.lock_present {
         out.push_str(
             "Override lock missing. Check lock_file in nfu.toml or restore the file from Git.\n",
@@ -99,8 +104,10 @@ pub(super) fn format_run_human(r: &RunReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{BOLD}Action:{BOLD:#} {} (target: {CYAN}{}{CYAN:#})",
-        r.action, r.target
+        "{BOLD}Action:{BOLD:#} {} ({}, target: {CYAN}{}{CYAN:#})",
+        r.action,
+        r.phase.as_str(),
+        r.target
     );
 
     if r.input_diffs.is_empty() {
@@ -144,11 +151,27 @@ pub(super) fn format_run_human(r: &RunReport) -> String {
     for note in &r.notes {
         let _ = writeln!(out, "{YELLOW}Note:{YELLOW:#} {note}");
     }
-    if r.action != RunAction::Plan {
+    if !r.planned_local_builds.is_empty() {
         let _ = writeln!(
             out,
-            "{DIM}System activation was NOT run (activate explicitly when ready).{DIM:#}"
+            "{YELLOW}Pending build validation:{YELLOW:#} {}",
+            r.planned_local_builds.join(", ")
         );
+    }
+    if r.preview_reused {
+        let _ = writeln!(out, "{GREEN}Reused the saved preview.{GREEN:#}");
+    }
+    out
+}
+
+pub(super) fn format_build_human(r: &BuildReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{GREEN}Validated {}.{GREEN:#}", r.target);
+    for path in &r.out_paths {
+        let _ = writeln!(out, "{path}");
+    }
+    for link in &r.out_links {
+        let _ = writeln!(out, "{BOLD}Link:{BOLD:#} {link}");
     }
     out
 }
@@ -215,6 +238,7 @@ mod tests {
         );
         let report = StatusReport {
             lock_present: true,
+            lock_pair_status: crate::transaction::LockPairStatus::Validated,
             target: "lambda".to_string(),
             last_successful_build: Some("2026-12-26T00:00:00Z".to_string()),
             active_count: overrides.len(),
@@ -235,6 +259,7 @@ mod tests {
                 "activeCount",
                 "lastFailureLog",
                 "lastSuccessfulBuild",
+                "lockPairStatus",
                 "lockPresent",
                 "overrides",
                 "target",

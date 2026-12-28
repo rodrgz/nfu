@@ -1,18 +1,18 @@
 use std::cell::{Ref, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::shared::fs_atomic::FsError;
+use crate::shared::fs_atomic::{FsError, file_hash};
 
 use super::{
     ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
-    LastKnownGood, PackageSource, Result,
+    LastKnownGood, LockPairIdentity, PackageSource, Result,
 };
 
-/// Open, validated history handle ready for a post-lock append.
+/// Open, validated history handle ready to record an approval.
 pub(crate) struct PreparedHistoryAppend {
     state: Option<PreparedFile>,
 }
@@ -42,12 +42,14 @@ impl Drop for PreparedFile {
 
 type InputCountsByPackage = HashMap<String, BTreeMap<String, usize>>;
 type PrimaryByInputPackage = HashMap<String, HashMap<String, LastKnownGood>>;
+type ValidationsByInstallable = HashMap<String, HashSet<LockPairIdentity>>;
 
 #[derive(Default)]
 struct HistoryIndex {
     latest_by_target: HashMap<String, ApprovedBuildRecord>,
     inputs_by_target: HashMap<String, InputCountsByPackage>,
     primary_by_target: HashMap<String, PrimaryByInputPackage>,
+    validations_by_target: HashMap<String, ValidationsByInstallable>,
 }
 
 impl HistoryIndex {
@@ -70,8 +72,7 @@ impl HistoryIndex {
                     .or_default()
                     .entry(record.primary_input.clone())
                     .or_default();
-                // Keep approvedCommit stable when an unchanged override is validated
-                // again. Otherwise every retry would rewrite the lock and commit it.
+                // Keep approvedCommit stable when an unchanged override is validated again.
                 if entry.source == PackageSource::LastKnownGood
                     && packages
                         .get(package)
@@ -81,6 +82,14 @@ impl HistoryIndex {
                 }
                 packages.insert(package.clone(), approved);
             }
+        }
+        if let (Some(installable), Some(pair)) = (&record.installable, &record.lock_pair) {
+            self.validations_by_target
+                .entry(record.target.clone())
+                .or_default()
+                .entry(installable.clone())
+                .or_default()
+                .insert(pair.clone());
         }
         self.latest_by_target.insert(record.target.clone(), record);
     }
@@ -142,6 +151,18 @@ impl JsonlHistoryStore {
                     path.display()
                 ))
             })?;
+            if record.installable.is_some() != record.lock_pair.is_some() {
+                return Err(HistoryError::Invalid(format!(
+                    "corrupt JSONL in '{}' line {line_no}: installable and lockPair must appear together",
+                    path.display()
+                )));
+            }
+            if record.primary_locked.is_none() && !record.packages.is_empty() {
+                return Err(HistoryError::Invalid(format!(
+                    "corrupt JSONL in '{}' line {line_no}: package history requires primaryLocked",
+                    path.display()
+                )));
+            }
             index.insert(record);
         }
         Ok(index)
@@ -199,6 +220,24 @@ impl HistoryReadPort for JsonlHistoryStore {
         let index = self.load_index()?;
         Ok(index.latest_by_target.get(target).cloned())
     }
+
+    fn has_validation(
+        &self,
+        target: &str,
+        installable: &str,
+        pair: &LockPairIdentity,
+    ) -> Result<bool> {
+        Ok(self
+            .load_index()?
+            .validations_by_target
+            .get(target)
+            .and_then(|target_receipts| target_receipts.get(installable))
+            .is_some_and(|pairs| pairs.contains(pair)))
+    }
+
+    fn fingerprint(&self) -> Result<Option<String>> {
+        Ok(file_hash(&self.history_path())?.map(|hash| hash.to_hex().to_string()))
+    }
 }
 
 impl JsonlHistoryStore {
@@ -251,6 +290,8 @@ impl JsonlHistoryStore {
 
 impl HistoryLedgerPort for JsonlHistoryStore {
     fn prepare_append(&mut self) -> Result<PreparedHistoryAppend> {
+        // A corrupt terminated record also prevents the new receipt from being read.
+        drop(self.load_index()?);
         self.ensure_dir()?;
         let path = self.history_path();
         let existed = path.exists();
@@ -372,9 +413,11 @@ mod tests {
             schema_version: 1,
             validated_at: "2026-12-25T00:00:00Z".to_string(),
             target: "lambda".to_string(),
+            installable: None,
+            lock_pair: None,
             commit: Some("deadbeef".to_string()),
             primary_input: "nixpkgs".to_string(),
-            primary_locked: locked(),
+            primary_locked: Some(locked()),
             packages,
         }
     }
@@ -386,6 +429,8 @@ mod tests {
         let mut release = record(PackageSource::Release, "qutebrowser");
         release
             .primary_locked
+            .as_mut()
+            .unwrap()
             .fields
             .insert("rev".into(), "failed".into());
         release.packages.get_mut("qutebrowser").unwrap().locked = Some(locked());

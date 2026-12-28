@@ -11,13 +11,13 @@ use crate::nix::{NixCliAdapter, S3ReleaseArchiveAdapter};
 use crate::shared::observer::RunObserverPort;
 use crate::shared::signal::install_signal_handlers;
 use crate::transaction::{
-    InitOptions, PlanOptions, RetryOptions, RollbackOptions, StatusOptions, TransactionDeps,
-    UpdateOptions,
+    BuildOptions, InitOptions, RollbackOptions, StatusOptions, TransactionDeps, UpdateOptions,
 };
 
-use self::args::{Cli, Commands};
+use self::args::{Cli, Commands, PackageModeArg};
 use self::format::{
-    format_init_human, format_rollback_human, format_run_human, format_status_human, to_pretty_json,
+    format_build_human, format_init_human, format_rollback_human, format_run_human,
+    format_status_human, to_pretty_json,
 };
 use self::progress::{IndicatifObserver, QuietObserver};
 
@@ -72,16 +72,8 @@ where
 {
     install_signal_handlers();
 
-    let collected: Vec<S> = args.into_iter().collect();
-    if collected.first().is_some_and(|arg| arg.as_ref() == "-v") {
-        return Err(Cli::command()
-            .error(
-                ErrorKind::UnknownArgument,
-                "Use -V for version or nfu <command> -v for verbose output.",
-            )
-            .into());
-    }
-    let command_args = std::iter::once("nfu").chain(collected.iter().map(AsRef::as_ref));
+    let command_args = std::iter::once("nfu".to_owned())
+        .chain(args.into_iter().map(|arg| arg.as_ref().to_owned()));
     let cli = match Cli::try_parse_from(command_args) {
         Ok(parsed) => parsed,
         Err(err)
@@ -98,39 +90,39 @@ where
     let Some(command) = cli.command else {
         return Ok(Cli::command().render_help().ansi().to_string());
     };
+    if matches!(
+        &command,
+        Commands::Init {
+            attr: Some(_),
+            mode: Some(PackageModeArg::Auto),
+            ..
+        }
+    ) {
+        return Err(Cli::command()
+            .error(
+                ErrorKind::ArgumentConflict,
+                "--attr requires explicit package mode",
+            )
+            .into());
+    }
 
     let repo = GitCliAdapter::discover().map_err(CliError::execution)?;
-    let nix = NixCliAdapter::new();
+    let nix = if matches!(command, Commands::Update { .. }) {
+        NixCliAdapter::for_preparation()
+    } else {
+        NixCliAdapter::new()
+    };
     let releases = S3ReleaseArchiveAdapter::new();
     let mut history = JsonlHistoryStore::new(repo.git_common_dir());
     let diagnostics = DiagnosticLog::new(repo.git_common_dir());
     let quiet = QuietObserver;
     let progress;
     let observer: &dyn RunObserverPort = match &command {
-        Commands::Plan {
-            verbose,
-            json: false,
-            ..
-        }
-        | Commands::Update {
-            verbose,
-            json: false,
-            ..
-        }
-        | Commands::Retry {
-            verbose,
-            json: false,
-            ..
-        } => {
-            progress = IndicatifObserver::new(*verbose);
+        Commands::Update { json: false, .. } | Commands::Build { json: false, .. } => {
+            progress = IndicatifObserver::new(cli.verbose);
             &progress
         }
-        Commands::Init { .. }
-        | Commands::Status { .. }
-        | Commands::Rollback { .. }
-        | Commands::Plan { json: true, .. }
-        | Commands::Update { json: true, .. }
-        | Commands::Retry { json: true, .. } => &quiet,
+        _ => &quiet,
     };
     let mut deps = TransactionDeps {
         repo: &repo,
@@ -141,16 +133,19 @@ where
         diagnostics: &diagnostics,
     };
 
-    dispatch_command(&mut deps, command)
+    dispatch_command(&mut deps, command, cli.verbose)
 }
 
 fn dispatch_command(
     deps: &mut TransactionDeps<'_, GitCliAdapter>,
     command: Commands,
+    verbose: bool,
 ) -> Result<String> {
     match command {
         Commands::Init {
             target,
+            attr,
+            pkgs_attr,
             mode,
             validate_baseline,
             force,
@@ -158,6 +153,8 @@ fn dispatch_command(
         } => {
             let opts = InitOptions {
                 target,
+                attr,
+                pkgs_attr,
                 mode: mode.map(Into::into),
                 validate_baseline,
                 force,
@@ -169,33 +166,18 @@ fn dispatch_command(
                 Ok(format_init_human(&report))
             }
         }
-        Commands::Plan {
-            target,
-            inputs,
-            verbose,
-            json,
-        } => {
-            let opts = PlanOptions {
-                target,
-                inputs,
-                verbose: verbose && !json,
-            };
-            let report = deps.plan(&opts).map_err(CliError::execution)?;
-            if json {
-                to_pretty_json(&report)
-            } else {
-                Ok(format_run_human(&report))
-            }
-        }
         Commands::Update {
             target,
             inputs,
-            verbose,
+            locked,
+            dry_run,
             json,
         } => {
             let opts = UpdateOptions {
                 target,
                 inputs,
+                locked,
+                dry_run,
                 verbose: verbose && !json,
             };
             let report = deps.update(&opts).map_err(CliError::execution)?;
@@ -205,27 +187,24 @@ fn dispatch_command(
                 Ok(format_run_human(&report))
             }
         }
-        Commands::Retry {
+        Commands::Build {
             target,
-            verbose,
+            out_link,
             json,
         } => {
-            let opts = RetryOptions {
+            let opts = BuildOptions {
                 target,
+                out_link,
                 verbose: verbose && !json,
             };
-            let report = deps.retry(&opts).map_err(CliError::execution)?;
+            let report = deps.build(&opts).map_err(CliError::execution)?;
             if json {
                 to_pretty_json(&report)
             } else {
-                Ok(format_run_human(&report))
+                Ok(format_build_human(&report))
             }
         }
-        Commands::Status {
-            target,
-            verbose,
-            json,
-        } => {
+        Commands::Status { target, json } => {
             let opts = StatusOptions { target };
             let report = deps.status(&opts).map_err(CliError::execution)?;
             if json {
@@ -287,8 +266,11 @@ mod tests {
         assert!(short_help.contains("FLAKE"));
         assert!(!short_help.contains("Exit codes:"));
         let long_help = run(["--help"]).unwrap();
-        assert!(long_help.contains("rollback"));
-        assert!(long_help.contains("Environment:"));
-        assert!(long_help.contains("Exit codes:"));
+        let plain_long = anstream::adapter::strip_str(&long_help).to_string();
+        assert!(plain_long.contains("rollback"));
+        assert!(plain_long.contains("build"));
+        assert!(plain_long.contains("Environment:"));
+        assert!(plain_long.contains("-v, --verbose"));
+        assert!(!plain_long.contains("Exit codes:"));
     }
 }

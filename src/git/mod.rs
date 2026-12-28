@@ -36,6 +36,8 @@ pub(crate) struct BaseSnapshot {
 
 impl BaseSnapshot {
     pub(crate) fn capture(repository: &GitCliAdapter, lock_file: &str) -> Result<Self, GitError> {
+        repository.check_safe_path(Path::new("flake.lock"))?;
+        repository.check_safe_path(Path::new(lock_file))?;
         Ok(Self {
             head_sha: repository.head_sha()?,
             flake_lock_hash: fs_atomic::file_hash(&repository.root().join("flake.lock"))?,
@@ -51,19 +53,28 @@ impl BaseSnapshot {
         let current = Self::capture(repository, lock_file)?;
         if current.head_sha != self.head_sha {
             return Err(GitError::Message(format!(
-                "base repository HEAD changed concurrently ({} -> {}); aborting promotion to avoid overwriting changes",
+                "base repository HEAD changed concurrently ({} -> {}); aborting transaction",
                 truncate_sha(&self.head_sha),
                 truncate_sha(&current.head_sha)
             )));
         }
-        if current.flake_lock_hash != self.flake_lock_hash {
+        self.verify_hashes(lock_file, current.flake_lock_hash, current.nfu_lock_hash)
+    }
+
+    fn verify_hashes(
+        &self,
+        lock_file: &str,
+        flake: Option<blake3::Hash>,
+        nfu: Option<blake3::Hash>,
+    ) -> Result<(), GitError> {
+        if flake != self.flake_lock_hash {
             return Err(GitError::Message(
-                "flake.lock changed concurrently while validating; aborting promotion".to_owned(),
+                "flake.lock changed concurrently; aborting transaction".to_owned(),
             ));
         }
-        if current.nfu_lock_hash != self.nfu_lock_hash {
+        if nfu != self.nfu_lock_hash {
             return Err(GitError::Message(format!(
-                "{lock_file} changed concurrently while validating; aborting promotion"
+                "{lock_file} changed concurrently; aborting transaction"
             )));
         }
         Ok(())
@@ -78,6 +89,7 @@ impl BaseSnapshot {
 #[derive(Debug, Clone)]
 pub(crate) struct GitCliAdapter {
     root: PathBuf,
+    git_dir: PathBuf,
     git_common_dir: PathBuf,
 }
 
@@ -108,16 +120,15 @@ impl GitCliAdapter {
                 root.display()
             )));
         }
-        let common_raw = run_git_checked(&root, &["rev-parse", "--git-common-dir"])?;
-        let common_path = PathBuf::from(common_raw.trim());
-        let git_common_dir = if common_path.is_absolute() {
-            common_path
-        } else {
-            root.join(common_path)
-        };
+        let git_dir = run_git_checked(&root, &["rev-parse", "--absolute-git-dir"])?;
+        let common = run_git_checked(
+            &root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
         Ok(Self {
             root,
-            git_common_dir,
+            git_dir: PathBuf::from(git_dir.trim()),
+            git_common_dir: PathBuf::from(common.trim()),
         })
     }
 
@@ -149,6 +160,10 @@ impl GitWorkspacePort for GitCliAdapter {
 
     fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn preview_path(&self) -> PathBuf {
+        self.git_dir.join("nfu/preview.json")
     }
 
     fn head_sha(&self) -> Result<String, GitError> {
@@ -292,6 +307,20 @@ impl GitWorkspacePort for GitCliAdapter {
 
     fn snapshot_head<'a>(&self, snapshot: &'a BaseSnapshot) -> &'a str {
         snapshot.head()
+    }
+
+    fn verify_snapshot_contents(
+        &self,
+        snapshot: &BaseSnapshot,
+        lock_file: &str,
+        flake: Option<&str>,
+        nfu: Option<&str>,
+    ) -> Result<(), GitError> {
+        snapshot.verify_hashes(
+            lock_file,
+            flake.map(|raw| blake3::hash(raw.as_bytes())),
+            nfu.map(|raw| blake3::hash(raw.as_bytes())),
+        )
     }
 
     fn read_file(&self, path: &Path) -> Result<Option<String>, GitError> {

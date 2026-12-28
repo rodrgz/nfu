@@ -41,7 +41,7 @@ fn short_after_help() -> String {
 
 fn long_after_help() -> String {
     format!(
-        "{HEADER}Environment:{HEADER:#}\n  {LITERAL}FLAKE{LITERAL:#}  Fallback flake directory when outside a Git flake (current Git flake takes precedence)\n\n{HEADER}Exit codes:{HEADER:#}\n  {LITERAL}0{LITERAL:#}  Success\n  {LITERAL}1{LITERAL:#}  Execution error\n  {LITERAL}2{LITERAL:#}  Usage error"
+        "{HEADER}Environment:{HEADER:#}\n  {LITERAL}FLAKE{LITERAL:#}  Fallback flake directory when outside a Git flake (current Git flake takes precedence)"
     )
 }
 
@@ -55,6 +55,9 @@ fn long_after_help() -> String {
     styles = cli_styles()
 )]
 pub(super) struct Cli {
+    /// Show detailed decisions and stream build output
+    #[arg(short, long, global = true)]
+    pub(super) verbose: bool,
     #[command(subcommand)]
     pub(super) command: Option<Commands>,
 }
@@ -66,9 +69,15 @@ pub(super) enum Commands {
         long_about = "Scaffold nfu.toml and nfu.lock in the repository root and print flake.nix integration instructions."
     )]
     Init {
-        /// Select target from NixOS, Darwin, or Home Manager outputs
+        /// Select or name the target
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
+        /// Initialize a standalone target from this flake output attribute
+        #[arg(long, value_name = "ATTR", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        attr: Option<String>,
+        /// Package attribute set for a standalone target
+        #[arg(long, value_name = "ATTR", requires = "attr", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        pkgs_attr: Option<String>,
         /// Package discovery mode (explicit starts with an empty include list)
         #[arg(long, value_enum)]
         mode: Option<PackageModeArg>,
@@ -82,27 +91,9 @@ pub(super) enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Preview candidate input updates and package fallbacks
+    /// Prepare flake and override locks for review
     #[command(
-        long_about = "Update flake inputs and resolve package fallbacks in an isolated worktree without modifying lockfiles. Failures may save diagnostics to .git/nfu/last-failure.log."
-    )]
-    Plan {
-        /// Target name from nfu.toml
-        #[arg(long, value_name = "NAME")]
-        target: Option<String>,
-        /// Update only the named input (repeatable; omit to update all)
-        #[arg(long = "input", value_name = "NAME")]
-        inputs: Vec<String>,
-        /// Stream build output and detailed resolution logs
-        #[arg(short, long)]
-        verbose: bool,
-        /// Emit machine-readable JSON on stdout (disables live output)
-        #[arg(long)]
-        json: bool,
-    },
-    /// Update flake inputs, validate, and write lockfiles
-    #[command(
-        long_about = "Update flake inputs in an isolated worktree (mirroring tracked and staged edits), resolve per-package fallbacks, validate the target, and write flake.lock and nfu.lock in the working tree without committing."
+        long_about = "Resolve flake inputs and per-package fallbacks in an isolated worktree with tracked and staged edits. Writes the candidate locks for review. Use nfu build to realize and validate the current pair."
     )]
     Update {
         /// Target name from nfu.toml
@@ -111,36 +102,36 @@ pub(super) enum Commands {
         /// Update only the named input (repeatable; omit to update all)
         #[arg(long = "input", value_name = "NAME")]
         inputs: Vec<String>,
-        /// Stream build output and detailed resolution logs
-        #[arg(short, long)]
-        verbose: bool,
+        /// Reevaluate fallbacks without refreshing flake inputs
+        #[arg(long, conflicts_with = "inputs")]
+        locked: bool,
+        /// Save the candidate as a reusable preview and leave the checkout locks untouched
+        #[arg(long)]
+        dry_run: bool,
         /// Emit machine-readable JSON on stdout (disables live output)
         #[arg(long)]
         json: bool,
     },
-    /// Revalidate the current flake.lock without updating inputs
+    /// Build and validate the current lock pair
     #[command(
-        long_about = "Reevaluate overrides and validate the current flake.lock with local tracked and staged edits, writing updated lockfiles in the working tree without committing."
+        long_about = "Validate the existing flake and override locks in an isolated worktree with tracked and staged edits. Reports realized store paths and records success in local history."
     )]
-    Retry {
+    Build {
         /// Target name from nfu.toml
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
-        /// Stream build output and detailed resolution logs
-        #[arg(short, long)]
-        verbose: bool,
+        /// Link the realized outputs from this path (relative to the checkout root)
+        #[arg(long, value_name = "PATH")]
+        out_link: Option<PathBuf>,
         /// Emit machine-readable JSON on stdout (disables live output)
         #[arg(long)]
         json: bool,
     },
-    /// Show active overrides, last build, and failure diagnostics
+    /// Show lock-pair validation, overrides, and failure diagnostics
     Status {
         /// Target name from nfu.toml
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
-        /// Show detailed override reasons
-        #[arg(short, long)]
-        verbose: bool,
         /// Emit machine-readable JSON on stdout
         #[arg(long)]
         json: bool,
@@ -185,3 +176,4 @@ impl RollbackModeArgs {
         }
     }
 }
+use std::path::PathBuf;

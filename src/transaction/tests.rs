@@ -4,25 +4,25 @@ use std::path::{Path, PathBuf};
 
 use crate::history::{
     ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
-    LastKnownGood, PreparedHistoryAppend,
+    LastKnownGood, LockPairIdentity, PreparedHistoryAppend,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
-use crate::resolution::tests::{FLAKE_LOCK, TestHistory, TestNix, TestObserver, config};
+use crate::resolution::tests::{FLAKE_LOCK, TestNix, TestObserver, config};
 use crate::resolution::{
-    BuildProbePort, CandidateEvalResult, DryRunPlan, EvalDiag, FlakeInspectorPort, NixFailure,
+    BuildOutput, BuildProbePort, DryRunPlan, EvalDiag, FlakeInspectorPort, NixFailure,
     NixFailureKind, NixToolchainPort, PackageDiscoveryPort, ReleaseArchivePort,
 };
 use crate::shared::fs_atomic::FsError;
 
-use super::promote::{Promotion, build_history_record, write_lock_pair};
+use super::build::build_history_record;
+use super::promote::write_lock_pair;
 use super::workspace::{
     DiagnosticStorePort, GitError, GitWorkspacePort, TrackedFileChange, WorktreeHandle,
 };
 use super::{
-    PlanOptions, Result, RetryOptions, RollbackMode, RollbackOptions, RollbackOutcomeMode,
-    RollbackReport, RunAction, RunReport, TransactionDeps, TransactionError, UpdateOptions,
-    validate_update_inputs,
+    BuildOptions, Result, RollbackMode, RollbackOptions, RollbackOutcomeMode, RollbackReport,
+    RunPhase, TransactionDeps, TransactionError, UpdateOptions, validate_update_inputs,
 };
 
 const TEST_DRV: &str = "/nix/store/11111111111111111111111111111111-firefox.drv";
@@ -82,6 +82,10 @@ impl WorktreeHandle for MemoryWorktree {
     fn check_safe_path(&self, _: &Path) -> std::result::Result<(), GitError> {
         Ok(())
     }
+
+    fn source_fingerprint(&self, _: &str) -> GitResult<String> {
+        Ok("source".to_owned())
+    }
 }
 
 type GitResult<T> = std::result::Result<T, GitError>;
@@ -97,6 +101,10 @@ impl GitWorkspacePort for MemoryWorkspace {
 
     fn root(&self) -> &Path {
         Path::new("/base")
+    }
+
+    fn preview_path(&self) -> PathBuf {
+        PathBuf::from("/git/nfu/preview.json")
     }
 
     fn read_file(&self, path: &Path) -> GitResult<Option<String>> {
@@ -192,6 +200,16 @@ impl GitWorkspacePort for MemoryWorkspace {
         } else {
             Err(workspace_error("snapshot changed during validation"))
         }
+    }
+
+    fn verify_snapshot_contents(
+        &self,
+        _: &Self::Snapshot,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> GitResult<()> {
+        Ok(())
     }
 
     fn create_worktree(&self, commit: &str) -> GitResult<Self::Worktree> {
@@ -292,6 +310,27 @@ impl HistoryReadPort for MemoryHistory {
             .find(|r| r.target == target)
             .cloned())
     }
+
+    fn has_validation(
+        &self,
+        target: &str,
+        installable: &str,
+        pair: &LockPairIdentity,
+    ) -> std::result::Result<bool, HistoryError> {
+        Ok(self.records.iter().any(|record| {
+            record.target == target
+                && record.installable.as_deref() == Some(installable)
+                && record.lock_pair.as_ref() == Some(pair)
+        }))
+    }
+
+    fn fingerprint(&self) -> std::result::Result<Option<String>, HistoryError> {
+        if self.records.is_empty() {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(&self.records)?;
+        Ok(Some(blake3::hash(&bytes).to_hex().to_string()))
+    }
 }
 
 impl HistoryLedgerPort for MemoryHistory {
@@ -353,6 +392,7 @@ struct MockNix<'a> {
     dry_runs: RefCell<VecDeque<NixResult<DryRunPlan>>>,
     flake_checks: RefCell<VecDeque<NixResult<()>>>,
     builds: RefCell<VecDeque<NixResult<()>>>,
+    published_paths: RefCell<Vec<PathBuf>>,
 }
 
 fn queue<T, const N: usize>(items: [T; N]) -> RefCell<VecDeque<T>> {
@@ -398,6 +438,14 @@ impl FlakeInspectorPort for MockNix<'_> {
         }
         Ok(())
     }
+
+    fn check_locked_inputs(&self, _: &Path) -> NixResult<()> {
+        Ok(())
+    }
+
+    fn settings_fingerprint(&self, _: &Path) -> NixResult<String> {
+        Ok("nix settings".to_owned())
+    }
 }
 
 impl PackageDiscoveryPort for MockNix<'_> {
@@ -427,8 +475,11 @@ impl PackageDiscoveryPort for MockNix<'_> {
         &self,
         _: &Path,
         _: &TargetConfig,
-        _: &PackagesConfig,
+        config: &PackagesConfig,
     ) -> NixResult<Vec<ManagedPackage>> {
+        if config.include.is_empty() {
+            return Ok(Vec::new());
+        }
         Ok(vec![ManagedPackage {
             attr: "firefox".to_string(),
             check_attr: "firefox".to_string(),
@@ -459,8 +510,42 @@ impl BuildProbePort for MockNix<'_> {
         Ok(None)
     }
 
-    fn build_no_link(&self, _: &Path, _: &str, _: Option<&[String]>, _: bool) -> NixResult<()> {
-        self.builds.borrow_mut().pop_front().unwrap_or(Ok(()))
+    fn realize_packages(
+        &self,
+        _: &Path,
+        _: &[String],
+        _: &Path,
+        _: bool,
+        _: bool,
+    ) -> NixResult<()> {
+        Ok(())
+    }
+
+    fn build_target(
+        &self,
+        _: &Path,
+        _: &str,
+        _: &Path,
+        _: Option<&[String]>,
+        _: bool,
+    ) -> NixResult<Vec<BuildOutput>> {
+        self.builds.borrow_mut().pop_front().unwrap_or(Ok(()))?;
+        Ok(vec![BuildOutput {
+            store_path: "/nix/store/fixture".to_owned(),
+            link_suffix: Default::default(),
+        }])
+    }
+
+    fn publish_output_links(
+        &self,
+        _: &Path,
+        requested: &Path,
+        _: &[BuildOutput],
+    ) -> NixResult<Vec<String>> {
+        self.published_paths
+            .borrow_mut()
+            .push(requested.to_path_buf());
+        Ok(vec![requested.to_string_lossy().into_owned()])
     }
 
     fn flake_check(&self, _: &Path, _: bool) -> NixResult<()> {
@@ -547,18 +632,6 @@ fn deps<'a>(
     }
 }
 
-fn workspace(snapshot_intact: bool, fail_nfu_write: bool) -> MemoryWorkspace {
-    MemoryWorkspace {
-        files: RefCell::new(BTreeMap::from([
-            ("/base/flake.lock".to_string(), base_flake()),
-            ("/base/nfu.lock".to_string(), "{}".to_string()),
-        ])),
-        snapshot_intact,
-        fail_nfu_write,
-        ..Default::default()
-    }
-}
-
 fn rollback_workspace(fail_nfu_write: bool, fail_flake_restore: bool) -> MemoryWorkspace {
     let base_nfu = NfuLock::empty().to_pretty_string().unwrap();
     MemoryWorkspace {
@@ -618,7 +691,9 @@ fn seeded_history(target: &str) -> MemoryHistory {
         target: target.to_string(),
         commit: None,
         primary_input: "nixpkgs".to_string(),
-        primary_locked: base.root_input_locked("nixpkgs").unwrap(),
+        installable: None,
+        lock_pair: None,
+        primary_locked: Some(base.root_input_locked("nixpkgs").unwrap()),
         packages: BTreeMap::new(),
     });
     history
@@ -631,57 +706,47 @@ fn run_rollback(repo: &MemoryWorkspace, mode: RollbackMode) -> Result<RollbackRe
         .rollback(&RollbackOptions { mode, target: None })
 }
 
-fn promote(repo: &MemoryWorkspace, candidate_bytes: &str) -> Result<RunReport> {
-    promote_with_history(repo, candidate_bytes, &mut TestHistory::default())
-}
-
-fn promote_with_history(
-    repo: &MemoryWorkspace,
-    candidate_bytes: &str,
-    history: &mut TestHistory,
-) -> Result<RunReport> {
-    let config = config();
-    let target = config.select_target(None).unwrap();
-    let candidate = candidate_bytes.parse().unwrap();
-    let snapshot = "base".to_string();
+fn update_with_candidate(repo: &MemoryWorkspace, candidate: &str) -> Result<super::RunReport> {
+    let mut history = MemoryHistory::default();
     let diagnostics = MemoryDiagnostics::default();
-    let eval = CandidateEvalResult {
-        policy: config.fallback_policy(),
-        packages: Vec::new(),
-        verified_primary_packages: std::collections::BTreeSet::new(),
-        selected_overrides: BTreeMap::new(),
-        planned_local_builds: Vec::new(),
+    let nix = MockNix {
+        files: Some(&repo.files),
+        updated_flake_lock: Some(candidate.to_owned()),
+        ..Default::default()
     };
-    deps(repo, &TestNix::default(), history, &diagnostics).promote_validated_result(Promotion {
-        config: &config,
-        target,
-        snapshot: &snapshot,
-        old_nfu_lock: &NfuLock::empty(),
-        old_overrides: &BTreeMap::new(),
-        candidate_bytes,
-        candidate_lock: &candidate,
-        eval: &eval,
-        input_diffs: Vec::new(),
-        action: RunAction::Update,
-        notes: Vec::new(),
+    deps(repo, &nix, &mut history, &diagnostics).update(&UpdateOptions {
+        target: None,
+        inputs: Vec::new(),
+        locked: false,
+        dry_run: false,
+        verbose: false,
     })
 }
 
 #[test]
 fn missing_primary_aborts_before_writing_flake_lock() {
-    let repo = workspace(true, false);
+    let repo = run_workspace("base1111", &base_flake());
     let missing_primary = FLAKE_LOCK.replace("nixpkgs", "outro");
-    assert!(promote(&repo, &missing_primary).is_err());
+    let error = update_with_candidate(&repo, &missing_primary).unwrap_err();
+    assert!(error.to_string().contains("nixpkgs"), "{error}");
     assert!(repo.writes.borrow().is_empty());
 }
 
 #[test]
-fn nfu_lock_write_failure_restores_flake_lock() {
-    let repo = workspace(true, true);
-    let before = repo.files.borrow().clone();
-    let error = promote(&repo, FLAKE_LOCK).unwrap_err();
+fn update_restores_flake_lock_when_nfu_write_fails() {
+    let mut repo = run_workspace("base1111", &base_flake());
+    repo.fail_nfu_write = true;
+    repo.files
+        .borrow_mut()
+        .insert("/base/nfu.lock".to_owned(), r#"{"version":1}"#.to_owned());
+    let old_locks = (
+        repo.files.borrow()["/base/flake.lock"].clone(),
+        repo.files.borrow()["/base/nfu.lock"].clone(),
+    );
+    let error = update_with_candidate(&repo, FLAKE_LOCK).unwrap_err();
     assert!(error.to_string().contains("failed to write nfu.lock"));
-    assert_eq!(*repo.files.borrow(), before);
+    assert_eq!(repo.files.borrow()["/base/flake.lock"], old_locks.0);
+    assert_eq!(repo.files.borrow()["/base/nfu.lock"], old_locks.1);
     assert_eq!(
         *repo.writes.borrow(),
         ["/base/flake.lock", "/base/nfu.lock", "/base/flake.lock"]
@@ -689,48 +754,12 @@ fn nfu_lock_write_failure_restores_flake_lock() {
 }
 
 #[test]
-fn snapshot_change_aborts_promotion() {
-    let repo = workspace(false, false);
-    let error = promote(&repo, FLAKE_LOCK).unwrap_err();
+fn snapshot_change_aborts_update() {
+    let mut repo = run_workspace("base1111", &base_flake());
+    repo.snapshot_intact = false;
+    let error = update_with_candidate(&repo, FLAKE_LOCK).unwrap_err();
     assert!(error.to_string().contains("snapshot changed"));
     assert!(repo.writes.borrow().is_empty());
-}
-
-#[test]
-fn history_failure_propagates_without_clearing_diagnostics() {
-    let repo = workspace(true, false);
-    let diagnostics = MemoryDiagnostics::default();
-    diagnostics.write("existing failure\n").unwrap();
-    let config = config();
-    let target = config.select_target(None).unwrap();
-    let candidate = FLAKE_LOCK.parse().unwrap();
-    let snapshot = "base".to_string();
-    let eval = CandidateEvalResult {
-        policy: config.fallback_policy(),
-        packages: Vec::new(),
-        verified_primary_packages: std::collections::BTreeSet::new(),
-        selected_overrides: BTreeMap::new(),
-        planned_local_builds: Vec::new(),
-    };
-    let mut history = TestHistory::default();
-    history.fail_append = true;
-    let err = deps(&repo, &TestNix::default(), &mut history, &diagnostics)
-        .promote_validated_result(Promotion {
-            config: &config,
-            target,
-            snapshot: &snapshot,
-            old_nfu_lock: &NfuLock::empty(),
-            old_overrides: &BTreeMap::new(),
-            candidate_bytes: FLAKE_LOCK,
-            candidate_lock: &candidate,
-            eval: &eval,
-            input_diffs: Vec::new(),
-            action: RunAction::Update,
-            notes: Vec::new(),
-        })
-        .unwrap_err();
-    assert!(matches!(err, TransactionError::History(_)));
-    assert!(diagnostics.existing_path().is_some());
 }
 
 #[test]
@@ -776,28 +805,38 @@ fn rollback_input_nixpkgs_restores_flake_lock_when_nfu_write_fails() {
 }
 
 #[test]
-fn update_persists_baseline_history_and_resolves_last_known_good_without_committing() {
+fn build_seeds_last_known_good_and_update_preserves_approval() {
     let repo = run_workspace("base1111", &base_flake());
+    let mut history = MemoryHistory::default();
+    let diagnostics = MemoryDiagnostics::default();
+    let initial = MockNix::default();
+    deps(&repo, &initial, &mut history, &diagnostics)
+        .build(&BuildOptions {
+            target: None,
+            out_link: None,
+            verbose: false,
+        })
+        .unwrap();
+
     let nix = MockNix {
         files: Some(&repo.files),
         updated_flake_lock: Some(FLAKE_LOCK.to_string()),
         dry_runs: queue([cache_miss(), cache_miss(), Ok(DryRunPlan::default())]),
         ..Default::default()
     };
-    let mut history = MemoryHistory::default();
-    let diagnostics = MemoryDiagnostics::default();
-
     let report = deps(&repo, &nix, &mut history, &diagnostics)
         .update(&UpdateOptions {
             target: None,
             inputs: Vec::new(),
+            locked: false,
+            dry_run: false,
             verbose: false,
         })
         .unwrap();
 
-    assert!(report.promoted);
-    assert_eq!(history.records.len(), 2);
-    assert!(history.records.iter().all(|r| r.commit.is_none()));
+    assert_eq!(report.phase, RunPhase::Prepared);
+    assert_eq!(history.records.len(), 1);
+    assert!(history.records[0].commit.is_none());
     assert!(matches!(
         &report.active_overrides["firefox"].source,
         OverrideSource::LastKnownGood {
@@ -809,10 +848,9 @@ fn update_persists_baseline_history_and_resolves_last_known_good_without_committ
 }
 
 #[test]
-fn retry_failure_leaves_working_tree_intact_and_saves_diagnostic() {
+fn build_failure_leaves_working_tree_intact_and_saves_diagnostic() {
     let repo = run_workspace("head2222", FLAKE_LOCK);
     let nix = MockNix {
-        dry_runs: queue([Ok(DryRunPlan::default())]),
         flake_checks: queue([Err(nix_failure(NixFailureKind::EvalOrBuildFailure))]),
         ..Default::default()
     };
@@ -820,48 +858,26 @@ fn retry_failure_leaves_working_tree_intact_and_saves_diagnostic() {
     let diagnostics = MemoryDiagnostics::default();
 
     let error = deps(&repo, &nix, &mut history, &diagnostics)
-        .retry(&RetryOptions {
+        .build(&BuildOptions {
             target: None,
+            out_link: None,
             verbose: false,
         })
         .unwrap_err();
 
-    assert!(matches!(error, TransactionError::Failure(_)));
-    assert!(error.to_string().contains("Working directory"));
-    assert!(diagnostics.existing_path().is_some());
+    assert!(error.to_string().contains("nix flake check failed"));
+    assert!(
+        diagnostics
+            .contents()
+            .unwrap()
+            .contains("nix flake check failed")
+    );
     assert!(history.records.is_empty());
+    assert!(repo.writes.borrow().is_empty());
 }
 
 #[test]
-fn interrupted_plan_returns_interrupted_without_touching_failure_log() {
-    let diagnostics = MemoryDiagnostics::default();
-    let repo = run_workspace("base1111", &base_flake());
-    let mut history = seeded_history("lambda");
-
-    for nix in [
-        MockNix {
-            flake_update_error: Some(NixFailureKind::Interrupted),
-            ..Default::default()
-        },
-        MockNix {
-            dry_runs: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
-            ..Default::default()
-        },
-    ] {
-        let err = deps(&repo, &nix, &mut history, &diagnostics)
-            .plan(&PlanOptions {
-                target: None,
-                inputs: Vec::new(),
-                verbose: false,
-            })
-            .unwrap_err();
-        assert!(matches!(err, TransactionError::Interrupted));
-        assert!(diagnostics.existing_path().is_none());
-    }
-}
-
-#[test]
-fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
+fn interrupted_preview_and_update_preserve_the_failure_log() {
     let diagnostics = MemoryDiagnostics::default();
     let sentinel = "previous failure log\n";
     diagnostics.write(sentinel).unwrap();
@@ -869,43 +885,43 @@ fn interrupted_update_returns_interrupted_without_overwriting_failure_log() {
     let repo = run_workspace("base1111", &base_flake());
     let mut history = seeded_history("lambda");
 
-    for nix in [
-        MockNix {
-            flake_update_error: Some(NixFailureKind::Interrupted),
-            ..Default::default()
-        },
-        MockNix {
-            dry_runs: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
-            ..Default::default()
-        },
-        MockNix {
-            dry_runs: queue([Ok(DryRunPlan::default())]),
-            flake_checks: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
-            ..Default::default()
-        },
-    ] {
-        let err = deps(&repo, &nix, &mut history, &diagnostics)
-            .update(&UpdateOptions {
-                target: None,
-                inputs: Vec::new(),
-                verbose: false,
-            })
-            .unwrap_err();
-        assert!(matches!(err, TransactionError::Interrupted));
-        assert_eq!(diagnostics.contents().as_deref(), Some(sentinel));
+    for dry_run in [true, false] {
+        for nix in [
+            MockNix {
+                flake_update_error: Some(NixFailureKind::Interrupted),
+                ..Default::default()
+            },
+            MockNix {
+                dry_runs: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
+                ..Default::default()
+            },
+        ] {
+            let err = deps(&repo, &nix, &mut history, &diagnostics)
+                .update(&UpdateOptions {
+                    target: None,
+                    inputs: Vec::new(),
+                    locked: false,
+                    dry_run,
+                    verbose: false,
+                })
+                .unwrap_err();
+            assert!(matches!(err, TransactionError::Interrupted));
+            assert_eq!(diagnostics.contents().as_deref(), Some(sentinel));
+        }
     }
 }
 
 #[test]
-fn interrupted_retry_returns_interrupted_without_overwriting_failure_log() {
+fn interrupted_build_returns_interrupted_without_overwriting_failure_log() {
     let diagnostics = MemoryDiagnostics::default();
     let sentinel = "previous failure log\n";
     diagnostics.write(sentinel).unwrap();
 
     let repo = run_workspace("head2222", FLAKE_LOCK);
     let mut history = seeded_history("lambda");
-    let opts = RetryOptions {
+    let opts = BuildOptions {
         target: None,
+        out_link: None,
         verbose: false,
     };
 
@@ -915,13 +931,16 @@ fn interrupted_retry_returns_interrupted_without_overwriting_failure_log() {
             ..Default::default()
         },
         MockNix {
-            dry_runs: queue([Ok(DryRunPlan::default())]),
             flake_checks: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
+            ..Default::default()
+        },
+        MockNix {
+            builds: queue([Err(nix_failure(NixFailureKind::Interrupted))]),
             ..Default::default()
         },
     ] {
         let err = deps(&repo, &nix, &mut history, &diagnostics)
-            .retry(&opts)
+            .build(&opts)
             .unwrap_err();
         assert!(matches!(err, TransactionError::Interrupted));
         assert_eq!(diagnostics.contents().as_deref(), Some(sentinel));
@@ -986,37 +1005,18 @@ fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_
 }
 
 #[test]
-fn successful_promotion_clears_stale_diagnostic_log() {
+fn successful_build_clears_stale_diagnostic_log() {
     let diagnostics = MemoryDiagnostics::default();
     diagnostics.write("old failure\n").unwrap();
     assert!(diagnostics.existing_path().is_some());
 
-    let repo = workspace(true, false);
-    let config = config();
-    let target = config.select_target(None).unwrap();
-    let candidate = FLAKE_LOCK.parse().unwrap();
-    let snapshot = "base".to_string();
-    let eval = CandidateEvalResult {
-        policy: config.fallback_policy(),
-        packages: Vec::new(),
-        verified_primary_packages: std::collections::BTreeSet::new(),
-        selected_overrides: BTreeMap::new(),
-        planned_local_builds: Vec::new(),
-    };
-    let mut history = TestHistory::default();
-    deps(&repo, &TestNix::default(), &mut history, &diagnostics)
-        .promote_validated_result(Promotion {
-            config: &config,
-            target,
-            snapshot: &snapshot,
-            old_nfu_lock: &NfuLock::empty(),
-            old_overrides: &BTreeMap::new(),
-            candidate_bytes: FLAKE_LOCK,
-            candidate_lock: &candidate,
-            eval: &eval,
-            input_diffs: Vec::new(),
-            action: RunAction::Retry,
-            notes: Vec::new(),
+    let repo = run_workspace("base1111", &base_flake());
+    let mut history = MemoryHistory::default();
+    deps(&repo, &MockNix::default(), &mut history, &diagnostics)
+        .build(&BuildOptions {
+            target: None,
+            out_link: None,
+            verbose: false,
         })
         .unwrap();
     assert!(diagnostics.existing_path().is_none());
@@ -1029,7 +1029,9 @@ fn build_history_record_requires_resolvable_input_override() {
     use crate::resolution::tests::FLAKE_LOCK_WITH_SECONDARY;
 
     let flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
-    let primary_locked = flake_lock.root_input_locked("nixpkgs").unwrap();
+    let config = config();
+    let target = config.select_target(None).unwrap();
+    let identity = LockPairIdentity::new(FLAKE_LOCK_WITH_SECONDARY, "{}");
     let packages = vec![ManagedPackage {
         attr: "editor".to_string(),
         check_attr: "check".to_string(),
@@ -1051,13 +1053,12 @@ fn build_history_record_requires_resolvable_input_override() {
         },
     )]);
     let record = build_history_record(
-        "lambda",
-        None,
+        target,
         "nixpkgs",
-        primary_locked.clone(),
         &flake_lock,
         &packages,
         &valid_overrides,
+        identity.clone(),
     )
     .expect("valid input override must build history record");
     let entry = &record.packages["editor"];
@@ -1080,13 +1081,12 @@ fn build_history_record_requires_resolvable_input_override() {
         },
     )]);
     let err = build_history_record(
-        "lambda",
-        None,
+        target,
         "nixpkgs",
-        primary_locked,
         &flake_lock,
         &packages,
         &missing_overrides,
+        identity,
     )
     .expect_err("unresolvable input override must error");
     assert!(err.to_string().contains("absent"), "{err}");
@@ -1170,193 +1170,81 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
 }
 
 #[test]
-fn prepare_append_failure_aborts_before_writing_locks() {
-    let repo = workspace(true, false);
-    let before = repo.files.borrow().clone();
+fn prepare_append_failure_aborts_before_publishing_links() {
+    let repo = run_workspace("base1111", &base_flake());
     let mut history = MemoryHistory {
         fail_prepare: true,
         ..Default::default()
     };
-    let cfg = config();
-    let target = cfg.select_target(None).unwrap();
-    let candidate = FLAKE_LOCK.parse().unwrap();
-    let snapshot = "base".to_string();
-    let eval = CandidateEvalResult {
-        policy: cfg.fallback_policy(),
-        packages: Vec::new(),
-        verified_primary_packages: std::collections::BTreeSet::new(),
-        selected_overrides: BTreeMap::new(),
-        planned_local_builds: Vec::new(),
-    };
+    let nix = MockNix::default();
     let diagnostics = MemoryDiagnostics::default();
-    let err = deps(&repo, &TestNix::default(), &mut history, &diagnostics)
-        .promote_validated_result(Promotion {
-            config: &cfg,
-            target,
-            snapshot: &snapshot,
-            old_nfu_lock: &NfuLock::empty(),
-            old_overrides: &BTreeMap::new(),
-            candidate_bytes: FLAKE_LOCK,
-            candidate_lock: &candidate,
-            eval: &eval,
-            input_diffs: Vec::new(),
-            action: RunAction::Retry,
-            notes: Vec::new(),
+    let err = deps(&repo, &nix, &mut history, &diagnostics)
+        .build(&BuildOptions {
+            target: None,
+            out_link: Some(PathBuf::from("result")),
+            verbose: false,
         })
         .unwrap_err();
-    assert!(matches!(err, TransactionError::History(_)));
+    assert!(err.to_string().contains("read-only history"), "{err}");
+    assert!(history.records.is_empty());
     assert!(repo.writes.borrow().is_empty());
-    assert_eq!(*repo.files.borrow(), before);
+    assert!(nix.published_paths.borrow().is_empty());
 }
 
 #[test]
-fn commit_append_failure_after_lock_write_distinguishes_write_and_fsync() {
-    let cfg = config();
-    let target = cfg.select_target(None).unwrap();
-    let candidate: FlakeLock = base_flake().parse().unwrap();
-    let snapshot = "base".to_string();
-    let eval = CandidateEvalResult {
-        policy: cfg.fallback_policy(),
-        packages: Vec::new(),
-        verified_primary_packages: std::collections::BTreeSet::new(),
-        selected_overrides: BTreeMap::new(),
-        planned_local_builds: Vec::new(),
-    };
-    let diagnostics = MemoryDiagnostics::default();
-
-    // 1. Only nfu.lock written + Write failure (clean rollback) -> names nfu.lock and advises `nfu retry`.
-    let repo_nfu = MemoryWorkspace {
-        files: RefCell::new(BTreeMap::from([(
-            "/base/flake.lock".to_string(),
-            base_flake(),
-        )])),
-        snapshot_intact: true,
-        ..Default::default()
-    };
-    let mut history_write = MemoryHistory {
-        commit_failure: Some(CommitFailureKind::WriteCleanRollback),
-        ..Default::default()
-    };
-    let err_write = deps(
-        &repo_nfu,
-        &TestNix::default(),
-        &mut history_write,
-        &diagnostics,
-    )
-    .promote_validated_result(Promotion {
-        config: &cfg,
-        target,
-        snapshot: &snapshot,
-        old_nfu_lock: &NfuLock::empty(),
-        old_overrides: &BTreeMap::new(),
-        candidate_bytes: &base_flake(),
-        candidate_lock: &candidate,
-        eval: &eval,
-        input_diffs: Vec::new(),
-        action: RunAction::Retry,
-        notes: Vec::new(),
-    })
-    .unwrap_err();
-    let msg_write = err_write.to_string();
-    assert!(msg_write.contains("nfu.lock"), "{msg_write}");
-    assert!(!msg_write.contains("flake.lock"), "{msg_write}");
-    assert!(msg_write.contains("failed to write history"), "{msg_write}");
-    assert!(msg_write.contains("nfu retry"), "{msg_write}");
-
-    // Follow-up retry records exactly 1 approval.
-    let ok = deps(
-        &repo_nfu,
-        &TestNix::default(),
-        &mut history_write,
-        &diagnostics,
-    )
-    .promote_validated_result(Promotion {
-        config: &cfg,
-        target,
-        snapshot: &snapshot,
-        old_nfu_lock: &NfuLock::empty(),
-        old_overrides: &BTreeMap::new(),
-        candidate_bytes: &base_flake(),
-        candidate_lock: &candidate,
-        eval: &eval,
-        input_diffs: Vec::new(),
-        action: RunAction::Retry,
-        notes: Vec::new(),
-    })
-    .unwrap();
-    assert!(!ok.promoted);
-    assert_eq!(history_write.records.len(), 1);
-
-    // 2. Write + rollback failure -> reports both errors.
-    let repo_dirty = workspace(true, false);
-    let mut history_dirty = MemoryHistory {
-        commit_failure: Some(CommitFailureKind::WriteDirtyRollback),
-        ..Default::default()
-    };
-    let cand_new: FlakeLock = FLAKE_LOCK.parse().unwrap();
-    let err_dirty = deps(
-        &repo_dirty,
-        &TestNix::default(),
-        &mut history_dirty,
-        &diagnostics,
-    )
-    .promote_validated_result(Promotion {
-        config: &cfg,
-        target,
-        snapshot: &snapshot,
-        old_nfu_lock: &NfuLock::empty(),
-        old_overrides: &BTreeMap::new(),
-        candidate_bytes: FLAKE_LOCK,
-        candidate_lock: &cand_new,
-        eval: &eval,
-        input_diffs: Vec::new(),
-        action: RunAction::Update,
-        notes: Vec::new(),
-    })
-    .unwrap_err();
-    let msg_dirty = err_dirty.to_string();
-    assert!(msg_dirty.contains("flake.lock and nfu.lock"), "{msg_dirty}");
-    assert!(msg_dirty.contains("disk full"), "{msg_dirty}");
-    assert!(msg_dirty.contains("truncate failed"), "{msg_dirty}");
-
-    // 3. Both locks written + fsync failure -> names both locks, identifies fsync, advises `nfu status`.
-    let repo_sync = workspace(true, false);
-    let mut history_sync = MemoryHistory {
-        commit_failure: Some(CommitFailureKind::Sync),
-        ..Default::default()
-    };
-    let err_sync = deps(
-        &repo_sync,
-        &TestNix::default(),
-        &mut history_sync,
-        &diagnostics,
-    )
-    .promote_validated_result(Promotion {
-        config: &cfg,
-        target,
-        snapshot: &snapshot,
-        old_nfu_lock: &NfuLock::empty(),
-        old_overrides: &BTreeMap::new(),
-        candidate_bytes: FLAKE_LOCK,
-        candidate_lock: &cand_new,
-        eval: &eval,
-        input_diffs: Vec::new(),
-        action: RunAction::Update,
-        notes: Vec::new(),
-    })
-    .unwrap_err();
-    let msg_sync = err_sync.to_string();
-    assert!(msg_sync.contains("flake.lock and nfu.lock"), "{msg_sync}");
-    assert!(msg_sync.contains("fsync failed"), "{msg_sync}");
-    assert!(msg_sync.contains("durability is unconfirmed"), "{msg_sync}");
-    assert!(msg_sync.contains("nfu status"), "{msg_sync}");
+fn build_approval_errors_identify_published_links() {
+    for (failure, expected, excluded) in [
+        (
+            CommitFailureKind::WriteCleanRollback,
+            &["failed to write history", "disk full", "nfu build"][..],
+            "durability is unconfirmed",
+        ),
+        (
+            CommitFailureKind::WriteDirtyRollback,
+            &["failed to write history", "disk full", "truncate failed"][..],
+            "durability is unconfirmed",
+        ),
+        (
+            CommitFailureKind::Sync,
+            &["fsync failed", "durability is unconfirmed", "nfu status"][..],
+            "failed to write history",
+        ),
+    ] {
+        let repo = run_workspace("base1111", &base_flake());
+        let mut history = MemoryHistory {
+            commit_failure: Some(failure),
+            ..Default::default()
+        };
+        let nix = MockNix::default();
+        let diagnostics = MemoryDiagnostics::default();
+        let err = deps(&repo, &nix, &mut history, &diagnostics)
+            .build(&BuildOptions {
+                target: None,
+                out_link: Some(PathBuf::from("result")),
+                verbose: false,
+            })
+            .unwrap_err();
+        let link = PathBuf::from("/base/result");
+        assert_eq!(*nix.published_paths.borrow(), [link]);
+        let message = err.to_string();
+        assert!(
+            message.contains("Output links were published at /base/result"),
+            "{message}"
+        );
+        for part in expected {
+            assert!(message.contains(part), "{message}");
+        }
+        assert!(!message.contains(excluded), "{message}");
+        assert!(repo.writes.borrow().is_empty());
+    }
 }
 
 #[test]
-fn plan_and_update_predict_identical_lock_changes() {
+fn preview_and_update_predict_identical_lock_changes() {
     use crate::lockfile::{OverrideEntry, OverrideReason};
+    use crate::resolution::tests::FLAKE_LOCK_WITH_SECONDARY;
 
-    // 1. Absent nfu.lock + fallback.enable = false + unchanged flake.lock -> both true, plan keeps nfu.lock absent.
+    // 1. Absent nfu.lock + fallback.enable = false + unchanged flake.lock -> both true, the preview keeps nfu.lock absent.
     let disabled_toml =
         CONFIG_TOML.replace("[fallback]\nenable = true", "[fallback]\nenable = false");
     let repo_absent = run_workspace("base1111", &base_flake());
@@ -1373,9 +1261,11 @@ fn plan_and_update_predict_identical_lock_changes() {
     let mut history = seeded_history("lambda");
     let diagnostics = MemoryDiagnostics::default();
     let plan_report = deps(&repo_absent, &nix, &mut history, &diagnostics)
-        .plan(&PlanOptions {
+        .update(&UpdateOptions {
             target: None,
             inputs: vec!["nixpkgs".to_string()],
+            locked: false,
+            dry_run: true,
             verbose: false,
         })
         .unwrap();
@@ -1387,6 +1277,8 @@ fn plan_and_update_predict_identical_lock_changes() {
         .update(&UpdateOptions {
             target: None,
             inputs: vec!["nixpkgs".to_string()],
+            locked: false,
+            dry_run: false,
             verbose: false,
         })
         .unwrap();
@@ -1405,9 +1297,11 @@ fn plan_and_update_predict_identical_lock_changes() {
         ..Default::default()
     };
     let plan_same = deps(&repo_present, &nix_present, &mut history, &diagnostics)
-        .plan(&PlanOptions {
+        .update(&UpdateOptions {
             target: None,
             inputs: Vec::new(),
+            locked: false,
+            dry_run: true,
             verbose: false,
         })
         .unwrap();
@@ -1415,6 +1309,8 @@ fn plan_and_update_predict_identical_lock_changes() {
         .update(&UpdateOptions {
             target: None,
             inputs: Vec::new(),
+            locked: false,
+            dry_run: false,
             verbose: false,
         })
         .unwrap();
@@ -1444,10 +1340,11 @@ fn plan_and_update_predict_identical_lock_changes() {
     .unwrap()
     .to_pretty_string()
     .unwrap();
+    let base_with_secondary = FLAKE_LOCK_WITH_SECONDARY.replace("candidate", "base");
     let repo_multi = MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
             ("/base/nfu.toml".to_string(), multi_toml),
-            ("/base/flake.lock".to_string(), base_flake()),
+            ("/base/flake.lock".to_string(), base_with_secondary.clone()),
             ("/base/nfu.lock".to_string(), legacy_global.clone()),
         ])),
         snapshot_intact: true,
@@ -1456,21 +1353,21 @@ fn plan_and_update_predict_identical_lock_changes() {
     };
     let nix_multi = MockNix {
         files: Some(&repo_multi.files),
-        updated_flake_lock: Some(base_flake()),
+        updated_flake_lock: Some(base_with_secondary),
         dry_runs: queue([
             cache_miss(),
             cache_miss(),
             Ok(DryRunPlan::default()),
-            cache_miss(),
-            cache_miss(),
             Ok(DryRunPlan::default()),
         ]),
         ..Default::default()
     };
     let plan_multi = deps(&repo_multi, &nix_multi, &mut history, &diagnostics)
-        .plan(&PlanOptions {
+        .update(&UpdateOptions {
             target: Some("lambda".to_string()),
             inputs: Vec::new(),
+            locked: false,
+            dry_run: true,
             verbose: false,
         })
         .unwrap();
@@ -1482,6 +1379,8 @@ fn plan_and_update_predict_identical_lock_changes() {
         .update(&UpdateOptions {
             target: Some("lambda".to_string()),
             inputs: Vec::new(),
+            locked: false,
+            dry_run: false,
             verbose: false,
         })
         .unwrap();

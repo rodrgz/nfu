@@ -158,9 +158,22 @@ impl FromStr for FlakeLock {
 
     fn from_str(content: &str) -> Result<Self> {
         let raw: Value = serde_json::from_str(content)?;
-        if raw.get("nodes").and_then(Value::as_object).is_none() {
+        let nodes = raw.get("nodes").and_then(Value::as_object).ok_or_else(|| {
+            LockfileError::Invalid("flake.lock: missing 'nodes' object".to_string())
+        })?;
+        if !raw
+            .get("root")
+            .and_then(Value::as_str)
+            .and_then(|root| nodes.get(root))
+            .is_some_and(Value::is_object)
+        {
             return Err(LockfileError::Invalid(
-                "flake.lock: missing 'nodes' object".to_string(),
+                "flake.lock: missing root node".to_string(),
+            ));
+        }
+        if !matches!(raw.get("version").and_then(Value::as_u64), Some(5..=7)) {
+            return Err(LockfileError::Invalid(
+                "flake.lock: unsupported or missing version".to_string(),
             ));
         }
         Ok(Self { raw })
@@ -168,6 +181,34 @@ impl FromStr for FlakeLock {
 }
 
 impl FlakeLock {
+    pub(crate) fn empty() -> Self {
+        Self {
+            raw: serde_json::json!({ "nodes": { "root": {} }, "root": "root", "version": 7 }),
+        }
+    }
+
+    fn root(&self) -> &str {
+        // Parsing and rollback preserve the top-level root name.
+        self.raw
+            .get("root")
+            .and_then(Value::as_str)
+            .unwrap_or("root")
+    }
+
+    pub(crate) fn validate_graph(&self) -> Result<()> {
+        let root = self
+            .raw
+            .get("root")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LockfileError::Invalid("flake.lock: missing root name".into()))?;
+        let nodes = self
+            .raw
+            .get("nodes")
+            .and_then(Value::as_object)
+            .ok_or_else(|| LockfileError::Invalid("flake.lock: missing nodes object".into()))?;
+        verify_restored_graph(nodes, root, &[])
+    }
+
     pub(crate) fn to_pretty_string(&self) -> Result<String> {
         let mut output = serde_json::to_string_pretty(&self.raw)?;
         output.push('\n');
@@ -178,7 +219,7 @@ impl FlakeLock {
         let Some(nodes) = self.raw.get("nodes").and_then(Value::as_object) else {
             return Vec::new();
         };
-        let Some(root) = nodes.get("root").and_then(Value::as_object) else {
+        let Some(root) = nodes.get(self.root()).and_then(Value::as_object) else {
             return Vec::new();
         };
         let Some(inputs) = root.get("inputs").and_then(Value::as_object) else {
@@ -196,7 +237,7 @@ impl FlakeLock {
             .and_then(Value::as_object)
             .ok_or_else(|| LockfileError::Invalid("flake.lock: missing 'nodes'".to_string()))?;
         let root_inputs = nodes
-            .get("root")
+            .get(self.root())
             .and_then(|value| value.get("inputs"))
             .and_then(Value::as_object)
             .ok_or_else(|| {
@@ -205,7 +246,7 @@ impl FlakeLock {
         let reference = root_inputs.get(input_name).ok_or_else(|| {
             LockfileError::Invalid(format!("input '{input_name}' not found in flake.lock"))
         })?;
-        resolve_input_ref(nodes, reference)
+        resolve_input_ref(nodes, self.root(), reference)
     }
 
     fn root_input_node(&self, input_name: &str) -> Result<&Value> {
@@ -268,7 +309,7 @@ impl FlakeLock {
                 LockfileError::Invalid("baseline flake.lock missing 'nodes'".to_string())
             })?;
         let base_root_inputs = base_nodes
-            .get("root")
+            .get(baseline.root())
             .and_then(|value| value.get("inputs"))
             .and_then(Value::as_object)
             .ok_or_else(|| {
@@ -291,7 +332,7 @@ impl FlakeLock {
             .and_then(Value::as_object)
             .ok_or_else(|| LockfileError::Invalid("flake.lock missing 'nodes'".to_string()))?;
         let current_root_inputs_ref = current_nodes_ref
-            .get("root")
+            .get(self.root())
             .and_then(|value| value.get("inputs"))
             .and_then(Value::as_object)
             .ok_or_else(|| {
@@ -303,7 +344,7 @@ impl FlakeLock {
             if root_key == input_name {
                 continue;
             }
-            let resolved = resolve_input_ref(current_nodes_ref, root_ref)?;
+            let resolved = resolve_input_ref(current_nodes_ref, self.root(), root_ref)?;
             let node_value = current_nodes_ref
                 .get(&resolved)
                 .ok_or_else(|| {
@@ -315,7 +356,8 @@ impl FlakeLock {
             sibling_targets.push((root_key.clone(), resolved, node_value));
         }
 
-        let protected = collect_protected_nodes(current_nodes_ref, &sibling_targets, input_name)?;
+        let protected =
+            collect_protected_nodes(current_nodes_ref, self.root(), &sibling_targets, input_name)?;
 
         let mut updated = self.raw.clone();
         let updated_nodes = updated
@@ -371,7 +413,7 @@ impl FlakeLock {
                 .get(start_node)
                 .map_or_else(|| start_node.to_string(), Clone::clone);
             let updated_root_inputs = updated_nodes
-                .get_mut("root")
+                .get_mut(self.root())
                 .and_then(Value::as_object_mut)
                 .and_then(|object| object.get_mut("inputs"))
                 .and_then(Value::as_object_mut)
@@ -381,7 +423,7 @@ impl FlakeLock {
             updated_root_inputs.insert(input_name.to_string(), Value::String(new_root_target));
         } else if base_ref.is_array() {
             let updated_root_inputs = updated_nodes
-                .get_mut("root")
+                .get_mut(self.root())
                 .and_then(Value::as_object_mut)
                 .and_then(|object| object.get_mut("inputs"))
                 .and_then(Value::as_object_mut)
@@ -395,7 +437,7 @@ impl FlakeLock {
             ));
         }
 
-        verify_restored_graph(updated_nodes, &sibling_targets)?;
+        verify_restored_graph(updated_nodes, self.root(), &sibling_targets)?;
 
         Ok(Self { raw: updated })
     }
@@ -403,10 +445,11 @@ impl FlakeLock {
 
 fn collect_protected_nodes(
     nodes: &Map<String, Value>,
+    root: &str,
     sibling_targets: &[(String, String, Value)],
     restored_input: &str,
 ) -> Result<BTreeSet<String>> {
-    let mut protected = BTreeSet::from(["root".to_string()]);
+    let mut protected = BTreeSet::from([root.to_string()]);
     let mut queue = VecDeque::new();
     for (_, start_node, _) in sibling_targets {
         if protected.insert(start_node.clone()) {
@@ -428,7 +471,7 @@ fn collect_protected_nodes(
             } else if let Some(path) = child_ref.as_array()
                 && path.first().and_then(Value::as_str) != Some(restored_input)
             {
-                let target = resolve_input_ref(nodes, child_ref)?;
+                let target = resolve_input_ref(nodes, root, child_ref)?;
                 if protected.insert(target.clone()) {
                     queue.push_back(target);
                 }
@@ -477,15 +520,15 @@ fn rewrite_node_string_edges(node: &Value, rename_map: &BTreeMap<String, String>
 
 fn verify_restored_graph(
     nodes: &Map<String, Value>,
+    root: &str,
     sibling_targets: &[(String, String, Value)],
 ) -> Result<()> {
-    let root_inputs = nodes
-        .get("root")
-        .and_then(|value| value.get("inputs"))
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            LockfileError::Invalid("flake.lock missing 'nodes.root.inputs'".to_string())
-        })?;
+    let root_node = nodes
+        .get(root)
+        .ok_or_else(|| LockfileError::Invalid(format!("flake.lock: missing root node '{root}'")))?;
+    let Some(root_inputs) = node_inputs(root_node)? else {
+        return Ok(());
+    };
 
     let mut sibling_map: BTreeMap<&str, &Value> = BTreeMap::new();
     for (name, _, prev_value) in sibling_targets {
@@ -495,7 +538,7 @@ fn verify_restored_graph(
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     for (root_key, root_ref) in root_inputs {
-        let resolved = resolve_input_ref(nodes, root_ref)?;
+        let resolved = resolve_input_ref(nodes, root, root_ref)?;
         let node_val = nodes.get(&resolved).ok_or_else(|| {
             LockfileError::Invalid(format!(
                 "flake.lock: missing node '{resolved}' for input '{root_key}'"
@@ -517,11 +560,11 @@ fn verify_restored_graph(
         let node = nodes.get(&node_name).ok_or_else(|| {
             LockfileError::Invalid(format!("flake.lock: missing node '{node_name}'"))
         })?;
-        let Some(child_inputs) = node.get("inputs").and_then(Value::as_object) else {
+        let Some(child_inputs) = node_inputs(node)? else {
             continue;
         };
         for child_ref in child_inputs.values() {
-            let target = resolve_input_ref(nodes, child_ref)?;
+            let target = resolve_input_ref(nodes, root, child_ref)?;
             if !nodes.contains_key(&target) {
                 return Err(LockfileError::Invalid(format!(
                     "flake.lock: broken follows reference to missing node '{target}' from '{node_name}'"
@@ -536,12 +579,28 @@ fn verify_restored_graph(
     Ok(())
 }
 
-fn resolve_input_ref(nodes: &Map<String, Value>, reference: &Value) -> Result<String> {
-    resolve_input_ref_inner(nodes, reference, &mut BTreeSet::new())
+fn node_inputs(node: &Value) -> Result<Option<&Map<String, Value>>> {
+    if !node.is_object() {
+        return Err(LockfileError::Invalid(
+            "flake.lock: expected a node object".to_string(),
+        ));
+    }
+    node.get("inputs")
+        .map(|inputs| {
+            inputs.as_object().ok_or_else(|| {
+                LockfileError::Invalid("flake.lock: node inputs must be an object".to_string())
+            })
+        })
+        .transpose()
+}
+
+fn resolve_input_ref(nodes: &Map<String, Value>, root: &str, reference: &Value) -> Result<String> {
+    resolve_input_ref_inner(nodes, root, reference, &mut BTreeSet::new())
 }
 
 fn resolve_input_ref_inner(
     nodes: &Map<String, Value>,
+    root: &str,
     reference: &Value,
     active: &mut BTreeSet<(String, String)>,
 ) -> Result<String> {
@@ -549,7 +608,7 @@ fn resolve_input_ref_inner(
         return Ok(name.to_string());
     }
     if let Some(path) = reference.as_array() {
-        let mut current_node = "root".to_string();
+        let mut current_node = root.to_string();
         for step in path {
             let key = step.as_str().ok_or_else(|| {
                 LockfileError::Invalid("flake.lock: non-string follows path step".to_string())
@@ -570,7 +629,7 @@ fn resolve_input_ref_inner(
                         "flake.lock: broken follows reference '{key}' from node '{current_node}'"
                     ))
                 })?;
-            let resolved = resolve_input_ref_inner(nodes, next_ref, active);
+            let resolved = resolve_input_ref_inner(nodes, root, next_ref, active);
             active.remove(&edge);
             current_node = resolved?;
         }

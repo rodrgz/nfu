@@ -126,6 +126,42 @@ impl TryFrom<RawPackageHistoryEntry> for PackageHistoryEntry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LockPairIdentity {
+    #[serde(deserialize_with = "deserialize_blake3_digest")]
+    flake_lock_blake3: String,
+    #[serde(deserialize_with = "deserialize_blake3_digest")]
+    nfu_lock_blake3: String,
+}
+
+impl LockPairIdentity {
+    pub(crate) fn new(flake: &str, nfu: &str) -> Self {
+        Self {
+            flake_lock_blake3: blake3::hash(flake.as_bytes()).to_hex().to_string(),
+            nfu_lock_blake3: blake3::hash(nfu.as_bytes()).to_hex().to_string(),
+        }
+    }
+}
+
+fn deserialize_blake3_digest<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    use serde::Deserialize as _;
+
+    let digest = String::deserialize(deserializer)?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(serde::de::Error::custom(
+            "lock digest must have 64 lowercase hexadecimal characters",
+        ));
+    }
+    Ok(digest)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ApprovedBuildRecord {
@@ -133,9 +169,14 @@ pub(crate) struct ApprovedBuildRecord {
     pub(crate) validated_at: String,
     pub(crate) target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lock_pair: Option<LockPairIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) commit: Option<String>,
     pub(crate) primary_input: String,
-    pub(crate) primary_locked: LockedSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) primary_locked: Option<LockedSource>,
     pub(crate) packages: std::collections::BTreeMap<String, PackageHistoryEntry>,
 }
 
@@ -149,7 +190,7 @@ impl ApprovedBuildRecord {
     /// Returns the last-known-good primary revision pin recorded for this package.
     pub(crate) fn approved_primary(&self, entry: &PackageHistoryEntry) -> Option<LastKnownGood> {
         let locked = match entry.source {
-            PackageSource::Primary => &self.primary_locked,
+            PackageSource::Primary => self.primary_locked.as_ref()?,
             PackageSource::Release | PackageSource::LastKnownGood => entry.locked.as_ref()?,
             PackageSource::Input => return None,
         };
@@ -176,6 +217,13 @@ pub(crate) trait HistoryReadPort {
         format!("no package history available for primary '{primary}'")
     }
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>>;
+    fn has_validation(
+        &self,
+        target: &str,
+        installable: &str,
+        pair: &LockPairIdentity,
+    ) -> Result<bool>;
+    fn fingerprint(&self) -> Result<Option<String>>;
 }
 
 /// Port used by the transaction core to read and append approved builds.
@@ -186,6 +234,7 @@ pub(crate) trait HistoryLedgerPort: HistoryReadPort {
         prepared: PreparedHistoryAppend,
         record: &ApprovedBuildRecord,
     ) -> std::result::Result<(), HistoryCommitError>;
+    #[cfg(test)]
     fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()> {
         let prepared = self.prepare_append()?;
         self.commit_append(prepared, record).map_err(Into::into)

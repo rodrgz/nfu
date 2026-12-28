@@ -67,6 +67,7 @@ pub(crate) trait WorktreeHandle {
     fn path(&self) -> &Path;
     fn ensure_tracked_in_worktree(&self, path: &str) -> Result<()>;
     fn check_safe_path(&self, relative_path: &Path) -> Result<()>;
+    fn source_fingerprint(&self, lock_file: &str) -> Result<String>;
 }
 
 pub(crate) trait GitWorkspacePort {
@@ -75,6 +76,7 @@ pub(crate) trait GitWorkspacePort {
     type RunLock;
 
     fn root(&self) -> &Path;
+    fn preview_path(&self) -> PathBuf;
     fn read_file(&self, path: &Path) -> Result<Option<String>>;
     fn write_file(&self, path: &Path, content: &str) -> Result<()>;
     fn remove_file(&self, path: &Path) -> Result<()>;
@@ -87,6 +89,13 @@ pub(crate) trait GitWorkspacePort {
     fn dirty_tracked_files(&self) -> Result<Vec<TrackedFileChange>>;
     fn capture_snapshot(&self, lock_file: &str) -> Result<Self::Snapshot>;
     fn snapshot_head<'a>(&self, snapshot: &'a Self::Snapshot) -> &'a str;
+    fn verify_snapshot_contents(
+        &self,
+        snapshot: &Self::Snapshot,
+        lock_file: &str,
+        flake: Option<&str>,
+        nfu: Option<&str>,
+    ) -> Result<()>;
     fn verify_snapshot(&self, snapshot: &Self::Snapshot, lock_file: &str) -> Result<()>;
     fn create_worktree(&self, commit: &str) -> Result<Self::Worktree>;
     fn overlay_local_tracked_changes(

@@ -3,6 +3,7 @@ mod probe;
 pub(crate) mod tests;
 mod waterfall;
 
+use std::ffi::OsString;
 use std::path::Path;
 
 use serde_json::Value;
@@ -10,7 +11,9 @@ use serde_json::Value;
 use crate::lockfile::{FlakeLock, LockedSource};
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
 
-pub(crate) use probe::{discover_packages, resolve_effective_policy, run_full_validation};
+pub(crate) use probe::{
+    LockedPackages, discover_packages, resolve_effective_policy, validate_locked_packages,
+};
 pub(crate) use waterfall::{
     CandidateEvalResult, EvaluationContext, evaluate_candidate_in_worktree,
 };
@@ -18,6 +21,7 @@ pub(crate) use waterfall::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NixFailureKind {
     NetworkInconclusive,
+    ImportFromDerivationDisabled,
     Interrupted,
     EvalOrBuildFailure,
 }
@@ -34,6 +38,23 @@ pub(crate) struct NixFailure {
 }
 
 impl NixFailure {
+    pub(crate) fn validation(command: impl Into<String>, summary: impl Into<String>) -> Self {
+        let summary = summary.into();
+        Self {
+            kind: NixFailureKind::EvalOrBuildFailure,
+            command: command.into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            summary,
+        }
+    }
+
+    pub(super) fn with_context(mut self, context: &str) -> Self {
+        self.summary = format!("{context}: {}", self.summary);
+        self
+    }
+
     pub(crate) fn format_diagnostic(&self) -> String {
         let mut s = format!(
             "Command: {}\nExit code: {:?}\nClassification: {:?}\nSummary: {}\n",
@@ -61,13 +82,22 @@ impl NixFailure {
 pub(crate) struct DryRunPlan {
     pub(crate) will_be_built: Vec<String>,
     pub(crate) will_be_fetched: Vec<String>,
+    pub(crate) output_paths: Option<Vec<String>>,
     pub(crate) raw_stderr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildOutput {
+    pub(crate) store_path: String,
+    pub(crate) link_suffix: OsString,
 }
 
 pub(crate) trait FlakeInspectorPort {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure>;
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure>;
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure>;
+    fn settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure>;
+    fn check_locked_inputs(&self, cwd: &Path) -> Result<(), NixFailure>;
 }
 
 pub(crate) trait PackageDiscoveryPort {
@@ -105,13 +135,28 @@ pub(crate) trait BuildProbePort {
         installable: &str,
         store_urls: &[String],
     ) -> Result<Option<String>, NixFailure>;
-    fn build_no_link(
+    fn build_target(
         &self,
         cwd: &Path,
         installable: &str,
+        temporary_out_link: &Path,
         build_command: Option<&[String]>,
-        stream_output: bool,
+        verbose: bool,
+    ) -> Result<Vec<BuildOutput>, NixFailure>;
+    fn realize_packages(
+        &self,
+        cwd: &Path,
+        installables: &[String],
+        temporary_out_link: &Path,
+        binary_only: bool,
+        verbose: bool,
     ) -> Result<(), NixFailure>;
+    fn publish_output_links(
+        &self,
+        cwd: &Path,
+        absolute_out_link: &Path,
+        outputs: &[BuildOutput],
+    ) -> Result<Vec<String>, NixFailure>;
     fn flake_check(&self, cwd: &Path, stream_output: bool) -> Result<(), NixFailure>;
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String>;
 }
@@ -172,6 +217,9 @@ impl EvalDiag {
                 EvalFailureKind::Network,
             ),
             NixFailureKind::Interrupted => (err.summary.clone(), EvalFailureKind::Interrupted),
+            NixFailureKind::ImportFromDerivationDisabled => {
+                (err.summary.clone(), EvalFailureKind::LocalModule)
+            }
             NixFailureKind::EvalOrBuildFailure => {
                 (format!("{failure_summary}: {}", err.summary), failure_kind)
             }

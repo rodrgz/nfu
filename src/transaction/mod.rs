@@ -1,7 +1,7 @@
+mod build;
 mod init;
 mod plan;
 mod promote;
-mod retry;
 mod rollback;
 mod status;
 #[cfg(test)]
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::history::{HistoryError, HistoryLedgerPort};
 use crate::lockfile::{FlakeLock, LockfileError, NfuLock, OverrideEntry, OverrideTransition};
@@ -52,6 +52,8 @@ pub(crate) enum TransactionError {
     },
     #[error(transparent)]
     History(#[from] HistoryError),
+    #[error("could not serialize update preview: {0}")]
+    PreviewSerialization(#[from] serde_json::Error),
     #[error("operation interrupted by signal; temporary state cleaned up")]
     Interrupted,
     #[error("{0}")]
@@ -83,28 +85,26 @@ pub(crate) struct TransactionDeps<'a, G> {
 #[derive(Debug, Clone)]
 pub(crate) struct InitOptions {
     pub(crate) target: Option<String>,
+    pub(crate) attr: Option<String>,
+    pub(crate) pkgs_attr: Option<String>,
     pub(crate) mode: Option<PackageMode>,
     pub(crate) validate_baseline: bool,
     pub(crate) force: bool,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PlanOptions {
-    pub(crate) target: Option<String>,
-    pub(crate) inputs: Vec<String>,
-    pub(crate) verbose: bool,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct UpdateOptions {
     pub(crate) target: Option<String>,
     pub(crate) inputs: Vec<String>,
+    pub(crate) locked: bool,
+    pub(crate) dry_run: bool,
     pub(crate) verbose: bool,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RetryOptions {
+pub(crate) struct BuildOptions {
     pub(crate) target: Option<String>,
+    pub(crate) out_link: Option<PathBuf>,
     pub(crate) verbose: bool,
 }
 
@@ -125,20 +125,54 @@ pub(crate) struct RollbackOptions {
     pub(crate) target: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum RunAction {
-    Plan,
     Update,
-    Retry,
+    Build,
 }
 
 impl RunAction {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::Plan => "plan",
             Self::Update => "update",
-            Self::Retry => "retry",
+            Self::Build => "build",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RunPhase {
+    Preview,
+    Prepared,
+    Validated,
+}
+
+impl RunPhase {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Prepared => "prepared",
+            Self::Validated => "validated",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum LockPairStatus {
+    Missing,
+    Pending,
+    Validated,
+}
+
+impl LockPairStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Pending => "pending",
+            Self::Validated => "validated",
         }
     }
 }
@@ -157,7 +191,7 @@ pub(crate) enum RollbackOutcomeMode {
     PreviousLock,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InputDiff {
     pub(crate) name: String,
@@ -165,24 +199,37 @@ pub(crate) struct InputDiff {
     pub(crate) new_rev: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunReport {
     pub(crate) action: RunAction,
+    pub(crate) phase: RunPhase,
     pub(crate) target: String,
     pub(crate) input_diffs: Vec<InputDiff>,
     pub(crate) transitions: Vec<OverrideTransition>,
     pub(crate) active_overrides: BTreeMap<String, OverrideEntry>,
     pub(crate) flake_lock_changed: bool,
     pub(crate) nfu_lock_changed: bool,
-    pub(crate) promoted: bool,
+    pub(crate) planned_local_builds: Vec<String>,
+    pub(crate) preview_reused: bool,
     pub(crate) notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BuildReport {
+    pub(crate) action: RunAction,
+    pub(crate) phase: RunPhase,
+    pub(crate) target: String,
+    pub(crate) out_paths: Vec<String>,
+    pub(crate) out_links: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StatusReport {
     pub(crate) lock_present: bool,
+    pub(crate) lock_pair_status: LockPairStatus,
     pub(crate) target: String,
     pub(crate) last_successful_build: Option<String>,
     #[serde(rename = "overrides")]
@@ -222,8 +269,65 @@ struct Candidate<'a> {
     target: &'a TargetConfig,
     flake_lock: &'a FlakeLock,
     base_head: &'a str,
-    dry_run_only: bool,
+    base_locks: &'a CheckoutLocks,
     verbose: bool,
+}
+
+pub(super) struct CheckoutLocks {
+    pub(super) flake: Option<String>,
+    pub(super) nfu: Option<String>,
+}
+
+impl CheckoutLocks {
+    pub(super) fn read_snapshot<G: GitWorkspacePort>(
+        repo: &G,
+        snapshot: &G::Snapshot,
+        lock_file: &str,
+    ) -> Result<Self> {
+        let locks = Self::read(repo, lock_file)?;
+        repo.verify_snapshot_contents(
+            snapshot,
+            lock_file,
+            locks.flake.as_deref(),
+            locks.nfu.as_deref(),
+        )?;
+        Ok(locks)
+    }
+
+    pub(super) fn read(repo: &impl GitWorkspacePort, lock_file: &str) -> Result<Self> {
+        workspace::check_repo_lock_paths(repo, lock_file)?;
+        Ok(Self {
+            flake: repo.read_file(&repo.root().join("flake.lock"))?,
+            nfu: repo.read_file(&repo.root().join(lock_file))?,
+        })
+    }
+
+    pub(super) fn parse_flake(&self, path: &Path) -> Result<Option<FlakeLock>> {
+        self.flake
+            .as_deref()
+            .map(|raw| {
+                let lock: FlakeLock = raw.parse()?;
+                lock.validate_graph()?;
+                Ok(lock)
+            })
+            .transpose()
+            .map_err(|source| TransactionError::LockfileFile {
+                path: path.to_path_buf(),
+                source,
+            })
+    }
+
+    pub(super) fn parse_nfu(&self, path: &Path) -> Result<NfuLock> {
+        match self.nfu.as_deref() {
+            Some(raw) => raw
+                .parse()
+                .map_err(|source| TransactionError::LockfileFile {
+                    path: path.to_path_buf(),
+                    source,
+                }),
+            None => Ok(NfuLock::empty()),
+        }
+    }
 }
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
@@ -231,6 +335,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         &self,
         base_head: &str,
         lock_file: &str,
+        locks: &CheckoutLocks,
         verbose: bool,
     ) -> Result<G::Worktree> {
         let wt = self.repo.create_worktree(base_head)?;
@@ -240,20 +345,28 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let dirty_files = self.repo.dirty_tracked_files()?;
         self.repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
         workspace::check_worktree_lock_paths(&wt, lock_file)?;
-        for relative in ["flake.lock", lock_file] {
-            let repo_path = self.repo.root().join(relative);
-            if let Some(content) = self.repo.read_file(&repo_path)? {
-                let wt_path = wt.path().join(relative);
-                if self.repo.read_file(&wt_path)?.as_deref() != Some(content.as_str()) {
-                    self.repo.write_file(&wt_path, &content)?;
+        for (relative, content) in [("flake.lock", &locks.flake), (lock_file, &locks.nfu)] {
+            let path = wt.path().join(relative);
+            let current = self.repo.read_file(&path)?;
+            match content.as_deref() {
+                Some(content) => {
+                    if current.as_deref() != Some(content) {
+                        self.repo.write_file(&path, content)?;
+                    }
+                    wt.ensure_tracked_in_worktree(relative)?;
                 }
-                wt.ensure_tracked_in_worktree(relative)?;
+                None if current.is_some() => self.repo.remove_file(&path)?,
+                None => {}
             }
         }
         Ok(wt)
     }
 
     fn load_config(&self) -> Result<RepoConfig> {
+        self.read_config().map(|(config, _)| config)
+    }
+
+    fn read_config(&self) -> Result<(RepoConfig, String)> {
         let path = self.repo.root().join("nfu.toml");
         self.repo.check_safe_path(Path::new("nfu.toml"))?;
         let raw = self.repo.read_file(&path)?.ok_or_else(|| {
@@ -265,7 +378,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let config = RepoConfig::parse_toml(&raw)
             .map_err(|source| TransactionError::PolicyFile { path, source })?;
         workspace::check_repo_lock_paths(self.repo, &config.lock_file)?;
-        Ok(config)
+        Ok((config, raw))
     }
 
     fn read_required(&self, path: &Path) -> Result<String> {
@@ -343,6 +456,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 .prepare_working_tree_worktree(
                     candidate.base_head,
                     &candidate.config.lock_file,
+                    candidate.base_locks,
                     false,
                 )
                 .map_err(|err| {
@@ -382,7 +496,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             worktree_lock,
             write_lock: &write_lock,
             discover_baseline: &discover_baseline,
-            dry_run_only: candidate.dry_run_only,
             verbose: candidate.verbose,
         })
     }

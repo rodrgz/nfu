@@ -1,0 +1,257 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::resolution::{BuildOutput, NixFailure};
+
+use super::{check_command_output, format_command, run_process};
+
+pub(super) fn build_target(
+    cwd: &Path,
+    installable: &str,
+    temporary_out_link: &Path,
+    build_command: Option<&[String]>,
+    verbose: bool,
+) -> Result<Vec<BuildOutput>, NixFailure> {
+    let output_link = path_arg(temporary_out_link)?;
+    let (bin, args) = target_invocation(build_command, installable, output_link, verbose)?;
+    let output = run_process(cwd, &bin, &args, verbose)?;
+    check_command_output(|| format_command(&bin, &args), &output, None)?;
+    read_output_links(temporary_out_link)
+}
+
+pub(super) fn realize_packages(
+    cwd: &Path,
+    installables: &[String],
+    temporary_out_link: &Path,
+    binary_only: bool,
+    verbose: bool,
+) -> Result<(), NixFailure> {
+    let mut args = vec![
+        "build",
+        "--no-update-lock-file",
+        "--out-link",
+        path_arg(temporary_out_link)?,
+    ];
+    if binary_only {
+        args.extend([
+            "--max-jobs",
+            "0",
+            "--option",
+            "builders",
+            "",
+            "--option",
+            "fallback",
+            "false",
+        ]);
+    }
+    args.extend(installables.iter().map(String::as_str));
+    let output = run_process(cwd, "nix", &args, verbose)?;
+    check_command_output(|| format_command("nix", &args), &output, None)?;
+    read_output_links(temporary_out_link).map(|_| ())
+}
+
+pub(super) fn publish_output_links(
+    cwd: &Path,
+    absolute_out_link: &Path,
+    outputs: &[BuildOutput],
+) -> Result<Vec<String>, NixFailure> {
+    let mut paths = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        let mut path = absolute_out_link.as_os_str().to_owned();
+        path.push(&output.link_suffix);
+        let path = PathBuf::from(path);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_symlink() => (),
+            Ok(_) => {
+                return Err(NixFailure::validation(
+                    "publish Nix output link",
+                    format!(
+                        "output link '{}' is occupied by a non-symbolic-link file",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(link_error("inspect output link", &path, &error)),
+        }
+        paths.push(path_arg(&path)?.to_owned());
+    }
+
+    for (index, (path, output)) in paths.iter().zip(outputs).enumerate() {
+        // The temporary link keeps this output alive. Giving Nix the realized
+        // path registers the checkout link without building the derivation again.
+        let args = [
+            "--realise",
+            &output.store_path,
+            "--add-root",
+            path,
+            "--indirect",
+        ];
+        let publication = run_process(cwd, "nix-store", &args, false).and_then(|result| {
+            check_command_output(|| format_command("nix-store", &args), &result, None)
+        });
+        if let Err(mut error) = publication {
+            if index > 0 {
+                let published = paths[..index].join(", ");
+                error.summary = format!("{} (already published: {published})", error.summary);
+            }
+            return Err(error);
+        }
+    }
+    Ok(paths)
+}
+
+fn read_output_links(temporary_out_link: &Path) -> Result<Vec<BuildOutput>, NixFailure> {
+    let directory = temporary_out_link.parent().ok_or_else(|| {
+        NixFailure::validation(
+            "read Nix build outputs",
+            format!(
+                "temporary output link '{}' has no parent directory",
+                temporary_out_link.display()
+            ),
+        )
+    })?;
+    let prefix = temporary_out_link
+        .file_name()
+        .ok_or_else(|| {
+            NixFailure::validation(
+                "read Nix build outputs",
+                format!(
+                    "temporary output link '{}' has no file name",
+                    temporary_out_link.display()
+                ),
+            )
+        })?
+        .as_encoded_bytes();
+    let entries = fs::read_dir(directory)
+        .map_err(|e| link_error("list temporary output links", directory, &e))?;
+    let mut outputs = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| link_error("read temporary output link entry", directory, &e))?;
+        let file_name = entry.file_name();
+        let Some(suffix) = file_name.as_encoded_bytes().strip_prefix(prefix) else {
+            continue;
+        };
+        if !suffix.is_empty() && !suffix.starts_with(b"-") {
+            continue;
+        }
+        let path = entry.path();
+        let target = fs::read_link(&path)
+            .map_err(|e| link_error("read temporary output link", &path, &e))?;
+        let suffix = std::str::from_utf8(suffix).map_err(|_| {
+            NixFailure::validation(
+                "read Nix build outputs",
+                format!("invalid output name in '{}'", path.display()),
+            )
+        })?;
+        if !target.is_absolute() {
+            return Err(NixFailure::validation(
+                "read Nix build outputs",
+                format!(
+                    "temporary output link '{}' does not point to an absolute store path",
+                    path.display()
+                ),
+            ));
+        }
+        outputs.push(BuildOutput {
+            store_path: path_arg(&target)?.to_owned(),
+            link_suffix: suffix.into(),
+        });
+    }
+    outputs.sort_unstable_by(|left, right| left.link_suffix.cmp(&right.link_suffix));
+    if outputs.is_empty() {
+        return Err(NixFailure::validation(
+            "read Nix build outputs",
+            format!(
+                "the build runner did not create any output links at '{}'",
+                temporary_out_link.display()
+            ),
+        ));
+    }
+    Ok(outputs)
+}
+
+fn path_arg(path: &Path) -> Result<&str, NixFailure> {
+    path.to_str().ok_or_else(|| {
+        NixFailure::validation(
+            "pass path to Nix",
+            format!("'{}' does not have a UTF-8 path", path.display()),
+        )
+    })
+}
+
+fn link_error(action: &'static str, path: &Path, error: &io::Error) -> NixFailure {
+    NixFailure::validation(
+        action,
+        format!("failed to {action} '{}': {error}", path.display()),
+    )
+}
+
+fn target_invocation(
+    build_command: Option<&[String]>,
+    installable: &str,
+    output_link: &str,
+    verbose: bool,
+) -> Result<(String, Vec<String>), NixFailure> {
+    let standard_args = ["--no-update-lock-file", "--out-link", output_link];
+    let Some((bin, template)) = build_command
+        .and_then(<[String]>::split_first)
+        .filter(|_| verbose)
+    else {
+        return Ok((
+            "nix".to_owned(),
+            ["build"]
+                .into_iter()
+                .chain(standard_args)
+                .chain([installable])
+                .map(str::to_owned)
+                .collect(),
+        ));
+    };
+    let mut args = Vec::new();
+    let mut arguments = template.iter();
+    let mut replaced = false;
+    while let Some(arg) = arguments.next() {
+        match arg.as_str() {
+            "--" => {
+                args.extend(standard_args.into_iter().map(str::to_owned));
+                args.push(arg.clone());
+                for remaining in arguments {
+                    replaced |= remaining.contains("{target}");
+                    args.push(remaining.replace("{target}", installable));
+                }
+                if !replaced {
+                    args.push(installable.to_owned());
+                }
+                return Ok((bin.clone(), args));
+            }
+            "--no-link" | "--no-update-lock-file" => (),
+            "--out-link" | "-o" => {
+                let _ = arguments.next();
+            }
+            arg if arg.starts_with("--out-link=") => (),
+            "--update-input"
+            | "--override-input"
+            | "--override-flake"
+            | "--recreate-lock-file"
+            | "--reference-lock-file"
+            | "--output-lock-file" => {
+                return Err(NixFailure::validation(
+                    "configure target build",
+                    format!("build_command cannot change locked inputs using '{arg}'"),
+                ));
+            }
+            _ => {
+                replaced |= arg.contains("{target}");
+                args.push(arg.replace("{target}", installable));
+            }
+        }
+    }
+    args.extend(standard_args.into_iter().map(str::to_owned));
+    if !replaced {
+        args.push(installable.to_owned());
+    }
+    Ok((bin.clone(), args))
+}

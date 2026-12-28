@@ -1,14 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::lockfile::OverrideReason;
+use crate::lockfile::{FlakeLock, OverrideEntry, OverrideReason, OverrideSource};
 use crate::policy::{
     CacheUrl, EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, RepoConfig, TargetConfig,
 };
-use crate::shared::observer::{RunEvent, RunObserverPort};
 
 use super::{
-    BuildProbePort, EvalDiag, EvalFailureKind, NixFailure, NixFailureKind, PackageDiscoveryPort,
+    BuildProbePort, EvalDiag, EvalFailureKind, NixFailure, NixFailureKind, NixToolchainPort,
+    PackageDiscoveryPort,
 };
 
 pub(super) enum ProbeOutcome {
@@ -24,10 +24,6 @@ pub(super) enum ProbeOutcome {
 pub(super) struct ProbeContext<'a> {
     pub(super) nix: &'a dyn BuildProbePort,
     pub(super) wt_path: &'a Path,
-    pub(super) policy: &'a EffectivePolicy,
-    pub(super) dry_run_only: bool,
-    pub(super) verbose: bool,
-    pub(super) observer: &'a dyn RunObserverPort,
 }
 
 impl ProbeContext<'_> {
@@ -80,14 +76,19 @@ impl ProbeContext<'_> {
             }
         };
 
-        let non_trivial_builds = self.nix.filter_non_trivial_drvs(&plan.will_be_built);
-        if non_trivial_builds.is_empty() {
+        let non_trivial_builds;
+        let required_builds = if matches!(step, FallbackStep::Primary | FallbackStep::Build) {
+            non_trivial_builds = self.nix.filter_non_trivial_drvs(&plan.will_be_built);
+            &non_trivial_builds
+        } else {
+            &plan.will_be_built
+        };
+        if required_builds.is_empty() {
             return self.check_remote_caches(installable, pkg, source_label, cache);
         }
 
-        // Non-trivial derivations need to be built locally.
         if must_have_binary(step, pkg) {
-            let drvs = drv_short_names(&non_trivial_builds, 4);
+            let drvs = drv_short_names(required_builds, 4);
             return Ok(ProbeOutcome::Failed {
                 reason: OverrideReason::CacheMiss,
                 detail: format!("{source_label} requires local build ({drvs})"),
@@ -98,7 +99,7 @@ impl ProbeContext<'_> {
             });
         }
 
-        self.try_local_build(installable, pkg, source_label)
+        Ok(ProbeOutcome::PlannedLocalBuild)
     }
 
     fn check_remote_caches(
@@ -133,45 +134,6 @@ impl ProbeContext<'_> {
                 "inconclusive remote cache query",
                 EvalFailureKind::Other,
             )),
-        }
-    }
-
-    fn try_local_build(
-        &self,
-        installable: &str,
-        pkg: &ManagedPackage,
-        source_label: &str,
-    ) -> Result<ProbeOutcome, EvalDiag> {
-        // In `nfu plan` (dry-run), skip downloading/compiling large packages locally.
-        if self.dry_run_only {
-            return Ok(ProbeOutcome::PlannedLocalBuild);
-        }
-
-        // Local build is permitted: actually build it with --no-link to prove it succeeds!
-        if self.verbose {
-            self.observer.emit(RunEvent::Verbose(&format!(
-                "Building '{}' ({source_label}) locally...",
-                pkg.attr
-            )));
-        }
-        match self.nix.build_no_link(
-            self.wt_path,
-            installable,
-            self.policy.build_command.as_deref(),
-            self.verbose,
-        ) {
-            Ok(()) => Ok(ProbeOutcome::Passed),
-            Err(e) if e.aborts_resolution() => Err(EvalDiag::from_nix(
-                &e,
-                &format!("network error building '{}' ({source_label})", pkg.attr),
-                "",
-                EvalFailureKind::Other,
-            )),
-            Err(e) => Ok(ProbeOutcome::Failed {
-                reason: OverrideReason::BuildFailure,
-                detail: format!("{source_label} local build failed ({})", e.summary),
-                log: e.format_diagnostic(),
-            }),
         }
     }
 }
@@ -264,19 +226,193 @@ pub(super) fn probe_baseline_packages_in_candidate(
     Ok(out)
 }
 
-pub(crate) fn run_full_validation(
-    nix: &dyn BuildProbePort,
-    wt_path: &Path,
-    target: &TargetConfig,
-    build_command: Option<&[String]>,
-    verbose: bool,
-) -> std::result::Result<(), NixFailure> {
-    if target.checks {
-        nix.flake_check(wt_path, verbose)?;
+pub(crate) struct LockedPackages<'a> {
+    pub(crate) cwd: &'a Path,
+    pub(crate) temporary_roots: &'a Path,
+    pub(crate) target: &'a TargetConfig,
+    pub(crate) policy: &'a EffectivePolicy,
+    pub(crate) flake_lock: &'a FlakeLock,
+    pub(crate) overrides: &'a BTreeMap<String, OverrideEntry>,
+    pub(crate) verbose: bool,
+}
+
+pub(crate) fn validate_locked_packages(
+    nix: &dyn NixToolchainPort,
+    context: LockedPackages<'_>,
+) -> Result<Vec<ManagedPackage>, NixFailure> {
+    let mut selected = context.policy.clone();
+    if !selected.fallback.enable {
+        selected.packages.mode = PackageMode::Explicit;
     }
-    let build_inst = target.build_installable();
-    nix.build_no_link(wt_path, &build_inst, build_command, verbose)?;
+    let mut packages = discover_packages(nix, context.cwd, context.target, &selected)?;
+    selected.packages.include = context
+        .overrides
+        .keys()
+        .filter(|attr| !packages.iter().any(|package| &package.attr == *attr))
+        .cloned()
+        .collect();
+    if !selected.packages.include.is_empty() {
+        packages.extend(nix.resolve_explicit_packages(
+            context.cwd,
+            context.target,
+            &selected.packages,
+        )?);
+    }
+
+    let allow_primary_build = !context.policy.fallback.enable
+        || context
+            .policy
+            .fallback_steps()
+            .contains(&FallbackStep::Build);
+    for (index, package) in packages.iter_mut().enumerate() {
+        let entry = context.overrides.get(&package.attr);
+        let binary_only = entry.is_some() || !(allow_primary_build || package.allow_local_build);
+        let label = format!("package '{}'", package.attr);
+        let base = context
+            .target
+            .pkg_installable(&package.attr)
+            .map_err(|error| {
+                NixFailure::validation("assemble locked package installable", error.to_string())
+            })?;
+        if let Some(entry) = entry {
+            verify_locked_override(nix, &context, &base, &entry.source, &label)?;
+            match nix.eval_raw(context.cwd, &format!("{base}.version")) {
+                Ok(version) => package.version = version,
+                Err(error) if error.aborts_resolution() => return Err(error),
+                Err(_) => package.version.clear(),
+            }
+        }
+        let mut installables = vec![base];
+        if package.check_attr != package.attr {
+            let check = context
+                .target
+                .pkg_installable(&package.check_attr)
+                .map_err(|error| {
+                    NixFailure::validation("assemble locked check installable", error.to_string())
+                })?;
+            installables.push(check);
+        }
+
+        let root_link = context.temporary_roots.join(format!("package-{index}"));
+        if binary_only {
+            realize_locked_binary(nix, &context, index, &installables, entry, &label)?;
+        } else if context.policy.packages.include.contains(&package.attr)
+            || package.check_attr != package.attr
+        {
+            nix.realize_packages(
+                context.cwd,
+                &installables,
+                &root_link,
+                false,
+                context.verbose,
+            )
+            .map_err(|error| error.with_context(&format!("realization failed for {label}")))?;
+        }
+        package.eval_ok = true;
+    }
+    Ok(packages)
+}
+
+fn verify_locked_override(
+    nix: &dyn NixToolchainPort,
+    context: &LockedPackages<'_>,
+    installable: &str,
+    source: &OverrideSource,
+    label: &str,
+) -> Result<(), NixFailure> {
+    match source {
+        OverrideSource::Input { input } => {
+            context.flake_lock.root_input_locked(input).map_err(|error| {
+                NixFailure::validation(
+                    "resolve locked override input",
+                    format!("{label} selects input '{input}': {error}. Run nfu update to prepare the lock pair"),
+                )
+            })?;
+            nix.eval_raw(context.cwd, &format!("{installable}.drvPath"))
+                .map_err(|error| {
+                    error.with_context(&format!("cannot verify {label} from input '{input}'"))
+                })?;
+        }
+        OverrideSource::LastKnownGood { locked, .. } | OverrideSource::Release { locked } => {
+            if let Some(expected) = locked.rev() {
+                let marker = format!("{installable}.passthru.nfuRevision");
+                let cause = format!(
+                    "cannot verify {label} at {expected}; check that the target applies nfu.lib.mkOverlay"
+                );
+                let actual = nix
+                    .eval_raw(context.cwd, &marker)
+                    .map_err(|error| error.with_context(&cause))?;
+                if actual != expected {
+                    return Err(NixFailure::validation(
+                        "verify locked package revision",
+                        cause,
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+fn realize_locked_binary(
+    nix: &dyn NixToolchainPort,
+    context: &LockedPackages<'_>,
+    index: usize,
+    installables: &[String],
+    entry: Option<&OverrideEntry>,
+    label: &str,
+) -> Result<(), NixFailure> {
+    let plan = nix
+        .dry_run_installables(context.cwd, installables)
+        .map_err(|error| {
+            error.with_context(&format!("could not check binary availability for {label}"))
+        })?;
+    let builds = if entry.is_some() {
+        plan.will_be_built.clone()
+    } else {
+        nix.filter_non_trivial_drvs(&plan.will_be_built)
+    };
+    if !builds.is_empty() {
+        let source = entry.map_or_else(|| "primary".into(), |entry| entry.source.display_label());
+        let reason = format!(
+            "binary required for {label} from {source}, but a cache miss requires local builds ({})",
+            drv_short_names(&builds, 4)
+        );
+        let mut error = NixFailure::validation("nix build --dry-run", reason);
+        error.stderr = plan.raw_stderr;
+        return Err(error);
+    }
+    if !plan.will_be_built.is_empty() {
+        let trivial_drvs = plan
+            .will_be_built
+            .iter()
+            .map(|drv| format!("{drv}^*"))
+            .collect::<Vec<_>>();
+        nix.realize_packages(
+            context.cwd,
+            &trivial_drvs,
+            &context.temporary_roots.join(format!("trivial-{index}")),
+            false,
+            context.verbose,
+        )
+        .map_err(|error| {
+            error.with_context(&format!(
+                "trivial derivation realization failed for {label}"
+            ))
+        })?;
+    }
+    // Realizing opaque store paths guarantees that missing substitutes
+    // cannot trigger a derivation build. Older Nix versions omit this data;
+    // the adapter disables builders and fallback for their installables.
+    let binaries = plan.output_paths.as_deref().unwrap_or(installables);
+    nix.realize_packages(
+        context.cwd,
+        binaries,
+        &context.temporary_roots.join(format!("package-{index}")),
+        true,
+        context.verbose,
+    )
+    .map_err(|error| error.with_context(&format!("substitute-only realization failed for {label}")))
 }
 
 fn drv_short_names(drvs: &[String], max_items: usize) -> String {

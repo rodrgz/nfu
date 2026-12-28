@@ -5,7 +5,10 @@ use crate::history::HistoryReadPort;
 use crate::lockfile::{
     FlakeLock, NfuLock, OverrideEntry, OverrideReason, OverrideSource, RemovalEvidence,
 };
-use crate::policy::{EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig};
+use crate::policy::{
+    EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, RepoConfig, TargetConfig,
+    TargetType,
+};
 use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::check_interrupted;
 
@@ -23,6 +26,7 @@ pub(crate) struct CandidateEvalResult {
     pub(crate) verified_primary_packages: BTreeSet<String>,
     pub(crate) selected_overrides: BTreeMap<String, OverrideEntry>,
     pub(crate) planned_local_builds: Vec<String>,
+    pub(crate) notes: Vec<String>,
 }
 
 impl CandidateEvalResult {
@@ -30,6 +34,7 @@ impl CandidateEvalResult {
         if self.policy.fallback.enable {
             RemovalEvidence::Evaluated {
                 verified_primary_packages: &self.verified_primary_packages,
+                planned_local_builds: &self.planned_local_builds,
             }
         } else {
             RemovalEvidence::FallbackDisabled
@@ -50,7 +55,6 @@ pub(crate) struct EvaluationContext<'a> {
     pub(crate) write_lock: &'a dyn Fn(&NfuLock) -> Result<(), EvalDiag>,
     pub(crate) discover_baseline:
         &'a dyn Fn(&EffectivePolicy) -> Result<Vec<ManagedPackage>, EvalDiag>,
-    pub(crate) dry_run_only: bool,
     pub(crate) verbose: bool,
 }
 
@@ -63,6 +67,14 @@ struct BatchDryRunSummary {
 struct ProbeCache {
     evaluated: HashMap<String, Result<String, NixFailure>>,
     plans: HashMap<String, Result<DryRunPlan, NixFailure>>,
+}
+
+#[derive(Default)]
+struct PackageSelections {
+    verified_primary: BTreeSet<String>,
+    overrides: BTreeMap<String, OverrideEntry>,
+    planned_local_builds: Vec<String>,
+    notes: Vec<String>,
 }
 
 pub(crate) fn evaluate_candidate_in_worktree(
@@ -80,6 +92,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
             verified_primary_packages: BTreeSet::new(),
             selected_overrides: BTreeMap::new(),
             planned_local_builds: Vec::new(),
+            notes: Vec::new(),
         });
     }
 
@@ -91,6 +104,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
             verified_primary_packages: BTreeSet::new(),
             selected_overrides: BTreeMap::new(),
             planned_local_builds: Vec::new(),
+            notes: Vec::new(),
         });
     }
 
@@ -98,16 +112,10 @@ pub(crate) fn evaluate_candidate_in_worktree(
     let candidate_primary_rev = context
         .candidate_flake_lock
         .root_input_rev(&policy.inputs.primary);
-    let mut verified_primary_packages: BTreeSet<String> = BTreeSet::new();
-    let mut selected_overrides: BTreeMap<String, OverrideEntry> = BTreeMap::new();
-    let mut planned_local_builds: Vec<String> = Vec::new();
+    let mut selections = PackageSelections::default();
     let probe = ProbeContext {
         nix: context.nix,
         wt_path: context.worktree,
-        policy: &policy,
-        dry_run_only: context.dry_run_only,
-        verbose: context.verbose,
-        observer: context.observer,
     };
 
     let resolver = PackageResolver {
@@ -122,23 +130,17 @@ pub(crate) fn evaluate_candidate_in_worktree(
 
     for pkg in &packages {
         check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Interrupted))?;
-        resolver.resolve_package(
-            pkg,
-            &mut verified_primary_packages,
-            &mut selected_overrides,
-            &mut planned_local_builds,
-        )?;
+        resolver.resolve_package(pkg, &mut selections)?;
     }
 
-    // Write final minimal overrides into the worktree nfu.lock before Step 4 full validation.
     worktree_lock.set_overrides_for_target(
         &context.target.name,
         context.config.is_multi_target(),
-        selected_overrides.clone(),
+        selections.overrides.clone(),
     );
     (context.write_lock)(&worktree_lock)?;
 
-    verify_combined_lock_and_versions(context, &mut packages, &selected_overrides)?;
+    verify_combined_lock_and_versions(context, &mut packages, &selections.overrides)?;
 
     if context.verbose && steps.iter().any(|s| matches!(s, FallbackStep::Cache(_))) {
         context
@@ -148,9 +150,10 @@ pub(crate) fn evaluate_candidate_in_worktree(
     Ok(CandidateEvalResult {
         policy,
         packages,
-        verified_primary_packages,
-        selected_overrides,
-        planned_local_builds,
+        verified_primary_packages: selections.verified_primary,
+        selected_overrides: selections.overrides,
+        planned_local_builds: selections.planned_local_builds,
+        notes: selections.notes,
     })
 }
 
@@ -193,10 +196,15 @@ fn prepare_candidate_policy(
         )
     })?;
 
-    context
-        .candidate_flake_lock
-        .root_input_locked(&policy.inputs.primary)
-        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
+    let manages_packages = context.target.target_type != TargetType::FlakeAttr
+        || policy.packages.mode != PackageMode::Explicit
+        || !policy.packages.include.is_empty();
+    if manages_packages {
+        context
+            .candidate_flake_lock
+            .root_input_locked(&policy.inputs.primary)
+            .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
+    }
 
     Ok(policy)
 }
@@ -372,9 +380,7 @@ impl PackageResolver<'_> {
     fn resolve_package(
         &self,
         pkg: &ManagedPackage,
-        verified_primary_packages: &mut BTreeSet<String>,
-        selected_overrides: &mut BTreeMap<String, OverrideEntry>,
-        planned_local_builds: &mut Vec<String>,
+        selections: &mut PackageSelections,
     ) -> Result<(), EvalDiag> {
         let context = self.context;
         let policy = self.policy;
@@ -388,14 +394,13 @@ impl PackageResolver<'_> {
             !pkg.eval_ok || batch.batch_failed_eval || batch.has_non_trivial_builds;
 
         if !primary_needs_probe {
-            // Fast path: 0 local builds in batched dry-run -> approved on primary!
             if context.verbose {
                 context.observer.emit(RunEvent::Verbose(&format!(
                     "[{}] {} available on primary (batch)",
                     context.target.name, pkg.attr
                 )));
             }
-            verified_primary_packages.insert(pkg.attr.clone());
+            selections.verified_primary.insert(pkg.attr.clone());
             return Ok(());
         }
 
@@ -423,14 +428,7 @@ impl PackageResolver<'_> {
 
         let (primary_reason, primary_detail, failure_log) = match primary_outcome {
             outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
-                record_selected_package(
-                    &pkg.attr,
-                    &outcome,
-                    None,
-                    verified_primary_packages,
-                    selected_overrides,
-                    planned_local_builds,
-                );
+                selections.record(&pkg.attr, &outcome, None);
                 return Ok(());
             }
             ProbeOutcome::Failed {
@@ -452,13 +450,10 @@ impl PackageResolver<'_> {
             primary_reason,
             primary_detail,
             failure_log,
-            verified_primary_packages,
-            selected_overrides,
-            planned_local_builds,
+            selections,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn probe_fallback_steps(
         &self,
         pkg: &ManagedPackage,
@@ -466,9 +461,7 @@ impl PackageResolver<'_> {
         primary_reason: OverrideReason,
         primary_detail: String,
         mut failure_log: String,
-        verified_primary_packages: &mut BTreeSet<String>,
-        selected_overrides: &mut BTreeMap<String, OverrideEntry>,
-        planned_local_builds: &mut Vec<String>,
+        selections: &mut PackageSelections,
     ) -> Result<(), EvalDiag> {
         let context = self.context;
         let mut details = vec![primary_detail];
@@ -486,17 +479,14 @@ impl PackageResolver<'_> {
                 1
             };
             for index in 0..attempts {
-                if matches!(step, FallbackStep::Build)
-                    && matches!(primary_reason, OverrideReason::BuildFailure)
-                {
-                    // The package exception already attempted this build.
-                    break;
-                }
                 let (source, label) =
                     match candidate_for_step(context, self.policy, pkg, step, index)? {
                         Candidate::Skip(message) => {
                             if context.verbose {
                                 context.observer.emit(RunEvent::Verbose(&message));
+                            }
+                            if matches!(step, FallbackStep::Secondary) {
+                                selections.notes.push(format!("{}: {message}", pkg.attr));
                             }
                             details.push(message);
                             break;
@@ -522,14 +512,7 @@ impl PackageResolver<'_> {
                                 pkg.attr
                             )));
                         }
-                        record_selected_package(
-                            &pkg.attr,
-                            &outcome,
-                            probe_entry,
-                            verified_primary_packages,
-                            selected_overrides,
-                            planned_local_builds,
-                        );
+                        selections.record(&pkg.attr, &outcome, probe_entry);
                         return Ok(());
                     }
                     ProbeOutcome::Failed { detail, log, .. } => {
@@ -538,6 +521,9 @@ impl PackageResolver<'_> {
                                 "  -> '{}' failed on {label}: {detail}",
                                 pkg.attr
                             )));
+                        }
+                        if matches!(step, FallbackStep::Secondary) {
+                            selections.notes.push(format!("{}: {detail}", pkg.attr));
                         }
                         details.push(detail);
                         failure_log.push_str(&log);
@@ -697,27 +683,24 @@ fn verify_combined_lock_and_versions(
     Ok(())
 }
 
-fn record_selected_package(
-    pkg_attr: &str,
-    outcome: &ProbeOutcome,
-    override_entry: Option<OverrideEntry>,
-    verified_primary_packages: &mut BTreeSet<String>,
-    selected_overrides: &mut BTreeMap<String, OverrideEntry>,
-    planned_local_builds: &mut Vec<String>,
-) {
-    if matches!(outcome, ProbeOutcome::PlannedLocalBuild)
-        && !planned_local_builds
-            .iter()
-            .any(|attr| attr.as_str() == pkg_attr)
-    {
-        planned_local_builds.push(pkg_attr.to_string());
-    }
-    match override_entry {
-        Some(entry) => {
-            selected_overrides.insert(pkg_attr.to_string(), entry);
-        }
-        None => {
-            verified_primary_packages.insert(pkg_attr.to_string());
+impl PackageSelections {
+    fn record(
+        &mut self,
+        attr: &str,
+        outcome: &ProbeOutcome,
+        override_entry: Option<OverrideEntry>,
+    ) {
+        match (override_entry, outcome) {
+            (Some(entry), _) => {
+                self.overrides.insert(attr.to_string(), entry);
+            }
+            (None, ProbeOutcome::Passed) => {
+                self.verified_primary.insert(attr.to_string());
+            }
+            (None, ProbeOutcome::PlannedLocalBuild) => {
+                self.planned_local_builds.push(attr.to_string());
+            }
+            (None, ProbeOutcome::Failed { .. }) => unreachable!("recording a failed probe"),
         }
     }
 }

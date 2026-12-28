@@ -438,7 +438,7 @@ mod tests {
                 "original":{"type":"github","owner":"NixOS","repo":"nixpkgs","ref":"nixos-25.11-small"},
                 "locked":{"type":"github","owner":"nixos","repo":"nixpkgs","rev":"a".repeat(40),"narHash":"sha256-xxx"}
             }
-        }});
+        },"root":"root","version":7});
         let lock = data.to_string().parse().unwrap();
         let channel = Channel::resolve(&lock, "nixos-unstable").unwrap();
         assert_eq!(channel.prefix, "nixos/25.11-small/");

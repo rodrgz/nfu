@@ -1,91 +1,94 @@
-use crate::lockfile::diff_transitions_with_evidence;
+use serde::{Deserialize, Serialize};
 
-use super::promote::{CandidateLockPairInput, plan_candidate_lock_pair};
-use super::workspace::{GitWorkspacePort, WorktreeHandle};
-use super::{
-    Candidate, PlanOptions, Result, RunAction, RunReport, TransactionDeps,
-    append_empty_packages_warning, compute_input_diffs, validate_update_inputs,
-};
+use crate::lockfile::{FlakeLock, NfuLock};
 
-impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
-    pub(crate) fn plan(&self, opts: &PlanOptions) -> Result<RunReport> {
-        let repo = self.repo;
-        let _run_lock = repo.acquire_run_lock()?;
-        let config = self.load_config()?;
-        let target = config.select_target(opts.target.as_deref())?;
-        validate_update_inputs(&opts.inputs)?;
+use super::{RunAction, RunPhase, RunReport};
 
-        self.ensure_flake_lock_present()?;
-        let base_head = repo.head_sha()?;
-        let current_flake = self.read_required(&repo.root().join("flake.lock"))?;
-        let old_flake_lock = self.load_flake_lock(&repo.root().join("flake.lock"))?;
-        let current_nfu_bytes = repo.read_file(&repo.root().join(&config.lock_file))?;
-        let old_nfu_lock = self.load_nfu_lock(&repo.root().join(&config.lock_file))?;
-        let old_overrides = old_nfu_lock.effective_overrides(&target.name);
+const VERSION: u32 = 1;
 
-        let wt = self.prepare_working_tree_worktree(&base_head, &config.lock_file, opts.verbose)?;
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PreviewFingerprint {
+    pub(super) head: String,
+    pub(super) flake_lock: Option<String>,
+    pub(super) override_lock: Option<String>,
+    pub(super) source: String,
+    pub(super) configuration: String,
+    pub(super) target: String,
+    pub(super) inputs: Vec<String>,
+    pub(super) locked: bool,
+    pub(super) history: Option<String>,
+    pub(super) nix_settings: String,
+}
 
-        self.report_progress("Updating flake inputs in isolated worktree...");
-        self.nix
-            .flake_update(wt.path(), &opts.inputs)
-            .map_err(|e| self.map_nix_failure("plan", &target.name, "flake update failed", &e))?;
+impl PreviewFingerprint {
+    pub(super) fn changed_categories(&self, current: &Self) -> Vec<&'static str> {
+        [
+            (self.head != current.head, "HEAD"),
+            (self.flake_lock != current.flake_lock, "flake.lock"),
+            (self.override_lock != current.override_lock, "override lock"),
+            (self.source != current.source, "tracked source"),
+            (self.configuration != current.configuration, "configuration"),
+            (self.target != current.target, "target"),
+            (self.inputs != current.inputs, "input selection"),
+            (self.locked != current.locked, "refresh mode"),
+            (self.history != current.history, "history"),
+            (self.nix_settings != current.nix_settings, "Nix settings"),
+        ]
+        .into_iter()
+        .filter_map(|(changed, name)| changed.then_some(name))
+        .collect()
+    }
+}
 
-        let candidate_flake = self.read_required(&wt.path().join("flake.lock"))?;
-        let cand_flake_lock = self.load_flake_lock(&wt.path().join("flake.lock"))?;
-        let input_diffs = compute_input_diffs(&old_flake_lock, &cand_flake_lock);
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PreparedUpdate {
+    pub(super) flake_lock: String,
+    pub(super) nfu_lock: String,
+    pub(super) report: RunReport,
+}
 
-        let eval = self
-            .evaluate_candidate(
-                &wt,
-                &Candidate {
-                    config: &config,
-                    target,
-                    flake_lock: &cand_flake_lock,
-                    base_head: &base_head,
-                    dry_run_only: true,
-                    verbose: opts.verbose,
-                },
-            )
-            .map_err(|diag| self.map_eval_diag("plan", &target.name, &diag))?;
-        self.clear();
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct SavedPreview {
+    version: u32,
+    pub(super) fingerprint: PreviewFingerprint,
+    #[serde(flatten)]
+    pub(super) candidate: PreparedUpdate,
+}
 
-        let transitions = diff_transitions_with_evidence(
-            &old_overrides,
-            &eval.selected_overrides,
-            eval.removal_evidence(),
-        );
-        let pair_plan = plan_candidate_lock_pair(CandidateLockPairInput {
-            current_flake: &current_flake,
-            candidate_flake: &candidate_flake,
-            current_nfu_bytes: current_nfu_bytes.as_deref(),
-            old_nfu_lock: &old_nfu_lock,
-            old_overrides: &old_overrides,
-            selected_overrides: &eval.selected_overrides,
-            target_name: &target.name,
-            multi_target: config.is_multi_target(),
-        })?;
-        let flake_lock_changed = pair_plan.flake_lock_changed;
-        let nfu_lock_changed = pair_plan.nfu_lock_changed;
-
-        let mut notes = vec!["Dry-run plan only: no lockfiles were written.".to_string()];
-        if !eval.planned_local_builds.is_empty() {
-            notes.push(format!(
-                "Packages permitted to build locally (skipped during dry-run plan, verified during update): {}",
-                eval.planned_local_builds.join(", ")
-            ));
+impl SavedPreview {
+    pub(super) fn new(fingerprint: PreviewFingerprint, candidate: PreparedUpdate) -> Self {
+        Self {
+            version: VERSION,
+            fingerprint,
+            candidate,
         }
-        append_empty_packages_warning(&eval, &mut notes);
+    }
 
-        Ok(RunReport {
-            action: RunAction::Plan,
-            target: target.name.clone(),
-            input_diffs,
-            transitions,
-            active_overrides: eval.selected_overrides,
-            flake_lock_changed,
-            nfu_lock_changed,
-            promoted: false,
-            notes,
-        })
+    pub(super) fn parse(raw: &str) -> Option<Self> {
+        let preview: Self = serde_json::from_str(raw).ok()?;
+        let candidate = &preview.candidate;
+        if preview.version != VERSION
+            || candidate.report.action != RunAction::Update
+            || candidate.report.phase != RunPhase::Preview
+            || candidate.report.target != preview.fingerprint.target
+        {
+            return None;
+        }
+
+        candidate
+            .flake_lock
+            .parse::<FlakeLock>()
+            .ok()?
+            .validate_graph()
+            .ok()?;
+        candidate
+            .nfu_lock
+            .parse::<NfuLock>()
+            .ok()?
+            .validate_paths(&preview.fingerprint.target)
+            .ok()?;
+        Some(preview)
     }
 }

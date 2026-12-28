@@ -139,6 +139,27 @@ impl WorktreeHandle for WorktreeGuard {
         crate::shared::fs_atomic::check_path(&self.path, relative_path)?;
         Ok(())
     }
+
+    fn source_fingerprint(&self, lock_file: &str) -> Result<String, GitError> {
+        let ignore_override_lock = format!(":(exclude,literal){lock_file}");
+        let args = [
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "HEAD",
+            "--",
+            ".",
+            ":(exclude,literal)flake.lock",
+            &ignore_override_lock,
+        ];
+        let output = super::run_git(&self.path, &args)?;
+        if !output.status.success() {
+            return Err(super::command_failed(&args, &output));
+        }
+        Ok(blake3::hash(&output.stdout).to_hex().to_string())
+    }
 }
 
 impl Drop for WorktreeGuard {
