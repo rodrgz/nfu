@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -66,9 +66,110 @@ impl Default for NixCliAdapter {
     }
 }
 
+pub(crate) fn discovery_fingerprint() -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hash.update(b"\0");
+    hash.update(discovery::DISCOVERY_NIX.as_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
+fn strip_access_tokens_from_config_json(stdout: &[u8]) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(stdout) else {
+        return stdout.to_vec();
+    };
+    if let Some(map) = value.as_object_mut() {
+        map.remove("access-tokens");
+        map.remove("extra-access-tokens");
+        if let Ok(encoded) = serde_json::to_vec(&value) {
+            return encoded;
+        }
+    }
+    stdout.to_vec()
+}
+
+fn strip_access_tokens_from_nix_config(raw: &str) -> String {
+    raw.lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return true;
+            }
+            let key = trimmed.split(['=', ' ', '\t']).next().unwrap_or_default();
+            !matches!(key, "access-tokens" | "extra-access-tokens")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl NixCliAdapter {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    fn settings_fingerprint_with_options(
+        cwd: &Path,
+        strip_access_tokens: bool,
+    ) -> Result<String, NixFailure> {
+        let mut hash = blake3::Hasher::new();
+        let mut add = |bytes: &[u8]| {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        for args in [&["config", "show", "--json"][..], &["--version"][..]] {
+            let output = run_process(cwd, "nix", args, false)?;
+            if !output.status.success() {
+                return Err(NixFailure::validation(
+                    format_command("nix", args),
+                    "could not fingerprint Nix evaluation settings",
+                ));
+            }
+            // This can include access tokens and credentials. Only the digest
+            // leaves this adapter, even when the command fails.
+            if strip_access_tokens && args[0] == "config" {
+                add(&strip_access_tokens_from_config_json(&output.stdout));
+            } else {
+                add(&output.stdout);
+            }
+        }
+        for name in [
+            "NIX_CONFIG",
+            "NIX_PATH",
+            "NIX_REMOTE",
+            "NIX_USER_CONF_FILES",
+            "NIX_CONF_DIR",
+            "NIX_SSL_CERT_FILE",
+            "NIXPKGS_CONFIG",
+            "NIXPKGS_ALLOW_BROKEN",
+            "NIXPKGS_ALLOW_INSECURE",
+            "NIXPKGS_ALLOW_UNFREE",
+            "NIXPKGS_ALLOW_UNSUPPORTED_SYSTEM",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "PATH",
+        ] {
+            add(name.as_bytes());
+            if let Some(value) = env::var_os(name) {
+                add(b"present");
+                if strip_access_tokens && name == "NIX_CONFIG" {
+                    let stripped = strip_access_tokens_from_nix_config(&value.to_string_lossy());
+                    add(stripped.as_bytes());
+                } else {
+                    add(value.as_encoded_bytes());
+                }
+            } else {
+                add(b"absent");
+            }
+        }
+        let data_dir = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+        if let Some(contents) =
+            data_dir.and_then(|dir| fs::read(dir.join("nix/trusted-settings.json")).ok())
+        {
+            add(&contents);
+        }
+        Ok(hash.finalize().to_hex().to_string())
     }
 }
 
@@ -133,56 +234,11 @@ impl FlakeInspectorPort for NixCliAdapter {
     }
 
     fn settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure> {
-        let mut hash = blake3::Hasher::new();
-        let mut add = |bytes: &[u8]| {
-            hash.update(&(bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
-        };
-        for args in [&["config", "show", "--json"][..], &["--version"][..]] {
-            let output = run_process(cwd, "nix", args, false)?;
-            if !output.status.success() {
-                return Err(NixFailure::validation(
-                    format_command("nix", args),
-                    "could not fingerprint Nix evaluation settings",
-                ));
-            }
-            // This can include access tokens and credentials. Only the digest
-            // leaves this adapter, even when the command fails.
-            add(&output.stdout);
-        }
-        for name in [
-            "NIX_CONFIG",
-            "NIX_PATH",
-            "NIX_REMOTE",
-            "NIX_USER_CONF_FILES",
-            "NIX_CONF_DIR",
-            "NIX_SSL_CERT_FILE",
-            "NIXPKGS_CONFIG",
-            "NIXPKGS_ALLOW_BROKEN",
-            "NIXPKGS_ALLOW_INSECURE",
-            "NIXPKGS_ALLOW_UNFREE",
-            "NIXPKGS_ALLOW_UNSUPPORTED_SYSTEM",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "PATH",
-        ] {
-            add(name.as_bytes());
-            if let Some(value) = env::var_os(name) {
-                add(b"present");
-                add(value.as_encoded_bytes());
-            } else {
-                add(b"absent");
-            }
-        }
-        let data_dir = env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-        if let Some(contents) =
-            data_dir.and_then(|dir| fs::read(dir.join("nix/trusted-settings.json")).ok())
-        {
-            add(&contents);
-        }
-        Ok(hash.finalize().to_hex().to_string())
+        Self::settings_fingerprint_with_options(cwd, false)
+    }
+
+    fn update_settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure> {
+        Self::settings_fingerprint_with_options(cwd, true)
     }
 
     fn check_locked_inputs(&self, cwd: &Path) -> Result<(), NixFailure> {
@@ -366,6 +422,14 @@ impl BuildProbePort for NixCliAdapter {
             .filter(|path| !is_trivial_local_drv(path))
             .cloned()
             .collect()
+    }
+
+    fn affected_package_drvs(
+        &self,
+        package_drvs: &[String],
+        non_trivial_drvs: &[String],
+    ) -> HashSet<String> {
+        dry_run::affected_package_drvs(package_drvs, non_trivial_drvs)
     }
 }
 
@@ -678,5 +742,32 @@ error:
             Some("warning: 'bogus' does not match any input of this flake")
         );
         assert!(unmatched_flake_input_warning("warning: updating lock file\n").is_none());
+    }
+
+    #[test]
+    fn update_settings_stripping_removes_only_access_tokens() {
+        let json_a = br#"{"access-tokens":{"value":["github.com=tok1"]},"extra-access-tokens":{"value":[]},"substituters":{"value":["https://cache.nixos.org"]}}"#;
+        let json_b = br#"{"access-tokens":{"value":["github.com=tok2"]},"substituters":{"value":["https://cache.nixos.org"]}}"#;
+        let json_c = br#"{"access-tokens":{"value":["github.com=tok2"]},"substituters":{"value":["https://other.example"]}}"#;
+        assert_eq!(
+            strip_access_tokens_from_config_json(json_a),
+            strip_access_tokens_from_config_json(json_b)
+        );
+        assert_ne!(
+            strip_access_tokens_from_config_json(json_b),
+            strip_access_tokens_from_config_json(json_c)
+        );
+
+        let cfg_a = "access-tokens = github.com=tok1\nsubstituters = https://cache.nixos.org";
+        let cfg_b = "extra-access-tokens = github.com=tok2\nsubstituters = https://cache.nixos.org";
+        let cfg_c = "substituters = https://other.example";
+        assert_eq!(
+            strip_access_tokens_from_nix_config(cfg_a),
+            strip_access_tokens_from_nix_config(cfg_b)
+        );
+        assert_ne!(
+            strip_access_tokens_from_nix_config(cfg_b),
+            strip_access_tokens_from_nix_config(cfg_c)
+        );
     }
 }

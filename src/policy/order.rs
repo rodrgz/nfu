@@ -2,7 +2,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use super::{PolicyError, Result};
@@ -31,6 +31,19 @@ impl CacheUrl {
     #[must_use]
     pub(crate) fn redacted(&self) -> String {
         redacted_cache(&self.0)
+    }
+
+    pub(crate) fn has_sensitive_components(&self) -> bool {
+        self.0.contains(['@', '?', '#'])
+    }
+}
+
+impl Serialize for CacheUrl {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.0)
     }
 }
 
@@ -85,6 +98,45 @@ impl fmt::Display for FallbackStep {
             Self::Build => f.write_str("build"),
             Self::LastKnownGood => f.write_str("last_known_good"),
             Self::Secondary => f.write_str("secondary"),
+        }
+    }
+}
+
+impl Serialize for FallbackStep {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Primary => serializer.serialize_str("primary"),
+            Self::Build => serializer.serialize_str("build"),
+            Self::LastKnownGood => serializer.serialize_str("last_known_good"),
+            Self::Secondary => serializer.serialize_str("secondary"),
+            Self::Cache(url) => {
+                let value = format!("cache:{}", url.as_str());
+                serializer.serialize_str(&value)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FallbackStep {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "primary" => Ok(Self::Primary),
+            "build" => Ok(Self::Build),
+            "last_known_good" => Ok(Self::LastKnownGood),
+            "secondary" => Ok(Self::Secondary),
+            _ => match raw.strip_prefix("cache:").and_then(CacheUrl::parse) {
+                Some(url) => Ok(Self::Cache(url)),
+                None => Err(serde::de::Error::custom(
+                    "invalid fallback step in cached policy",
+                )),
+            },
         }
     }
 }

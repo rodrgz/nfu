@@ -3,6 +3,7 @@ mod probe;
 pub(crate) mod tests;
 mod waterfall;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -15,7 +16,8 @@ pub(crate) use probe::{
     LockedPackages, discover_packages, resolve_effective_policy, validate_locked_packages,
 };
 pub(crate) use waterfall::{
-    CandidateEvalResult, EvaluationContext, evaluate_candidate_in_worktree,
+    CandidateEvalResult, EvaluationContext, TargetedReprobeResult, evaluate_candidate_in_worktree,
+    reprobe_cached_overrides_in_worktree,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +99,7 @@ pub(crate) trait FlakeInspectorPort {
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure>;
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure>;
     fn settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure>;
+    fn update_settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure>;
     fn check_locked_inputs(&self, cwd: &Path) -> Result<(), NixFailure>;
 }
 
@@ -159,6 +162,11 @@ pub(crate) trait BuildProbePort {
     ) -> Result<Vec<String>, NixFailure>;
     fn flake_check(&self, cwd: &Path, stream_output: bool) -> Result<(), NixFailure>;
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String>;
+    fn affected_package_drvs(
+        &self,
+        package_drvs: &[String],
+        non_trivial_drvs: &[String],
+    ) -> HashSet<String>;
 }
 
 pub(crate) trait NixResolutionPort: PackageDiscoveryPort + BuildProbePort {}

@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::history::{
@@ -86,6 +86,10 @@ impl WorktreeHandle for MemoryWorktree {
     fn source_fingerprint(&self, _: &str) -> GitResult<String> {
         Ok("source".to_owned())
     }
+
+    fn tracked_tree_fingerprint(&self, _: &str) -> GitResult<String> {
+        Ok("tree".to_owned())
+    }
 }
 
 type GitResult<T> = std::result::Result<T, GitError>;
@@ -105,6 +109,10 @@ impl GitWorkspacePort for MemoryWorkspace {
 
     fn preview_path(&self) -> PathBuf {
         PathBuf::from("/git/nfu/preview.json")
+    }
+
+    fn update_cache_path(&self) -> PathBuf {
+        PathBuf::from("/git/nfu/last-update.json")
     }
 
     fn read_file(&self, path: &Path) -> GitResult<Option<String>> {
@@ -446,6 +454,10 @@ impl FlakeInspectorPort for MockNix<'_> {
     fn settings_fingerprint(&self, _: &Path) -> NixResult<String> {
         Ok("nix settings".to_owned())
     }
+
+    fn update_settings_fingerprint(&self, _: &Path) -> NixResult<String> {
+        Ok("nix settings".to_owned())
+    }
 }
 
 impl PackageDiscoveryPort for MockNix<'_> {
@@ -554,6 +566,10 @@ impl BuildProbePort for MockNix<'_> {
 
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String> {
         drvs.to_vec()
+    }
+
+    fn affected_package_drvs(&self, package_drvs: &[String], _: &[String]) -> HashSet<String> {
+        package_drvs.iter().cloned().collect()
     }
 }
 

@@ -7,7 +7,8 @@ use super::effective_policy::EffectivePolicy;
 use super::target::{TargetConfig, TargetType};
 use super::{FallbackStep, PolicyError, Result};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct InputsConfig {
     pub(crate) primary: String,
     pub(crate) secondary: Option<String>,
@@ -22,7 +23,8 @@ impl Default for InputsConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct FallbackConfig {
     pub(crate) enable: bool,
     pub(crate) order: Option<Vec<FallbackStep>>,
@@ -65,7 +67,7 @@ pub(crate) enum PackageMode {
     Auto,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PackagePolicyOverride {
     #[serde(default, alias = "allowLocalBuild")]
@@ -74,7 +76,8 @@ pub(crate) struct PackagePolicyOverride {
     pub(crate) check_attr: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PackagesConfig {
     pub(crate) mode: PackageMode,
     pub(crate) include: Vec<String>,

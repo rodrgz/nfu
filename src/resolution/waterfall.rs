@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::history::HistoryReadPort;
@@ -27,6 +27,11 @@ pub(crate) struct CandidateEvalResult {
     pub(crate) selected_overrides: BTreeMap<String, OverrideEntry>,
     pub(crate) planned_local_builds: Vec<String>,
     pub(crate) notes: Vec<String>,
+}
+
+pub(crate) struct TargetedReprobeResult {
+    pub(crate) eval: CandidateEvalResult,
+    pub(crate) selections_changed: bool,
 }
 
 impl CandidateEvalResult {
@@ -59,8 +64,8 @@ pub(crate) struct EvaluationContext<'a> {
 }
 
 struct BatchDryRunSummary {
-    batch_failed_eval: bool,
-    has_non_trivial_builds: bool,
+    probe_all: bool,
+    affected_drvs: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -75,6 +80,7 @@ struct PackageSelections {
     overrides: BTreeMap<String, OverrideEntry>,
     planned_local_builds: Vec<String>,
     notes: Vec<String>,
+    fallback_probed: bool,
 }
 
 pub(crate) fn evaluate_candidate_in_worktree(
@@ -157,6 +163,109 @@ pub(crate) fn evaluate_candidate_in_worktree(
     })
 }
 
+pub(crate) fn reprobe_cached_overrides_in_worktree(
+    context: &EvaluationContext<'_>,
+    policy: &EffectivePolicy,
+    cached_packages: &[ManagedPackage],
+    cached_overrides: &BTreeMap<String, OverrideEntry>,
+    cached_planned_local_builds: &[String],
+) -> Result<TargetedReprobeResult, EvalDiag> {
+    verify_primary_input_locked(context, policy)?;
+
+    let mut worktree_lock = context.worktree_lock.clone();
+    let mut packages = cached_packages.to_vec();
+    let steps = policy.fallback_steps();
+    let probe_targets: BTreeSet<&str> = cached_overrides
+        .keys()
+        .map(String::as_str)
+        .chain(cached_planned_local_builds.iter().map(String::as_str))
+        .collect();
+
+    if context.verbose {
+        let skipped = packages.len().saturating_sub(probe_targets.len());
+        context.observer.emit(RunEvent::Verbose(&format!(
+            "[{}] fast-path: re-probing {} active/pending package(s) (skipping {skipped} unchanged primary package(s))",
+            context.target.name,
+            probe_targets.len()
+        )));
+    }
+
+    let mut selections = PackageSelections::default();
+    for pkg in &packages {
+        if !probe_targets.contains(pkg.attr.as_str()) {
+            selections.verified_primary.insert(pkg.attr.clone());
+        }
+    }
+
+    let batch = BatchDryRunSummary {
+        probe_all: true,
+        affected_drvs: HashSet::new(),
+    };
+    let candidate_primary_rev = context
+        .candidate_flake_lock
+        .root_input_rev(&policy.inputs.primary);
+    let probe = ProbeContext {
+        nix: context.nix,
+        wt_path: context.worktree,
+    };
+    let resolver = PackageResolver {
+        context,
+        worktree_lock: &worktree_lock,
+        policy,
+        steps: &steps,
+        batch: &batch,
+        probe: &probe,
+        candidate_primary_rev: candidate_primary_rev.as_deref(),
+    };
+
+    for pkg in &packages {
+        if !probe_targets.contains(pkg.attr.as_str()) {
+            continue;
+        }
+        check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Interrupted))?;
+        resolver.resolve_package_with_reuse(
+            pkg,
+            cached_overrides.get(&pkg.attr),
+            &mut selections,
+        )?;
+    }
+
+    let selections_changed =
+        !NfuLock::semantic_overrides_eq(cached_overrides, &selections.overrides)
+            || selections.planned_local_builds != cached_planned_local_builds;
+
+    if selections_changed {
+        worktree_lock.set_overrides_for_target(
+            &context.target.name,
+            context.config.is_multi_target(),
+            selections.overrides.clone(),
+        );
+        (context.write_lock)(&worktree_lock)?;
+        verify_combined_lock_and_versions(context, &mut packages, &selections.overrides)?;
+    }
+
+    if context.verbose
+        && selections.fallback_probed
+        && steps.iter().any(|s| matches!(s, FallbackStep::Cache(_)))
+    {
+        context
+            .observer
+            .emit(RunEvent::Verbose(&context.releases.metrics()));
+    }
+
+    Ok(TargetedReprobeResult {
+        eval: CandidateEvalResult {
+            policy: policy.clone(),
+            packages,
+            verified_primary_packages: selections.verified_primary,
+            selected_overrides: selections.overrides,
+            planned_local_builds: selections.planned_local_builds,
+            notes: selections.notes,
+        },
+        selections_changed,
+    })
+}
+
 fn prepare_candidate_policy(
     context: &EvaluationContext<'_>,
     worktree_lock: &mut NfuLock,
@@ -196,6 +305,15 @@ fn prepare_candidate_policy(
         )
     })?;
 
+    verify_primary_input_locked(context, &policy)?;
+
+    Ok(policy)
+}
+
+fn verify_primary_input_locked(
+    context: &EvaluationContext<'_>,
+    policy: &EffectivePolicy,
+) -> Result<(), EvalDiag> {
     let manages_packages = context.target.target_type != TargetType::FlakeAttr
         || policy.packages.mode != PackageMode::Explicit
         || !policy.packages.include.is_empty();
@@ -205,8 +323,7 @@ fn prepare_candidate_policy(
             .root_input_locked(&policy.inputs.primary)
             .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
     }
-
-    Ok(policy)
+    Ok(())
 }
 
 fn log_policy_overview(
@@ -348,11 +465,51 @@ fn run_batch_primary_dry_run(
             batch_plan.will_be_fetched.len()
         )));
     }
-    let has_non_trivial_builds = !non_trivial_batch.is_empty();
+
+    if batch_failed_eval {
+        return Ok(BatchDryRunSummary {
+            probe_all: true,
+            affected_drvs: HashSet::new(),
+        });
+    }
+    if non_trivial_batch.is_empty() {
+        return Ok(BatchDryRunSummary {
+            probe_all: false,
+            affected_drvs: HashSet::new(),
+        });
+    }
+
+    let package_drvs: Vec<String> = packages
+        .iter()
+        .filter(|pkg| pkg.eval_ok)
+        .map(|pkg| pkg.drv_path.clone())
+        .collect();
+    let affected_drvs = context
+        .nix
+        .affected_package_drvs(&package_drvs, &non_trivial_batch);
+    // Fail-safe: a non-empty non-trivial build list must never be silently skipped.
+    if affected_drvs.is_empty() {
+        return Ok(BatchDryRunSummary {
+            probe_all: true,
+            affected_drvs,
+        });
+    }
+    if context.verbose {
+        let isolated = packages
+            .iter()
+            .filter(|pkg| {
+                pkg.eval_ok && (pkg.drv_path.is_empty() || affected_drvs.contains(&pkg.drv_path))
+            })
+            .count();
+        context.observer.emit(RunEvent::Verbose(&format!(
+            "batch dry-run isolated {isolated} of {} package(s) needing individual probe",
+            packages.len()
+        )));
+    }
 
     Ok(BatchDryRunSummary {
-        batch_failed_eval,
-        has_non_trivial_builds,
+        probe_all: false,
+        affected_drvs,
     })
 }
 
@@ -382,6 +539,15 @@ impl PackageResolver<'_> {
         pkg: &ManagedPackage,
         selections: &mut PackageSelections,
     ) -> Result<(), EvalDiag> {
+        self.resolve_package_with_reuse(pkg, None, selections)
+    }
+
+    fn resolve_package_with_reuse(
+        &self,
+        pkg: &ManagedPackage,
+        reuse_if_unchanged: Option<&OverrideEntry>,
+        selections: &mut PackageSelections,
+    ) -> Result<(), EvalDiag> {
         let context = self.context;
         let policy = self.policy;
         let batch = self.batch;
@@ -390,8 +556,10 @@ impl PackageResolver<'_> {
             .pkg_installable(&pkg.check_attr)
             .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
 
-        let primary_needs_probe =
-            !pkg.eval_ok || batch.batch_failed_eval || batch.has_non_trivial_builds;
+        let primary_needs_probe = !pkg.eval_ok
+            || batch.probe_all
+            || (!batch.affected_drvs.is_empty()
+                && (pkg.drv_path.is_empty() || batch.affected_drvs.contains(&pkg.drv_path)));
 
         if !primary_needs_probe {
             if context.verbose {
@@ -450,10 +618,12 @@ impl PackageResolver<'_> {
             primary_reason,
             primary_detail,
             failure_log,
+            reuse_if_unchanged,
             selections,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn probe_fallback_steps(
         &self,
         pkg: &ManagedPackage,
@@ -461,9 +631,11 @@ impl PackageResolver<'_> {
         primary_reason: OverrideReason,
         primary_detail: String,
         mut failure_log: String,
+        reuse_if_unchanged: Option<&OverrideEntry>,
         selections: &mut PackageSelections,
     ) -> Result<(), EvalDiag> {
         let context = self.context;
+        selections.fallback_probed = true;
         let mut details = vec![primary_detail];
         if context.verbose && !self.steps.contains(&FallbackStep::Secondary) {
             context
@@ -499,6 +671,19 @@ impl PackageResolver<'_> {
                     detail: details.join("; "),
                     candidate_nixpkgs_rev: self.candidate_primary_rev.map(str::to_owned),
                 });
+                if let (Some(previous), Some(candidate)) =
+                    (reuse_if_unchanged, probe_entry.as_ref())
+                    && previous.source == candidate.source
+                {
+                    if context.verbose {
+                        context.observer.emit(RunEvent::Verbose(&format!(
+                            "  -> '{}' kept unchanged via {label} (reused)",
+                            pkg.attr
+                        )));
+                    }
+                    selections.record(&pkg.attr, &ProbeOutcome::Passed, Some(candidate.clone()));
+                    return Ok(());
+                }
                 self.write_probe_override(
                     probe_entry.clone().map(|entry| (pkg.attr.clone(), entry)),
                 )?;

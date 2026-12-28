@@ -20,8 +20,8 @@ use crate::lockfile::{FlakeLock, LockfileError, NfuLock, OverrideEntry, Override
 use crate::policy::{PackageMode, PolicyError, RepoConfig, TargetConfig, TargetType};
 use crate::resolution::{
     CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, NixFailure, NixFailureKind,
-    NixToolchainPort, ReleaseArchivePort, discover_packages, evaluate_candidate_in_worktree,
-    resolve_effective_policy,
+    NixToolchainPort, ReleaseArchivePort, TargetedReprobeResult, discover_packages,
+    evaluate_candidate_in_worktree, reprobe_cached_overrides_in_worktree, resolve_effective_policy,
 };
 use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::time::now_utc_iso8601;
@@ -427,18 +427,70 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         worktree: &G::Worktree,
         candidate: &Candidate<'_>,
     ) -> std::result::Result<CandidateEvalResult, EvalDiag> {
+        self.with_evaluation_context(worktree, candidate, |context| {
+            evaluate_candidate_in_worktree(context)
+        })
+    }
+
+    fn reprobe_cached_overrides(
+        &self,
+        worktree: &G::Worktree,
+        candidate: &Candidate<'_>,
+        policy: &crate::policy::EffectivePolicy,
+        packages: &[crate::policy::ManagedPackage],
+        active_overrides: &BTreeMap<String, OverrideEntry>,
+        planned_local_builds: &[String],
+    ) -> std::result::Result<TargetedReprobeResult, EvalDiag> {
+        self.with_evaluation_context(worktree, candidate, |context| {
+            reprobe_cached_overrides_in_worktree(
+                context,
+                policy,
+                packages,
+                active_overrides,
+                planned_local_builds,
+            )
+        })
+    }
+
+    fn with_evaluation_context<T>(
+        &self,
+        worktree: &G::Worktree,
+        candidate: &Candidate<'_>,
+        run: impl FnOnce(&EvaluationContext<'_>) -> std::result::Result<T, EvalDiag>,
+    ) -> std::result::Result<T, EvalDiag> {
         workspace::check_worktree_lock_paths(worktree, &candidate.config.lock_file)
             .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
         let worktree_lock_path = worktree.path().join(&candidate.config.lock_file);
-        let worktree_lock = self
-            .load_nfu_lock(&worktree_lock_path)
-            .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
+        let initial_raw = self.repo.read_file(&worktree_lock_path).map_err(|err| {
+            let kind = if err.is_interrupted() {
+                EvalFailureKind::Interrupted
+            } else {
+                EvalFailureKind::Other
+            };
+            EvalDiag::from_error(err, kind)
+        })?;
+        let worktree_lock = match initial_raw.as_deref() {
+            Some(raw) => raw.parse::<NfuLock>().map_err(|source| {
+                EvalDiag::from_error(
+                    TransactionError::LockfileFile {
+                        path: worktree_lock_path.clone(),
+                        source,
+                    },
+                    EvalFailureKind::Other,
+                )
+            })?,
+            None => NfuLock::empty(),
+        };
+        let last_written = std::cell::RefCell::new(initial_raw);
         let write_lock = |lock: &NfuLock| {
             lock.validate_paths(&candidate.target.name)
                 .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
             let serialized = lock
                 .to_pretty_string()
                 .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
+            if last_written.borrow().as_deref() == Some(serialized.as_str()) {
+                return Ok(());
+            }
             workspace::check_worktree_lock_paths(worktree, &candidate.config.lock_file)
                 .and_then(|()| self.repo.write_file(&worktree_lock_path, &serialized))
                 .and_then(|()| worktree.ensure_tracked_in_worktree(&candidate.config.lock_file))
@@ -449,7 +501,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                         EvalFailureKind::Other
                     };
                     EvalDiag::from_error(err, kind)
-                })
+                })?;
+            *last_written.borrow_mut() = Some(serialized);
+            Ok(())
         };
         let discover_baseline = |policy: &crate::policy::EffectivePolicy| {
             let baseline = self
@@ -484,7 +538,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             discover_packages(self.nix, baseline.path(), candidate.target, &base_policy)
                 .map_err(|err| baseline_discovery_error(&err))
         };
-        evaluate_candidate_in_worktree(&EvaluationContext {
+        run(&EvaluationContext {
             nix: self.nix,
             releases: self.releases,
             history: self.history,

@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::history::{
     ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
@@ -25,6 +25,7 @@ pub(crate) struct TestNix {
     allow_local_build: bool,
     remote: RefCell<VecDeque<bool>>,
     raw_responses: RefCell<BTreeMap<String, VecDeque<Result<String, NixFailure>>>>,
+    affected_drvs: Option<HashSet<String>>,
 }
 
 impl FlakeInspectorPort for TestNix {
@@ -41,6 +42,10 @@ impl FlakeInspectorPort for TestNix {
     }
 
     fn settings_fingerprint(&self, _: &Path) -> Result<String, NixFailure> {
+        unreachable!()
+    }
+
+    fn update_settings_fingerprint(&self, _: &Path) -> Result<String, NixFailure> {
         unreachable!()
     }
 
@@ -175,6 +180,13 @@ impl BuildProbePort for TestNix {
 
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String> {
         drvs.to_vec()
+    }
+
+    fn affected_package_drvs(&self, package_drvs: &[String], _: &[String]) -> HashSet<String> {
+        match &self.affected_drvs {
+            Some(set) => set.clone(),
+            None => package_drvs.iter().cloned().collect(),
+        }
     }
 }
 
@@ -1227,4 +1239,228 @@ attr = "nixosConfigurations.lambda"
     .unwrap();
     let cleared_pkgs = discover_packages(&nix, Path::new("/wt"), target, &cleared_policy).unwrap();
     assert!(cleared_pkgs.is_empty());
+}
+
+#[test]
+fn batch_drv_isolation_probes_only_affected_package() {
+    let hello = named_package("hello", false);
+    let git = named_package("git", false);
+    let qutebrowser = named_package("qutebrowser", false);
+    let affected = HashSet::from([qutebrowser.drv_path.clone()]);
+    let nix = TestNix {
+        packages: Some(vec![hello, git, qutebrowser]),
+        affected_drvs: Some(affected),
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let result = evaluate(&nix, &history, &mut Vec::new()).unwrap();
+    assert_eq!(nix.dry_run_calls.get(), 3);
+    assert!(result.verified_primary_packages.contains("hello"));
+    assert!(result.verified_primary_packages.contains("git"));
+    assert_eq!(result.selected_overrides.len(), 1);
+    assert!(result.selected_overrides.contains_key("qutebrowser"));
+}
+
+#[test]
+fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
+    use crate::lockfile::OverrideEntry;
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
+        Primary,
+        Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
+        LastKnownGood,
+    ]);
+    let target = cfg.select_target(None).unwrap().clone();
+    let policy = cfg.fallback_policy();
+    let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
+    let packages = vec![
+        named_package("hello", false),
+        named_package("qutebrowser", false),
+    ];
+
+    // Seed an initial override on qutebrowser at release-2 (2/10).
+    let init_releases = TestReleaseArchive {
+        entries: vec![Ok(locked_rev("release-1")), Ok(locked_rev("release-2"))],
+        ..Default::default()
+    };
+    let init_nix = TestNix {
+        packages: Some(packages.clone()),
+        affected_drvs: Some(HashSet::from([packages[1].drv_path.clone()])),
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from([
+            "release-1".into(),
+            "release-2".into(),
+            "release-2".into(),
+        ])),
+        remote: RefCell::new(VecDeque::from([false, true])),
+        ..Default::default()
+    };
+    let initial = evaluate_with_releases(
+        &init_nix,
+        &init_releases,
+        &TestHistory::default(),
+        cfg.clone(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        &initial.selected_overrides["qutebrowser"].source,
+        OverrideSource::Release { locked } if locked.rev() == Some("release-2")
+    ));
+
+    let run_reprobe = |nix: &TestNix,
+                       releases: &TestReleaseArchive,
+                       history: &TestHistory,
+                       cached: &BTreeMap<String, OverrideEntry>| {
+        reprobe_cached_overrides_in_worktree(
+            &EvaluationContext {
+                nix,
+                releases,
+                history,
+                observer: &TestObserver,
+                worktree: Path::new("/worktree"),
+                config: &cfg,
+                target: &target,
+                candidate_flake_lock: &candidate_flake_lock,
+                worktree_lock: NfuLock::empty(),
+                write_lock: &|_| Ok(()),
+                discover_baseline: &|_| unreachable!(),
+                verbose: false,
+            },
+            &policy,
+            &packages,
+            cached,
+            &[],
+        )
+    };
+
+    // 1. Primary & 1/10 still fail, reaches 2/10 -> reuses without probing 2/10 or combined verify.
+    let releases_reuse = TestReleaseArchive {
+        entries: vec![Ok(locked_rev("release-1")), Ok(locked_rev("release-2"))],
+        ..Default::default()
+    };
+    let nix_reuse = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), Ok(DryRunPlan::default())])),
+        revisions: RefCell::new(VecDeque::from(["release-1".into()])),
+        remote: RefCell::new(VecDeque::from([false])),
+        ..Default::default()
+    };
+    let reused = run_reprobe(
+        &nix_reuse,
+        &releases_reuse,
+        &TestHistory::default(),
+        &initial.selected_overrides,
+    )
+    .unwrap();
+    assert!(!reused.selections_changed);
+    assert_eq!(nix_reuse.eval_rev_calls.get(), 1);
+    assert_eq!(nix_reuse.dry_run_calls.get(), 2);
+    assert!(reused.eval.verified_primary_packages.contains("hello"));
+    assert_eq!(
+        reused.eval.selected_overrides["qutebrowser"].source,
+        initial.selected_overrides["qutebrowser"].source
+    );
+
+    // 2. 1/10 recovers -> switches to release-1 and runs combined verification.
+    let releases_switch = TestReleaseArchive {
+        entries: vec![Ok(locked_rev("release-1")), Ok(locked_rev("release-2"))],
+        ..Default::default()
+    };
+    let nix_switch = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), Ok(DryRunPlan::default())])),
+        revisions: RefCell::new(VecDeque::from(["release-1".into(), "release-1".into()])),
+        remote: RefCell::new(VecDeque::from([true])),
+        ..Default::default()
+    };
+    let switched = run_reprobe(
+        &nix_switch,
+        &releases_switch,
+        &TestHistory::default(),
+        &initial.selected_overrides,
+    )
+    .unwrap();
+    assert!(switched.selections_changed);
+    assert_eq!(nix_switch.eval_rev_calls.get(), 2);
+    assert!(matches!(
+        &switched.eval.selected_overrides["qutebrowser"].source,
+        OverrideSource::Release { locked } if locked.rev() == Some("release-1")
+    ));
+
+    // 3. Primary recovers -> override removed, 0 release/history lookups.
+    let releases_clear = TestReleaseArchive::default();
+    let nix_clear = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
+        ..Default::default()
+    };
+    let cleared = run_reprobe(
+        &nix_clear,
+        &releases_clear,
+        &TestHistory::default(),
+        &initial.selected_overrides,
+    )
+    .unwrap();
+    assert!(cleared.selections_changed);
+    assert!(cleared.eval.selected_overrides.is_empty());
+    assert!(
+        cleared
+            .eval
+            .verified_primary_packages
+            .contains("qutebrowser")
+    );
+    assert_eq!(releases_clear.calls.get(), 0);
+    assert_eq!(nix_clear.dry_run_calls.get(), 1);
+
+    // 4. Live history updated when LastKnownGood precedes Cache -> picks up LKG.
+    let mut lkg_first_cfg = cfg.clone();
+    lkg_first_cfg.fallback.order = Some(vec![
+        Primary,
+        LastKnownGood,
+        Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
+    ]);
+    let lkg_policy = lkg_first_cfg.fallback_policy();
+    let nix_lkg = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), Ok(DryRunPlan::default())])),
+        revisions: RefCell::new(VecDeque::from(["known-good".into(), "known-good".into()])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let lkg_res = reprobe_cached_overrides_in_worktree(
+        &EvaluationContext {
+            nix: &nix_lkg,
+            releases: &TestReleaseArchive::default(),
+            history: &history,
+            observer: &TestObserver,
+            worktree: Path::new("/worktree"),
+            config: &lkg_first_cfg,
+            target: &target,
+            candidate_flake_lock: &candidate_flake_lock,
+            worktree_lock: NfuLock::empty(),
+            write_lock: &|_| Ok(()),
+            discover_baseline: &|_| unreachable!(),
+            verbose: false,
+        },
+        &lkg_policy,
+        &packages,
+        &initial.selected_overrides,
+        &[],
+    )
+    .unwrap();
+    assert!(lkg_res.selections_changed);
+    assert_eq!(history.lookups.get(), 1);
+    assert!(matches!(
+        &lkg_res.eval.selected_overrides["qutebrowser"].source,
+        OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
+    ));
 }

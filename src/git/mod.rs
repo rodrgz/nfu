@@ -166,6 +166,10 @@ impl GitWorkspacePort for GitCliAdapter {
         self.git_dir.join("nfu/preview.json")
     }
 
+    fn update_cache_path(&self) -> PathBuf {
+        self.git_dir.join("nfu/last-update.json")
+    }
+
     fn head_sha(&self) -> Result<String, GitError> {
         Ok(self
             .run_git_checked(&["rev-parse", "HEAD"])?
@@ -433,6 +437,7 @@ fn map_process_error(error: ProcessError) -> GitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transaction::workspace::WorktreeHandle;
 
     fn init_git_repo() -> (tempfile::TempDir, GitCliAdapter) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -550,5 +555,92 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn tracked_tree_fingerprint_survives_lock_commits_and_detects_source_edits() {
+        let (dir, adapter) = init_git_repo();
+        let root = dir.path();
+        fs::write(root.join("flake.lock"), "{\"v\":1}\n").unwrap();
+        fs::write(root.join("nfu.lock"), "{\"overrides\":{},\"version\":1}\n").unwrap();
+        std::os::unix::fs::symlink("tracked.nix", root.join("link.nix")).unwrap();
+        run_git_checked(root, &["add", "flake.lock", "nfu.lock", "link.nix"]).unwrap();
+        run_git_checked(root, &["commit", "-m", "add locks"]).unwrap();
+
+        let head1 = adapter.head_sha().unwrap();
+        let fp_clean = {
+            let wt = adapter.create_worktree(&head1).unwrap();
+            let changes = adapter.dirty_tracked_files().unwrap();
+            adapter
+                .overlay_local_tracked_changes(&wt, &changes)
+                .unwrap();
+            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
+        };
+
+        // Modifying and committing lockfiles must not alter tracked_tree_fingerprint.
+        fs::write(root.join("flake.lock"), "{\"v\":2}\n").unwrap();
+        fs::write(
+            root.join("nfu.lock"),
+            "{\"overrides\":{\"a\":{}},\"version\":1}\n",
+        )
+        .unwrap();
+        let fp_dirty_locks = {
+            let wt = adapter.create_worktree(&head1).unwrap();
+            let changes = adapter.dirty_tracked_files().unwrap();
+            adapter
+                .overlay_local_tracked_changes(&wt, &changes)
+                .unwrap();
+            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
+        };
+        assert_eq!(fp_dirty_locks, fp_clean);
+
+        run_git_checked(root, &["add", "flake.lock", "nfu.lock"]).unwrap();
+        run_git_checked(root, &["commit", "-m", "commit locks"]).unwrap();
+        let head2 = adapter.head_sha().unwrap();
+        let fp_committed_locks = {
+            let wt = adapter.create_worktree(&head2).unwrap();
+            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
+        };
+        assert_eq!(fp_committed_locks, fp_clean);
+
+        // Editing a tracked file changes the fingerprint, and committing that edit keeps the new fingerprint.
+        fs::write(root.join("tracked.nix"), "\"edited\"\n").unwrap();
+        let fp_dirty_src = {
+            let wt = adapter.create_worktree(&head2).unwrap();
+            let changes = adapter.dirty_tracked_files().unwrap();
+            adapter
+                .overlay_local_tracked_changes(&wt, &changes)
+                .unwrap();
+            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
+        };
+        assert_ne!(fp_dirty_src, fp_clean);
+
+        run_git_checked(root, &["commit", "-am", "commit tracked edit"]).unwrap();
+        let head3 = adapter.head_sha().unwrap();
+        let fp_committed_src = {
+            let wt = adapter.create_worktree(&head3).unwrap();
+            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
+        };
+        assert_eq!(fp_committed_src, fp_dirty_src);
+
+        // Untracked file changes do not affect tracked_tree_fingerprint, while symlink target changes do.
+        fs::write(root.join("untracked.nix"), "ignored\n").unwrap();
+        let fp_with_untracked = {
+            let wt = adapter.create_worktree(&head3).unwrap();
+            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
+        };
+        assert_eq!(fp_with_untracked, fp_committed_src);
+
+        fs::remove_file(root.join("link.nix")).unwrap();
+        std::os::unix::fs::symlink("local.nix", root.join("link.nix")).unwrap();
+        let fp_symlink_edit = {
+            let wt = adapter.create_worktree(&head3).unwrap();
+            let changes = adapter.dirty_tracked_files().unwrap();
+            adapter
+                .overlay_local_tracked_changes(&wt, &changes)
+                .unwrap();
+            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
+        };
+        assert_ne!(fp_symlink_edit, fp_committed_src);
     }
 }

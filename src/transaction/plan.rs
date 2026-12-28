@@ -1,10 +1,14 @@
+use std::collections::{BTreeMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
-use crate::lockfile::{FlakeLock, NfuLock};
+use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry};
+use crate::policy::{EffectivePolicy, ManagedPackage};
 
 use super::{RunAction, RunPhase, RunReport};
 
 const VERSION: u32 = 1;
+const UPDATE_CACHE_VERSION: u32 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,12 +45,95 @@ impl PreviewFingerprint {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UpdateCacheFingerprint {
+    pub(super) flake_lock: String,
+    pub(super) override_lock: String,
+    pub(super) source_tree: String,
+    pub(super) configuration: String,
+    pub(super) target: String,
+    pub(super) nix_settings: String,
+    pub(super) nfu_build: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UpdateCache {
+    version: u32,
+    pub(super) fingerprint: UpdateCacheFingerprint,
+    pub(super) policy: EffectivePolicy,
+    pub(super) packages: Vec<ManagedPackage>,
+    pub(super) active_overrides: BTreeMap<String, OverrideEntry>,
+    pub(super) planned_local_builds: Vec<String>,
+    pub(super) notes: Vec<String>,
+}
+
+impl UpdateCache {
+    pub(super) fn new(
+        fingerprint: UpdateCacheFingerprint,
+        policy: EffectivePolicy,
+        packages: Vec<ManagedPackage>,
+        active_overrides: BTreeMap<String, OverrideEntry>,
+        planned_local_builds: Vec<String>,
+        notes: Vec<String>,
+    ) -> Option<Self> {
+        if policy.has_sensitive_cache_urls() {
+            return None;
+        }
+        Some(Self {
+            version: UPDATE_CACHE_VERSION,
+            fingerprint,
+            policy,
+            packages,
+            active_overrides,
+            planned_local_builds,
+            notes,
+        })
+    }
+
+    pub(super) fn parse(raw: &str) -> Option<Self> {
+        let cache: Self = serde_json::from_str(raw).ok()?;
+        if cache.version != UPDATE_CACHE_VERSION || cache.policy.has_sensitive_cache_urls() {
+            return None;
+        }
+        let known_packages: HashSet<&str> =
+            cache.packages.iter().map(|pkg| pkg.attr.as_str()).collect();
+        if !cache
+            .active_overrides
+            .keys()
+            .all(|attr| known_packages.contains(attr.as_str()))
+        {
+            return None;
+        }
+        if !cache
+            .planned_local_builds
+            .iter()
+            .all(|attr| known_packages.contains(attr.as_str()))
+        {
+            return None;
+        }
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            cache.fingerprint.target.clone(),
+            cache.active_overrides.clone(),
+        );
+        NfuLock::new(1, BTreeMap::new(), targets)
+            .ok()?
+            .validate_paths(&cache.fingerprint.target)
+            .ok()?;
+        Some(cache)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PreparedUpdate {
     pub(super) flake_lock: String,
     pub(super) nfu_lock: String,
     pub(super) report: RunReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) update_cache: Option<UpdateCache>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -108,7 +108,7 @@ where
 
     let repo = GitCliAdapter::discover().map_err(CliError::execution)?;
     let nix = NixCliAdapter::new();
-    let releases = S3ReleaseArchiveAdapter::new();
+    let releases = S3ReleaseArchiveAdapter::with_cache_dir(repo.git_common_dir().join("nfu"));
     let mut history = JsonlHistoryStore::new(repo.git_common_dir());
     let diagnostics = DiagnosticLog::new(repo.git_common_dir());
     let quiet = QuietObserver;

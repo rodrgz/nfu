@@ -68,6 +68,7 @@ pub(crate) trait WorktreeHandle {
     fn ensure_tracked_in_worktree(&self, path: &str) -> Result<()>;
     fn check_safe_path(&self, relative_path: &Path) -> Result<()>;
     fn source_fingerprint(&self, lock_file: &str) -> Result<String>;
+    fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String>;
 }
 
 pub(crate) trait GitWorkspacePort {
@@ -77,6 +78,7 @@ pub(crate) trait GitWorkspacePort {
 
     fn root(&self) -> &Path;
     fn preview_path(&self) -> PathBuf;
+    fn update_cache_path(&self) -> PathBuf;
     fn read_file(&self, path: &Path) -> Result<Option<String>>;
     fn write_file(&self, path: &Path, content: &str) -> Result<()>;
     fn remove_file(&self, path: &Path) -> Result<()>;

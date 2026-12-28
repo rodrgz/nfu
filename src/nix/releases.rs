@@ -3,17 +3,23 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::lockfile::{FlakeLock, LockedSource};
 use crate::resolution::{EvalDiag, EvalFailureKind, ReleaseArchivePort};
+use crate::shared::fs_atomic::atomic_write_file;
 
 use super::{check_command_output, format_command, run_process};
 
 const BUCKET: &str = "https://nix-releases.s3.eu-west-1.amazonaws.com";
 const MAX_PAGES: usize = 16;
 const LIMIT: usize = 10;
+const CACHE_VERSION: u32 = 1;
+const CACHE_FILE: &str = "release-cache.json";
 
 fn inconclusive(reason: impl std::fmt::Display) -> EvalDiag {
     EvalDiag::from_error(
@@ -308,8 +314,32 @@ fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSourc
     Ok(source)
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseCacheFile {
+    version: u32,
+    #[serde(default)]
+    channels: BTreeMap<String, CachedChannel>,
+    #[serde(default)]
+    pinned: BTreeMap<String, LockedSource>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedChannel {
+    prefix: String,
+    entries: Vec<String>,
+    #[serde(default)]
+    revisions: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Default)]
 struct Releases {
+    cache_path: Option<PathBuf>,
+    cache_loaded: bool,
+    live_refreshed: BTreeSet<String>,
+    used_cached_listing: bool,
+    dirty: bool,
     channels: BTreeMap<String, Index>,
     pinned: BTreeMap<String, LockedSource>,
     pages: usize,
@@ -317,6 +347,103 @@ struct Releases {
 }
 
 impl Releases {
+    fn with_cache_dir(dir: PathBuf) -> Self {
+        Self {
+            cache_path: Some(dir.join(CACHE_FILE)),
+            ..Self::default()
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.cache_loaded {
+            return;
+        }
+        self.cache_loaded = true;
+        let Some(path) = &self.cache_path else {
+            return;
+        };
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(file) = serde_json::from_str::<ReleaseCacheFile>(&raw) else {
+            return;
+        };
+        if file.version != CACHE_VERSION {
+            return;
+        }
+
+        for (name, cached) in file.channels {
+            if channel_prefix(&name).as_deref() != Some(cached.prefix.as_str()) {
+                continue;
+            }
+            let parsed_entries: BTreeSet<Publication> = cached
+                .entries
+                .into_iter()
+                .filter_map(|key| Publication::parse(&cached.prefix, &key))
+                .collect();
+            let entries: Vec<Publication> = parsed_entries.into_iter().rev().collect();
+            let mut valid_shorts = BTreeMap::new();
+            for entry in &entries {
+                valid_shorts.insert(entry.key.as_str(), entry.short.as_str());
+            }
+            let revisions = cached
+                .revisions
+                .into_iter()
+                .filter(|(key, sha)| {
+                    is_sha(sha)
+                        && valid_shorts
+                            .get(key.as_str())
+                            .is_some_and(|short| sha.starts_with(short))
+                })
+                .collect();
+            self.channels.insert(name, Index { entries, revisions });
+        }
+
+        for (sha, locked) in file.pinned {
+            if is_sha(&sha) && locked.is_official_nixpkgs() && locked.rev() == Some(sha.as_str()) {
+                self.pinned.insert(sha, locked);
+            }
+        }
+    }
+
+    fn save_if_dirty(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let Some(path) = &self.cache_path else {
+            return;
+        };
+        let mut channels = BTreeMap::new();
+        for (name, index) in &self.channels {
+            let Some(prefix) = channel_prefix(name) else {
+                continue;
+            };
+            channels.insert(
+                name.clone(),
+                CachedChannel {
+                    prefix,
+                    entries: index
+                        .entries
+                        .iter()
+                        .map(|entry| entry.key.clone())
+                        .collect(),
+                    revisions: index.revisions.clone(),
+                },
+            );
+        }
+        let payload = ReleaseCacheFile {
+            version: CACHE_VERSION,
+            channels,
+            pinned: self.pinned.clone(),
+        };
+        if let Ok(mut serialized) = serde_json::to_string_pretty(&payload) {
+            serialized.push('\n');
+            // Release cache persistence is best-effort; never fail an update on cache I/O.
+            let _ = atomic_write_file(path, &serialized);
+        }
+    }
+
     fn description(&self, lock: &FlakeLock, input: &str) -> String {
         let channel = match Channel::resolve(lock, input) {
             Ok(channel) => channel,
@@ -337,12 +464,19 @@ impl Releases {
             .values()
             .map(|index| index.revisions.len())
             .sum();
-        format!(
-            "{} archive page(s) in {:.2}s, {revisions} revision(s), {} pinned",
-            self.pages,
-            self.listing_time.as_secs_f64(),
-            self.pinned.len()
-        )
+        if self.pages == 0 && self.used_cached_listing {
+            format!(
+                "0 archive page(s) in 0.00s (cached), {revisions} revision(s), {} pinned",
+                self.pinned.len()
+            )
+        } else {
+            format!(
+                "{} archive page(s) in {:.2}s, {revisions} revision(s), {} pinned",
+                self.pages,
+                self.listing_time.as_secs_f64(),
+                self.pinned.len()
+            )
+        }
     }
 
     fn source(
@@ -352,39 +486,108 @@ impl Releases {
         index: usize,
         worktree: &Path,
     ) -> Result<Option<LockedSource>, EvalDiag> {
+        self.source_with(
+            lock,
+            input,
+            index,
+            |url| fetch(worktree, url),
+            |primary, sha| pin(worktree, primary, sha),
+        )
+    }
+
+    fn source_with(
+        &mut self,
+        lock: &FlakeLock,
+        input: &str,
+        index: usize,
+        mut get: impl FnMut(&str) -> Result<String, EvalDiag>,
+        mut pin_fn: impl FnMut(&LockedSource, &str) -> Result<LockedSource, EvalDiag>,
+    ) -> Result<Option<LockedSource>, EvalDiag> {
+        self.ensure_loaded();
         let Ok(channel) = Channel::resolve(lock, input) else {
             return Ok(None);
         };
         if index >= LIMIT {
             return Ok(None);
         }
-        let archive = self.channels.entry(channel.name);
-        let archive = match archive {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let start = Instant::now();
-                let entries = publications(&channel.prefix, |url| {
-                    self.pages += 1;
-                    fetch(worktree, url)
-                })?;
-                self.listing_time += start.elapsed();
-                entry.insert(Index {
-                    entries,
-                    ..Index::default()
-                })
+
+        if !self.live_refreshed.contains(&channel.name) {
+            let mut need_live_listing = true;
+            if let Some(archive) = self.channels.get_mut(&channel.name) {
+                for entry in &archive.entries {
+                    if channel.rev.starts_with(&entry.short) {
+                        let before_revs = archive.revisions.len();
+                        let rev_res = lookup_revision(&mut archive.revisions, entry, &mut get);
+                        if archive.revisions.len() > before_revs {
+                            self.dirty = true;
+                        }
+                        match rev_res {
+                            Ok(sha) if sha == channel.rev => {
+                                need_live_listing = false;
+                                self.used_cached_listing = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                self.save_if_dirty();
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
             }
-        };
-        let Some(sha) = archive.earlier(&channel.rev, index, |url| fetch(worktree, url))? else {
+            if need_live_listing {
+                let start = Instant::now();
+                let mut pages = 0usize;
+                let entries = publications(&channel.prefix, |url| {
+                    pages += 1;
+                    get(url)
+                })?;
+                self.pages += pages;
+                self.listing_time += start.elapsed();
+                let archive = self.channels.entry(channel.name.clone()).or_default();
+                archive.entries = entries;
+                self.live_refreshed.insert(channel.name.clone());
+                self.dirty = true;
+            }
+        }
+
+        let Some(archive) = self.channels.get_mut(&channel.name) else {
             return Ok(None);
         };
-        if let Some(source) = self.pinned.get(&sha) {
-            return Ok(Some(source.clone()));
+        let before_revs = archive.revisions.len();
+        let earlier_res = archive.earlier(&channel.rev, index, |url| get(url));
+        if archive.revisions.len() > before_revs {
+            self.dirty = true;
+        }
+        let sha = match earlier_res {
+            Ok(Some(sha)) => sha,
+            Ok(None) => {
+                self.save_if_dirty();
+                return Ok(None);
+            }
+            Err(err) => {
+                self.save_if_dirty();
+                return Err(err);
+            }
+        };
+        if let Some(source) = self.pinned.get(&sha).cloned() {
+            self.save_if_dirty();
+            return Ok(Some(source));
         }
         let primary = lock
             .root_input_locked(input)
             .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
-        let source = pin(worktree, &primary, &sha)?;
+        let source = match pin_fn(&primary, &sha) {
+            Ok(source) => source,
+            Err(err) => {
+                self.save_if_dirty();
+                return Err(err);
+            }
+        };
         self.pinned.insert(sha, source.clone());
+        self.dirty = true;
+        self.save_if_dirty();
         Ok(Some(source))
     }
 }
@@ -396,8 +599,10 @@ pub(crate) struct S3ReleaseArchiveAdapter {
 }
 
 impl S3ReleaseArchiveAdapter {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn with_cache_dir(dir: PathBuf) -> Self {
+        Self {
+            inner: RefCell::new(Releases::with_cache_dir(dir)),
+        }
     }
 }
 
@@ -573,5 +778,142 @@ mod tests {
                 let _ = Publication::parse("nixpkgs/", &candidate);
             }
         }
+    }
+
+    #[test]
+    fn release_cache_reuses_listing_and_pins_and_refreshes_on_new_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha_new = "f".repeat(40);
+        let sha_cur = "b".repeat(40);
+        let sha_prev = "a".repeat(40);
+
+        let lock_for = |rev: &str| -> FlakeLock {
+            serde_json::json!({
+                "nodes": {
+                    "root": { "inputs": { "nixpkgs": "nixpkgs" } },
+                    "nixpkgs": {
+                        "original": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "ref": "nixos-unstable" },
+                        "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": rev, "narHash": "sha256-base" }
+                    }
+                },
+                "root": "root",
+                "version": 7
+            })
+            .to_string()
+            .parse()
+            .unwrap()
+        };
+
+        let make_pin = |_: &LockedSource, sha: &str| {
+            Ok(LockedSource::from_json(&serde_json::json!({
+                "type": "github", "owner": "NixOS", "repo": "nixpkgs",
+                "rev": sha, "narHash": format!("sha256-{sha}")
+            }))
+            .unwrap())
+        };
+
+        let list_xml = |keys: &[&str]| {
+            let items: String = keys
+                .iter()
+                .map(|k| format!("<CommonPrefixes><Prefix>{k}</Prefix></CommonPrefixes>"))
+                .collect();
+            format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>")
+        };
+
+        // 1st run: populates release-cache.json.
+        let mut r1 = Releases::with_cache_dir(dir.path().to_path_buf());
+        let mut net_calls_1 = 0usize;
+        let mut pin_calls_1 = 0usize;
+        let res1 = r1
+            .source_with(
+                &lock_for(&sha_cur),
+                "nixpkgs",
+                0,
+                |url| {
+                    net_calls_1 += 1;
+                    if url.contains("list-type=2") {
+                        Ok(list_xml(&[
+                            "nixos/unstable/nixos-26.11pre10.bbbbbbbbbbbb/",
+                            "nixos/unstable/nixos-26.11pre9.aaaaaaaaaaaa/",
+                        ]))
+                    } else if url.contains("bbbbbbbbbbbb") {
+                        Ok(sha_cur.clone())
+                    } else {
+                        Ok(sha_prev.clone())
+                    }
+                },
+                |primary, sha| {
+                    pin_calls_1 += 1;
+                    make_pin(primary, sha)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(res1.rev(), Some(sha_prev.as_str()));
+        assert_eq!(net_calls_1, 3);
+        assert_eq!(pin_calls_1, 1);
+        assert!(dir.path().join(CACHE_FILE).exists());
+
+        // 2nd run with fresh Releases instance & same candidate rev -> 0 network/pin calls!
+        let mut r2 = Releases::with_cache_dir(dir.path().to_path_buf());
+        let res2 = r2
+            .source_with(
+                &lock_for(&sha_cur),
+                "nixpkgs",
+                0,
+                |url| panic!("unexpected network call: {url}"),
+                |_, sha| panic!("unexpected pin call: {sha}"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(res2, res1);
+        assert!(r2.metrics().contains("(cached)"));
+
+        // 3rd run with newer candidate rev absent from cached listing -> refreshes listing & reuses older pin/revs.
+        let mut r3 = Releases::with_cache_dir(dir.path().to_path_buf());
+        let mut saw_listing = false;
+        let res3_first = r3
+            .source_with(
+                &lock_for(&sha_new),
+                "nixpkgs",
+                0,
+                |url| {
+                    if url.contains("list-type=2") {
+                        saw_listing = true;
+                        Ok(list_xml(&[
+                            "nixos/unstable/nixos-26.11pre11.ffffffffffff/",
+                            "nixos/unstable/nixos-26.11pre10.bbbbbbbbbbbb/",
+                            "nixos/unstable/nixos-26.11pre9.aaaaaaaaaaaa/",
+                        ]))
+                    } else if url.contains("ffffffffffff") {
+                        Ok(sha_new.clone())
+                    } else {
+                        panic!("unexpected git-revision fetch for cached entry: {url}");
+                    }
+                },
+                make_pin,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(saw_listing);
+        assert_eq!(res3_first.rev(), Some(sha_cur.as_str()));
+        let res3_second = r3
+            .source_with(
+                &lock_for(&sha_new),
+                "nixpkgs",
+                1,
+                |url| panic!("unexpected network call: {url}"),
+                |_, sha| panic!("unexpected pin call for cached sha: {sha}"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(res3_second.rev(), Some(sha_prev.as_str()));
+
+        // Corrupt cache file is ignored gracefully.
+        fs::write(dir.path().join(CACHE_FILE), "{corrupt json").unwrap();
+        let mut r4 = Releases::with_cache_dir(dir.path().to_path_buf());
+        r4.ensure_loaded();
+        assert!(r4.channels.is_empty());
+        assert!(r4.pinned.is_empty());
     }
 }

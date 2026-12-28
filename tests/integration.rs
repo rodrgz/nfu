@@ -361,7 +361,7 @@ case "$sub" in
     if [ -f "$STATE_DIR/archive" ]; then
       echo "$*" >> "$STATE_DIR/queries"
       if [ -f "$STATE_DIR/inconclusive" ]; then echo "error: failed to connect" >&2; exit 1; fi
-      if echo "$*" | grep -q 'bbbbbbbbbbbb'; then
+      if [ ! -f "$STATE_DIR/allow-bbbb" ] && echo "$*" | grep -q 'bbbbbbbbbbbb'; then
         echo "error: path '/nix/store/python3.14-pykeepass-4.2.0' is not valid" >&2
         exit 1
       fi
@@ -4311,4 +4311,214 @@ fn init_accepts_explicit_flake_attr_and_package_root() {
         1,
     );
     assert!(missing.contains("default-missing"), "{missing}");
+}
+
+#[test]
+fn update_fast_path_skips_probes_when_unchanged_without_overrides_across_build_and_commit() {
+    let h = TestHarness::new("update-fast-path-clean");
+    h.set_next_flake_lock("rev-A", "sha256-A=", "other-A");
+    json_success(h.run_nfu(&["update", "--json"]));
+    assert!(h.repo_dir.join(".git/nfu/last-update.json").is_file());
+
+    // 2nd run with unchanged flake.lock & 0 overrides -> skips eval/build/path-info.
+    h.clear_state("nix-calls");
+    let second = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(second["flakeLockChanged"], false);
+    assert_eq!(second["nfuLockChanged"], false);
+    let calls = nix_calls(&h);
+    assert!(
+        calls.iter().any(|c| c.starts_with("flake update")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().all(|c| !c.starts_with("eval ")
+            && !c.starts_with("build ")
+            && !c.starts_with("path-info")),
+        "{calls:?}"
+    );
+
+    // Building and committing both lockfiles must preserve the fast-path.
+    json_success(h.run_nfu(&["build", "--json"]));
+    h.git(&["add", "flake.lock", "nfu.lock"]);
+    h.git(&["commit", "-m", "chore: commit validated locks"]);
+    h.clear_state("nix-calls");
+    let after_commit = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(after_commit["flakeLockChanged"], false);
+    assert_eq!(after_commit["nfuLockChanged"], false);
+    let calls_after_commit = nix_calls(&h);
+    assert!(
+        calls_after_commit.iter().all(|c| !c.starts_with("eval ")
+            && !c.starts_with("build ")
+            && !c.starts_with("path-info")),
+        "{calls_after_commit:?}"
+    );
+
+    // Editing a tracked source file invalidates the fast-path and forces full evaluation.
+    fs::write(
+        h.repo_dir.join("flake.nix"),
+        "{ outputs = _: {}; } # edited\n",
+    )
+    .unwrap();
+    h.clear_state("nix-calls");
+    json_success(h.run_nfu(&["update", "--json"]));
+    let calls_after_edit = nix_calls(&h);
+    assert!(
+        calls_after_edit.iter().any(|c| c.starts_with("eval "))
+            && calls_after_edit
+                .iter()
+                .any(|c| c.contains("system.build.toplevel")),
+        "{calls_after_edit:?}"
+    );
+
+    // `--locked` always bypasses the fast-path even when nothing changed.
+    h.clear_state("nix-calls");
+    json_success(h.run_nfu(&["update", "--locked", "--json"]));
+    let calls_locked = nix_calls(&h);
+    assert!(
+        calls_locked.iter().any(|c| c.starts_with("eval "))
+            && calls_locked
+                .iter()
+                .any(|c| c.contains("system.build.toplevel")),
+        "{calls_locked:?}"
+    );
+}
+
+#[test]
+fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
+    let h = archive_fixture();
+    rewrite_config(&h, |cfg| {
+        cfg.replace(
+            "include = [\"qutebrowser\"]",
+            "include = [\"hello\", \"qutebrowser\"]",
+        )
+    });
+    h.git(&["commit", "-am", "test: add healthy sibling package"]);
+
+    // 1st run resolves qutebrowser to release (cccccccccccc) 2/10 and persists both caches.
+    let first = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(first["transitions"][0]["kind"], "opened");
+    assert!(h.repo_dir.join(".git/nfu/release-cache.json").is_file());
+    assert!(h.repo_dir.join(".git/nfu/last-update.json").is_file());
+
+    // Disable curl to prove 2nd run hits the persistent S3 cache and skips healthy packages + toplevel.
+    let curl = h.bin_dir.join("curl");
+    fs::write(&curl, "#!/bin/sh\necho unexpected curl >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    h.clear_state("nix-calls");
+    h.clear_state("probed-packages");
+
+    let second_human = success(h.run_nfu(&["update", "-v"]));
+    let expected_rev = "cccccccccccc";
+    assert!(
+        second_human.contains(&format!("[kept] qutebrowser (release ({expected_rev})):")),
+        "{second_human}"
+    );
+    assert!(
+        !second_human.contains(&format!(
+            "release ({expected_rev}) -> release ({expected_rev})"
+        )),
+        "{second_human}"
+    );
+    let calls_second = nix_calls(&h);
+    assert!(
+        calls_second
+            .iter()
+            .all(|c| !c.starts_with("flake metadata") && !c.contains("system.build.toplevel")),
+        "{calls_second:?}"
+    );
+    let probed = fs::read_to_string(h.state_dir.join("probed-packages")).unwrap();
+    assert!(!probed.contains("hello"), "{probed}");
+    assert!(probed.contains("qutebrowser"), "{probed}");
+
+    // JSON output preserves both `from` and `to` on `kept`.
+    let second_json = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(second_json["transitions"][0]["kind"], "kept");
+    assert_eq!(
+        second_json["transitions"][0]["from"],
+        format!("release ({expected_rev})")
+    );
+    assert_eq!(
+        second_json["transitions"][0]["to"],
+        format!("release ({expected_rev})")
+    );
+
+    // When 1/10 (bbbbbbbbbbbb) becomes available in cache, targeted re-probe switches and validates toplevel.
+    h.set_state("allow-bbbb", "1");
+    h.clear_state("nix-calls");
+    let switched = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(switched["transitions"][0]["kind"], "switched");
+    assert_eq!(switched["transitions"][0]["to"], "release (bbbbbbbbbbbb)");
+    assert!(
+        nix_calls(&h)
+            .iter()
+            .any(|c| c.contains("system.build.toplevel"))
+    );
+
+    // When primary recovers, targeted re-probe removes the override and validates toplevel.
+    h.clear_state(&format!("rule-{}:primary", "a".repeat(40)));
+    h.clear_state("nix-calls");
+    let recovered = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(recovered["transitions"][0]["kind"], "removed");
+    assert_eq!(recovered["transitions"][0]["to"], "primary");
+    assert!(
+        nix_calls(&h)
+            .iter()
+            .any(|c| c.contains("system.build.toplevel"))
+    );
+}
+
+#[test]
+fn update_cache_ignores_access_token_rotation_and_invalidates_on_substituter_change() {
+    let h = TestHarness::new("update-cache-access-tokens");
+    h.set_state(
+        "effective-nix-config",
+        r#"{"access-tokens":{"value":["github.com=token-1"]},"substituters":{"value":["https://cache.nixos.org"]}}"#,
+    );
+    let first = h
+        .nfu_command(&["update", "--json"])
+        .env("NIX_CONFIG", "access-tokens = github.com=token-1")
+        .output()
+        .unwrap();
+    json_success(first);
+
+    // Rotating access-tokens in both NIX_CONFIG and `nix config show` must preserve the fast-path.
+    h.set_state(
+        "effective-nix-config",
+        r#"{"access-tokens":{"value":["github.com=token-2"]},"substituters":{"value":["https://cache.nixos.org"]}}"#,
+    );
+    h.clear_state("nix-calls");
+    let rotated = h
+        .nfu_command(&["update", "--json"])
+        .env("NIX_CONFIG", "access-tokens = github.com=token-2")
+        .output()
+        .unwrap();
+    json_success(rotated);
+    let calls_rotated = nix_calls(&h);
+    assert!(
+        calls_rotated
+            .iter()
+            .all(|c| !c.starts_with("eval ") && !c.starts_with("build ")),
+        "{calls_rotated:?}"
+    );
+
+    // Changing substituters must invalidate the fast-path.
+    h.set_state(
+        "effective-nix-config",
+        r#"{"access-tokens":{"value":["github.com=token-2"]},"substituters":{"value":["https://other.example"]}}"#,
+    );
+    h.clear_state("nix-calls");
+    let changed_sub = h
+        .nfu_command(&["update", "--json"])
+        .env("NIX_CONFIG", "access-tokens = github.com=token-2")
+        .output()
+        .unwrap();
+    json_success(changed_sub);
+    let calls_sub = nix_calls(&h);
+    assert!(
+        calls_sub.iter().any(|c| c.starts_with("eval "))
+            && calls_sub
+                .iter()
+                .any(|c| c.contains("system.build.toplevel")),
+        "{calls_sub:?}"
+    );
 }

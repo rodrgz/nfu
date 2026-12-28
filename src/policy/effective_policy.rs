@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::order::parse_order;
@@ -8,7 +8,8 @@ use super::repo_config::{
 use super::{FallbackStep, PolicyError, Result};
 
 /// Merged policy for a single target.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct EffectivePolicy {
     pub(crate) diagnostics: Vec<String>,
     pub(crate) build_command: Option<Vec<String>>,
@@ -17,7 +18,8 @@ pub(crate) struct EffectivePolicy {
     pub(crate) packages: PackagesConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ManagedPackage {
     pub(crate) attr: String,
     pub(crate) check_attr: String,
@@ -141,6 +143,12 @@ impl EffectivePolicy {
 
     pub(crate) fn fallback_steps(&self) -> Vec<FallbackStep> {
         self.fallback.steps(self.inputs.secondary.is_some())
+    }
+
+    pub(crate) fn has_sensitive_cache_urls(&self) -> bool {
+        self.fallback_steps()
+            .iter()
+            .any(|step| matches!(step, FallbackStep::Cache(url) if url.has_sensitive_components()))
     }
 }
 
