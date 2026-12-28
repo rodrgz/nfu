@@ -24,11 +24,11 @@ init_git_repo() {
   git -C "$dir" config user.email "test@example.com"
 }
 
-ifd_rejected_before_lock_write() {
+update_allows_ifd_by_default() {
   local unique
   unique="$(date +%s%N)-$$"
 
-  # Case 1: evaluation performs IFD via builtins.readFile on an unbuilt derivation.
+  # Force evaluation to read a fresh derivation, even when probing only drvPath.
   local dir="$TMP_ROOT/ifd-eval"
   init_git_repo "$dir"
   cat > "$dir/flake.nix" <<EOF
@@ -38,10 +38,10 @@ ifd_rejected_before_lock_write() {
   outputs = { nixpkgs, ... }:
     let
       pkgs = import nixpkgs { system = "$SYSTEM"; };
-      drv = pkgs.writeText "nfu-ifd-$unique" "hi";
+      drv = pkgs.writeText "nfu-ifd-$unique" "ok";
       content = builtins.readFile drv;
     in {
-      packages."$SYSTEM".default = pkgs.writeText "nfu-ifd-out-$unique" content;
+      packages."$SYSTEM".default = assert content == "ok"; pkgs.writeText "nfu-ifd-out-$unique" content;
     };
 }
 EOF
@@ -73,72 +73,18 @@ EOF
   cp "$dir/flake.lock" "$TMP_ROOT/ifd-eval-flake.lock.before"
   cp "$dir/nfu.lock" "$TMP_ROOT/ifd-eval-nfu.lock.before"
 
-  local stderr_file="$TMP_ROOT/ifd-eval.stderr"
-  set +e
-  (cd "$dir" && "$NFU_BIN" update) >"$TMP_ROOT/ifd-eval.stdout" 2>"$stderr_file"
-  local rc=$?
-  set -e
-  if [ "$rc" -ne 1 ]; then
-    echo "expected exit 1 for IFD evaluation, got $rc" >&2
-    cat "$stderr_file" >&2
-    return 1
-  fi
-  if ! grep -qi "allow-import-from-derivation" "$stderr_file"; then
-    echo "expected IFD cause on stderr, got:" >&2
-    cat "$stderr_file" >&2
-    return 1
-  fi
-  cmp -s "$dir/flake.lock" "$TMP_ROOT/ifd-eval-flake.lock.before"
-  cmp -s "$dir/nfu.lock" "$TMP_ROOT/ifd-eval-nfu.lock.before"
+  (cd "$dir" && "$NFU_BIN" update --dry-run)
+  cmp "$dir/flake.lock" "$TMP_ROOT/ifd-eval-flake.lock.before"
+  cmp "$dir/nfu.lock" "$TMP_ROOT/ifd-eval-nfu.lock.before"
 
-  # Case 2: flake.nix sets nixConfig.allow-import-from-derivation = true.
-  local dir_cfg="$TMP_ROOT/ifd-nixconfig"
-  init_git_repo "$dir_cfg"
-  cat > "$dir_cfg/flake.nix" <<EOF
-{
-  nixConfig = {
-    allow-import-from-derivation = true;
-  };
+  # Force fresh evaluation instead of reusing the preview.
+  (cd "$dir" && "$NFU_BIN" update --locked)
+  test -s "$dir/nfu.lock"
 
-  inputs.nixpkgs.url = "path:$NIXPKGS_PATH";
+  sed -i '/^  inputs.nixpkgs.url/i\  nixConfig.allow-import-from-derivation = true;' "$dir/flake.nix"
+  (cd "$dir" && "$NFU_BIN" update)
 
-  outputs = { nixpkgs, ... }:
-    let
-      pkgs = import nixpkgs { system = "$SYSTEM"; };
-    in {
-      packages."$SYSTEM".default = pkgs.writeText "nfu-nixcfg-$unique" "ok";
-    };
-}
-EOF
-  cp "$dir/nfu.toml" "$dir_cfg/nfu.toml"
-  cp "$dir/nfu.lock" "$dir_cfg/nfu.lock"
-  git -C "$dir_cfg" add flake.nix nfu.toml nfu.lock
-  (cd "$dir_cfg" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
-  git -C "$dir_cfg" add flake.lock
-  git -C "$dir_cfg" commit -q -m "chore: initial nixConfig ifd fixture"
-
-  cp "$dir_cfg/flake.lock" "$TMP_ROOT/ifd-cfg-flake.lock.before"
-  cp "$dir_cfg/nfu.lock" "$TMP_ROOT/ifd-cfg-nfu.lock.before"
-
-  local stderr_cfg="$TMP_ROOT/ifd-cfg.stderr"
-  set +e
-  (cd "$dir_cfg" && "$NFU_BIN" update) >"$TMP_ROOT/ifd-cfg.stdout" 2>"$stderr_cfg"
-  rc=$?
-  set -e
-  if [ "$rc" -ne 1 ]; then
-    echo "expected exit 1 for nixConfig IFD, got $rc" >&2
-    cat "$stderr_cfg" >&2
-    return 1
-  fi
-  if ! grep -qi "allow-import-from-derivation" "$stderr_cfg"; then
-    echo "expected allow-import-from-derivation cause on stderr, got:" >&2
-    cat "$stderr_cfg" >&2
-    return 1
-  fi
-  cmp -s "$dir_cfg/flake.lock" "$TMP_ROOT/ifd-cfg-flake.lock.before"
-  cmp -s "$dir_cfg/nfu.lock" "$TMP_ROOT/ifd-cfg-nfu.lock.before"
-
-  echo "ifd_rejected_before_lock_write ok"
+  echo "update_allows_ifd_by_default ok"
 }
 
 build_rejects_stale_pin_graph() {
@@ -515,8 +461,8 @@ PY
 run_case() {
   local name="$1"
   case "$name" in
-    ifd_rejected_before_lock_write)
-      ifd_rejected_before_lock_write
+    update_allows_ifd_by_default)
+      update_allows_ifd_by_default
       ;;
     build_rejects_stale_pin_graph)
       build_rejects_stale_pin_graph
@@ -545,7 +491,7 @@ if [ "$#" -gt 0 ]; then
     run_case "$case_name"
   done
 else
-  ifd_rejected_before_lock_write
+  update_allows_ifd_by_default
   build_rejects_stale_pin_graph
   default_build_preserves_result_link
   output_links_follow_nix_naming

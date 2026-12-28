@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -25,7 +25,6 @@ use dry_run::{is_trivial_local_drv, parse_dry_run_output};
 pub(crate) use releases::S3ReleaseArchiveAdapter;
 use remote_cache::RemoteCacheMemo;
 
-const DISABLE_IFD: [&str; 3] = ["--option", "allow-import-from-derivation", "false"];
 const LOCKED_METADATA: [&str; 5] = ["flake", "metadata", "--json", "--no-update-lock-file", "."];
 
 const NETWORK_ERROR_PATTERNS: &[&str] = &[
@@ -56,8 +55,6 @@ const NETWORK_ERROR_PATTERNS: &[&str] = &[
 pub(crate) struct NixCliAdapter {
     pub(crate) remote_cache_memo: RefCell<RemoteCacheMemo>,
     pub(crate) supports_json_format: Cell<bool>,
-    preparation: bool,
-    checked_preparation_flakes: RefCell<HashSet<PathBuf>>,
 }
 
 impl Default for NixCliAdapter {
@@ -65,8 +62,6 @@ impl Default for NixCliAdapter {
         Self {
             remote_cache_memo: RefCell::default(),
             supports_json_format: Cell::new(true),
-            preparation: false,
-            checked_preparation_flakes: RefCell::default(),
         }
     }
 }
@@ -75,103 +70,25 @@ impl NixCliAdapter {
     pub(crate) fn new() -> Self {
         Self::default()
     }
+}
 
-    pub(crate) fn for_preparation() -> Self {
-        Self {
-            preparation: true,
-            ..Self::default()
-        }
+fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<Value, NixFailure> {
+    let mut args = Vec::with_capacity(if apply.is_some() { 6 } else { 4 });
+    args.extend(["eval", "--json", "--no-update-lock-file", installable]);
+    if let Some(expression) = apply {
+        args.push("--apply");
+        args.push(expression);
     }
-
-    pub(crate) fn run_raw_command<S: AsRef<str>>(
-        &self,
-        cwd: &Path,
-        args: &[S],
-        stream_output: bool,
-    ) -> Result<CommandOutput, NixFailure> {
-        if self.preparation {
-            if args
-                .first()
-                .is_some_and(|arg| matches!(arg.as_ref(), "flake" | "eval" | "build"))
-            {
-                self.check_preparation_flake(cwd)?;
-            }
-            let args: Vec<_> = DISABLE_IFD
-                .into_iter()
-                .chain(args.iter().map(S::as_ref))
-                .collect();
-            return run_process(cwd, "nix", &args, stream_output);
-        }
-        run_process(cwd, "nix", args, stream_output)
-    }
-
-    pub(crate) fn eval_json(
-        &self,
-        cwd: &Path,
-        installable: &str,
-        apply: Option<&str>,
-    ) -> Result<Value, NixFailure> {
-        let mut args = Vec::with_capacity(if apply.is_some() { 6 } else { 4 });
-        args.extend(["eval", "--json", "--no-update-lock-file", installable]);
-        if let Some(expression) = apply {
-            args.push("--apply");
-            args.push(expression);
-        }
-        let output = self.run_raw_command(cwd, &args, false)?;
-        let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
-        serde_json::from_str(&stdout).map_err(|error| {
-            parse_failure(&format_command("nix", &args), stdout, error.to_string())
-        })
-    }
-
-    fn check_preparation_flake(&self, cwd: &Path) -> Result<(), NixFailure> {
-        if self.checked_preparation_flakes.borrow().contains(cwd) {
-            return Ok(());
-        }
-        // An accepted nixConfig is applied after CLI options. Read the declaration
-        // as a file first so it cannot re-enable IFD while evaluating the flake.
-        let allows_ifd = "flake: ! (builtins.elem ((flake.nixConfig or {}).allow-import-from-derivation or false) [ false 0 \"false\" \"0\" ])";
-        let args = DISABLE_IFD
-            .into_iter()
-            .chain([
-                "eval",
-                "--json",
-                "--file",
-                "./flake.nix",
-                "--apply",
-                allows_ifd,
-            ])
-            .collect::<Vec<_>>();
-        let output = run_process(cwd, "nix", &args, false)?;
-        let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
-        match stdout.trim() {
-            "false" => {
-                self.checked_preparation_flakes
-                    .borrow_mut()
-                    .insert(cwd.to_path_buf());
-                Ok(())
-            }
-            "true" => {
-                let mut error = NixFailure::validation(
-                    "nix eval --file ./flake.nix",
-                    "flake.nix sets nixConfig.allow-import-from-derivation, which would re-enable import from derivation during preparation",
-                );
-                error.kind = NixFailureKind::ImportFromDerivationDisabled;
-                Err(error)
-            }
-            _ => Err(parse_failure(
-                "nix eval --file ./flake.nix",
-                stdout,
-                "invalid import-from-derivation setting check".into(),
-            )),
-        }
-    }
+    let output = run_process(cwd, "nix", &args, false)?;
+    let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
+    serde_json::from_str(&stdout)
+        .map_err(|error| parse_failure(&format_command("nix", &args), stdout, error.to_string()))
 }
 
 impl FlakeInspectorPort for NixCliAdapter {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure> {
         let args = ["flake", "show", "--json", "--no-update-lock-file", "."];
-        let output = self.run_raw_command(cwd, &args, false)?;
+        let output = run_process(cwd, "nix", &args, false)?;
         let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
         serde_json::from_str(&stdout).map_err(|error| {
             parse_failure(&format_command("nix", &args), stdout, error.to_string())
@@ -180,7 +97,7 @@ impl FlakeInspectorPort for NixCliAdapter {
 
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure> {
         let installable = format!(".#{attr}");
-        let value = self.eval_json(cwd, &installable, Some("builtins.attrNames"))?;
+        let value = eval_json(cwd, &installable, Some("builtins.attrNames"))?;
         serde_json::from_value(value).map_err(|error| {
             parse_failure(
                 &format!(
@@ -199,7 +116,7 @@ impl FlakeInspectorPort for NixCliAdapter {
             args.push("--");
             args.extend(inputs.iter().map(String::as_str));
         }
-        let output = self.run_raw_command(cwd, &args, false)?;
+        let output = run_process(cwd, "nix", &args, false)?;
         let (stdout, stderr) =
             check_command_output(|| format_command("nix", &args), &output, None)?;
         if let Some(warning) = unmatched_flake_input_warning(&stderr) {
@@ -269,7 +186,7 @@ impl FlakeInspectorPort for NixCliAdapter {
     }
 
     fn check_locked_inputs(&self, cwd: &Path) -> Result<(), NixFailure> {
-        let output = self.run_raw_command(cwd, &LOCKED_METADATA, false)?;
+        let output = run_process(cwd, "nix", &LOCKED_METADATA, false)?;
         let command = || format_command("nix", &LOCKED_METADATA);
         check_command_output(command, &output, None)
             .map(|_| ())
@@ -287,7 +204,7 @@ impl FlakeInspectorPort for NixCliAdapter {
 impl PackageDiscoveryPort for NixCliAdapter {
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
         if let Some(pkgs_root) = target.pkgs_attr_root() {
-            let value = self.eval_json(cwd, &pkgs_root, Some("builtins.isAttrs"))?;
+            let value = eval_json(cwd, &pkgs_root, Some("builtins.isAttrs"))?;
             if value.as_bool() == Some(true) {
                 Ok(())
             } else {
@@ -322,7 +239,7 @@ impl PackageDiscoveryPort for NixCliAdapter {
             "--no-update-lock-file",
             spec_attr.as_str(),
         ];
-        let output = self.run_raw_command(cwd, &args, false)?;
+        let output = run_process(cwd, "nix", &args, false)?;
         let stdout = match check_command_output(|| format_command("nix", &args), &output, None) {
             Ok((stdout, _)) => stdout,
             Err(error) => {
@@ -351,7 +268,7 @@ impl PackageDiscoveryPort for NixCliAdapter {
         primary_input: &str,
         packages_cfg: &PackagesConfig,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        discovery::discover_packages_auto_standalone(self, cwd, target, primary_input, packages_cfg)
+        discovery::discover_packages_auto_standalone(cwd, target, primary_input, packages_cfg)
     }
 
     fn resolve_explicit_packages(
@@ -360,14 +277,14 @@ impl PackageDiscoveryPort for NixCliAdapter {
         target: &TargetConfig,
         packages_cfg: &PackagesConfig,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        discovery::resolve_explicit_packages(self, cwd, target, packages_cfg)
+        discovery::resolve_explicit_packages(cwd, target, packages_cfg)
     }
 }
 
 impl BuildProbePort for NixCliAdapter {
     fn eval_raw(&self, cwd: &Path, installable: &str) -> Result<String, NixFailure> {
         let args = ["eval", "--raw", "--no-update-lock-file", installable];
-        let output = self.run_raw_command(cwd, &args, false)?;
+        let output = run_process(cwd, "nix", &args, false)?;
         let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
         Ok(stdout.trim().to_string())
     }
@@ -390,7 +307,7 @@ impl BuildProbePort for NixCliAdapter {
             "raw",
         ]);
         args.extend(installables.iter().map(String::as_str));
-        let output = self.run_raw_command(cwd, &args, false)?;
+        let output = run_process(cwd, "nix", &args, false)?;
         let (stdout, stderr) =
             check_command_output(|| format_command("nix", &args), &output, None)?;
         let mut plan = parse_dry_run_output(&stderr);
@@ -440,7 +357,7 @@ impl BuildProbePort for NixCliAdapter {
 
     fn flake_check(&self, cwd: &Path, stream_output: bool) -> Result<(), NixFailure> {
         let args = ["flake", "check", "--no-update-lock-file"];
-        let output = self.run_raw_command(cwd, &args, stream_output)?;
+        let output = run_process(cwd, "nix", &args, stream_output)?;
         check_command_output(|| format_command("nix", &args), &output, None).map(|_| ())
     }
 
@@ -458,17 +375,14 @@ fn changed_input_names(cwd: &Path) -> Option<String> {
         .parse()
         .ok()?;
     let declared = r#"flake: builtins.attrNames (builtins.removeAttrs ((builtins.functionArgs flake.outputs) // (flake.inputs or {})) [ "self" ])"#;
-    let args = DISABLE_IFD
-        .into_iter()
-        .chain([
-            "eval",
-            "--json",
-            "--file",
-            "./flake.nix",
-            "--apply",
-            declared,
-        ])
-        .collect::<Vec<_>>();
+    let args = [
+        "eval",
+        "--json",
+        "--file",
+        "./flake.nix",
+        "--apply",
+        declared,
+    ];
     let metadata = run_process(cwd, "nix", &args, false).ok()?;
     if !metadata.status.success() {
         return None;

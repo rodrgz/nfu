@@ -6,12 +6,11 @@ use serde_json::Value;
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
 use crate::resolution::{NixFailure, NixFailureKind};
 
-use super::{NixCliAdapter, nix_string};
+use super::{eval_json, nix_string};
 
 pub(crate) const DISCOVERY_NIX: &str = include_str!("../../lib/discovery.nix");
 
 pub(crate) fn discover_packages_auto_standalone(
-    nix: &NixCliAdapter,
     cwd: &Path,
     target: &TargetConfig,
     primary_input: &str,
@@ -41,7 +40,7 @@ in discovery.discoverFromTarget {{
         discovery = DISCOVERY_NIX,
         primary = nix_string(primary_input),
     );
-    let value = nix.eval_json(cwd, &installable, Some(&apply))?;
+    let value = eval_json(cwd, &installable, Some(&apply))?;
     parse_managed_packages(
         &value,
         &format!("nix eval {installable} --apply <auto-discovery>"),
@@ -49,7 +48,6 @@ in discovery.discoverFromTarget {{
 }
 
 pub(crate) fn resolve_explicit_packages(
-    nix: &NixCliAdapter,
     cwd: &Path,
     target: &TargetConfig,
     packages_cfg: &PackagesConfig,
@@ -84,7 +82,7 @@ in discovery.discoverExplicit {{
         include = nix_strings(&packages_cfg.include),
         policy = policy_map(packages_cfg),
     );
-    let value = nix.eval_json(cwd, &pkgs_root, Some(&apply))?;
+    let value = eval_json(cwd, &pkgs_root, Some(&apply))?;
     parse_managed_packages(&value, &format!("nix eval {pkgs_root} --apply <explicit>"))
 }
 

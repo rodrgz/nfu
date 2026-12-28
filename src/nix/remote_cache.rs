@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 use crate::resolution::{BuildProbePort, NixFailure, NixFailureKind};
 
-use super::{NixCliAdapter, check_command_output, contains_ascii_ci, format_command};
+use super::{NixCliAdapter, check_command_output, contains_ascii_ci, format_command, run_process};
 
 const DEFAULT_REMOTE_CACHE: &str = "https://cache.nixos.org";
 
@@ -95,7 +95,7 @@ fn probe_recursive_fast_path(
         let args = ["path-info", "--recursive", "--store", url, out_path];
         let safe_url = crate::policy::redacted_cache(url);
         let fallback = format!("remote binary cache '{safe_url}' query failed");
-        let out = run_store_query(adapter, cwd, &args, url)?;
+        let out = run_store_query(cwd, &args, url)?;
         if let Err(mut error) = check_command_output(
             || format_command("nix", &args).replace(url, &safe_url),
             &out,
@@ -199,20 +199,17 @@ fn split_cache_closure_bfs(
 }
 
 fn run_store_query(
-    adapter: &NixCliAdapter,
     cwd: &Path,
     args: &[&str],
     url: &str,
 ) -> Result<crate::shared::process::CommandOutput, NixFailure> {
-    adapter
-        .run_raw_command(cwd, args, false)
-        .map_err(|mut error| {
-            let safe = crate::policy::redacted_cache(url);
-            error.command = error.command.replace(url, &safe);
-            error.summary = error.summary.replace(url, &safe);
-            error.stderr = error.stderr.replace(url, &safe);
-            error
-        })
+    run_process(cwd, "nix", args, false).map_err(|mut error| {
+        let safe = crate::policy::redacted_cache(url);
+        error.command = error.command.replace(url, &safe);
+        error.summary = error.summary.replace(url, &safe);
+        error.stderr = error.stderr.replace(url, &safe);
+        error
+    })
 }
 
 fn query_and_memoize_paths(
@@ -223,14 +220,14 @@ fn query_and_memoize_paths(
 ) -> Result<(), NixFailure> {
     let use_json_format = adapter.supports_json_format.get();
     let mut args = build_path_info_args(store_url, paths, use_json_format);
-    let mut out = run_store_query(adapter, cwd, &args, store_url)?;
+    let mut out = run_store_query(cwd, &args, store_url)?;
     if !out.status.success()
         && use_json_format
         && is_unrecognised_json_format_error(&out.stderr_lossy())
     {
         adapter.supports_json_format.set(false);
         args = build_path_info_args(store_url, paths, false);
-        out = run_store_query(adapter, cwd, &args, store_url)?;
+        out = run_store_query(cwd, &args, store_url)?;
     }
 
     let display = crate::policy::redacted_cache(store_url);

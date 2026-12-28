@@ -107,11 +107,7 @@ where
     }
 
     let repo = GitCliAdapter::discover().map_err(CliError::execution)?;
-    let nix = if matches!(command, Commands::Update { .. }) {
-        NixCliAdapter::for_preparation()
-    } else {
-        NixCliAdapter::new()
-    };
+    let nix = NixCliAdapter::new();
     let releases = S3ReleaseArchiveAdapter::new();
     let mut history = JsonlHistoryStore::new(repo.git_common_dir());
     let diagnostics = DiagnosticLog::new(repo.git_common_dir());

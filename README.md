@@ -14,7 +14,7 @@ The search checks up to ten earlier publications of the same official channel. I
 ## Guarantees
 
 - **Review before building.** `nfu update` prepares the lock pair. After reviewing `git diff`, run `nfu build` to validate those exact locks. Commit and activate when ready.
-- **Isolated preparation and validation.** Both stages mirror your tracked and staged edits into a temporary Git worktree, matching how Nix evaluates a Git flake. Preparation can fetch input sources and check cache metadata. Build realizes the target and any explicitly managed packages.
+- **Isolated preparation and validation.** Both stages mirror your tracked and staged edits into a temporary Git worktree, matching how Nix evaluates a Git flake. Preparation can fetch input sources and check cache metadata. Nix may also fetch or build dependencies during evaluation through import from derivation (IFD), even with `--dry-run`. Build realizes the target and any explicitly managed packages.
 - **Paired lockfiles.** Before writing, `nfu` rechecks HEAD and both locks for concurrent edits. If the second write fails, it tries to restore the first file and reports any recovery failure.
 - **Per-package history.** A successful secondary build preserves the last working primary revision for that package and target.
 - **Reproducible builds.** Commit `flake.lock` and `nfu.lock` together. Anyone who clones your flake can build it with standard Nix commands without installing the CLI.

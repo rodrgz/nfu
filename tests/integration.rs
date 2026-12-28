@@ -148,11 +148,6 @@ if [ "$sub" = "--version" ]; then
   echo "nix (Nix) 2.36.1"
   exit 0
 fi
-if [ "$sub" = "--option" ] && [ "$1" = "allow-import-from-derivation" ] && [ "$2" = "false" ]; then
-  shift 2
-  sub="$1"
-  shift
-fi
 printf '%s %s\n' "$sub" "$*" >> "$STATE_DIR/nix-calls"
 
 case "$sub" in
@@ -244,10 +239,6 @@ case "$sub" in
     ;;
   eval)
     all_args="$*"
-    if echo "$all_args" | grep -q -- "--file ./flake.nix" && echo "$all_args" | grep -q "nixConfig"; then
-      printf 'false\n'
-      exit 0
-    fi
     if echo "$all_args" | grep -q '\.passthru\.nfuInput'; then
       sed -n 's/.*"input": "\([^"]*\)".*/\1/p' nfu.lock | head -n 1
       exit 0
