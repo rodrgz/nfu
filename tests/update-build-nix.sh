@@ -892,16 +892,191 @@ PY
     return
   fi
 
-  # A complete discovery after removing hello must retire the active override.
-  sed -i.bak 's/packages = \[ pkgs.hello \]/packages = [ ]/;s/default = pkgs.hello;/default = (import inputs.stable { }).hello;/' "$dir/flake.nix"
-  (cd "$dir" && "$NFU_BIN" update --locked --json) >/dev/null
+  (cd "$dir" && "$NFU_BIN" update --locked --json) > /dev/null
   python3 - "$dir/nfu.lock" <<'PY2'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
+    assert json.load(fh)["overrides"]["hello"]["input"] == "stable"
+PY2
+  # A complete discovery after removing hello must retire the active override.
+  sed -i.bak 's/packages = \[ pkgs.hello \]/packages = [ ]/;s/default = pkgs.hello;/default = (import inputs.stable { }).hello;/' "$dir/flake.nix"
+  local removed_json
+  removed_json="$(cd "$dir" && "$NFU_BIN" update --locked --json)"
+  python3 - "$dir/nfu.lock" "$removed_json" <<'PY2'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
     assert json.load(fh)["overrides"] == {}
+removed, = json.loads(sys.argv[2])["transitions"]
+assert removed["kind"] == "removed", removed
+assert removed["reason"] == "override removed (not in managed package list)", removed
 PY2
   echo "auto discovery with $fallback ok"
 }
+
+auto_discovery_requires_package_coverage() (
+  export NIX_CONFIG="${NIX_CONFIG:-}
+substituters =
+fallback = false"
+  local unique source
+  unique="$(basename "$TMP_ROOT")"
+  local primary="$TMP_ROOT/coverage-primary" stable="$TMP_ROOT/coverage-stable"
+  local dir="$TMP_ROOT/coverage"
+  mkdir -p "$primary" "$stable"
+  for source in primary stable; do
+    local source_dir="$TMP_ROOT/coverage-$source"
+    cat > "$source_dir/default.nix" <<EOF
+{ localSystem ? { }, system ? (localSystem.system or "$SYSTEM"), config ? { }, overlays ? [ ] }:
+let
+  mkApp = pname:
+    let content = "$unique-$source-" + pname;
+    in builtins.derivation {
+      name = content;
+      inherit system;
+      builder = "builtin:fetchurl";
+      url = "file://\${builtins.toFile content content}";
+      outputHashMode = "flat";
+      outputHashAlgo = "sha256";
+      outputHash = builtins.hashString "sha256" content;
+      executable = false;
+      unpack = false;
+    } // {
+      version = "1.0-$source";
+      meta = {
+        mainProgram = pname;
+        position = "\${./.}/default.nix:1";
+      };
+    };
+  base = {
+    path = ./.;
+    stdenv.hostPlatform.system = system;
+    inherit config;
+    healthy = mkApp "healthy";
+    hello = mkApp "hello";
+    extend = overlay: import ./. { inherit system config; overlays = overlays ++ [ overlay ]; };
+  };
+in builtins.foldl' (acc: overlay: acc // (overlay acc acc)) base overlays
+EOF
+  done
+  nix build --no-link --file "$primary/default.nix" healthy
+  nix build --no-link --file "$stable/default.nix" hello
+
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs = { url = "path:$primary"; flake = false; };
+  inputs.stable = { url = "path:$stable"; flake = false; };
+  inputs.nfu = { url = "path:$REPO_ROOT/lib"; flake = false; };
+
+  outputs = { nixpkgs, nfu, ... }@inputs:
+    let
+      pkgs = import nixpkgs {
+        overlays = [ ((import nfu).mkOverlay { inherit inputs; lockFile = ./nfu.lock; }) ];
+      };
+      breakMode = import ./broken.nix;
+      mkTarget = pkgs: {
+        inherit pkgs;
+        _module.specialArgs = { inherit inputs; };
+        config.home.packages = [
+          pkgs.healthy
+          (if breakMode == "always" || (breakMode == "primary" && pkgs.hello.version == "1.0-primary") then
+            pkgs.hello // {
+              meta = pkgs.hello.meta // { position = throw "hello meta.position unavailable"; };
+            }
+          else pkgs.hello)
+        ];
+        activationPackage = pkgs.hello;
+        extendModules = { modules }:
+          let tagged = (builtins.head modules) { lib.mkForce = x: x; };
+          in mkTarget tagged._module.args.pkgs;
+      };
+    in {
+      homeConfigurations.user = mkTarget pkgs;
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<'EOF'
+version = 1
+[inputs]
+primary = "nixpkgs"
+secondary = "stable"
+[targets.user]
+type = "home-manager"
+attr = "homeConfigurations.user"
+checks = false
+[fallback]
+order = ["primary", "secondary"]
+[packages]
+mode = "auto"
+EOF
+  printf '"off"\n' > "$dir/broken.nix"
+  printf '{"version":1,"overrides":{}}\n' > "$dir/nfu.lock"
+  cp "$dir/nfu.lock" "$TMP_ROOT/coverage-empty.lock"
+  git -C "$dir" add flake.nix nfu.toml nfu.lock broken.nix
+  (cd "$dir" && nix flake lock)
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -qm "test: set up automatic package coverage"
+
+  (cd "$dir" && "$NFU_BIN" update --locked --json) > /dev/null
+  cp "$dir/nfu.lock" "$TMP_ROOT/coverage-stable.lock"
+  python3 - "$dir/nfu.lock" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    hello = json.load(fh)["overrides"]["hello"]
+    assert hello["input"] == "stable", hello
+PY
+  (cd "$dir" && "$NFU_BIN" build --json --out-link result) > /dev/null
+  local history="$dir/.git/nfu/history.jsonl"
+  cp "$history" "$TMP_ROOT/coverage-history"
+  cp "$dir/flake.lock" "$TMP_ROOT/coverage-flake.lock"
+  # With the override applied, the baseline first filters hello as non-primary.
+  # In the second run, the baseline itself reports the metadata failure.
+  local mode
+  for mode in primary always; do
+    printf '"%s"\n' "$mode" > "$dir/broken.nix"
+    (cd "$dir" && "$NFU_BIN" update --locked --json) > /dev/null
+    cmp "$dir/nfu.lock" "$TMP_ROOT/coverage-stable.lock"
+    cmp "$dir/flake.lock" "$TMP_ROOT/coverage-flake.lock"
+    cmp "$history" "$TMP_ROOT/coverage-history"
+  done
+  (cd "$dir" && "$NFU_BIN" build --json) > /dev/null
+  python3 - "$history" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    packages = json.loads(fh.readlines()[-1])["packages"]
+assert set(packages) == {"healthy", "hello"}, packages
+assert packages["healthy"]["source"] == "primary", packages
+assert packages["hello"]["source"] == "input", packages
+assert packages["hello"]["version"] == "1.0-stable", packages
+assert packages["hello"]["locked"]["path"].endswith("coverage-stable"), packages
+PY
+
+  cp "$history" "$TMP_ROOT/coverage-history"
+  cp "$TMP_ROOT/coverage-empty.lock" "$dir/nfu.lock"
+  local previous_link
+  previous_link="$(readlink "$dir/result")"
+  for mode in explicit auto; do
+    local rc=0
+    if [ "$mode" = explicit ]; then
+      cp "$dir/nfu.toml" "$TMP_ROOT/coverage-auto.toml"
+      printf 'include = ["hello"]\n' >> "$dir/nfu.toml"
+      sed -i.bak 's/mode = "auto"/mode = "explicit"/' "$dir/nfu.toml"
+    else
+      cp "$TMP_ROOT/coverage-auto.toml" "$dir/nfu.toml"
+    fi
+    (cd "$dir" && "$NFU_BIN" build --json --out-link result) > /dev/null 2> "$TMP_ROOT/coverage-error" || rc=$?
+    if [ "$rc" -ne 1 ] || ! grep -q "binary required for package 'hello'" "$TMP_ROOT/coverage-error"; then
+      echo "expected $mode build to reject missing hello binary, got exit $rc" >&2
+      cat "$TMP_ROOT/coverage-error" >&2
+      return 1
+    fi
+    cmp "$dir/nfu.lock" "$TMP_ROOT/coverage-empty.lock"
+    cmp "$dir/flake.lock" "$TMP_ROOT/coverage-flake.lock"
+    cmp "$history" "$TMP_ROOT/coverage-history"
+    test "$(readlink "$dir/result")" = "$previous_link"
+  done
+
+  echo "auto_discovery_requires_package_coverage ok"
+)
 
 run_case() {
   local name="$1"
@@ -933,6 +1108,9 @@ run_case() {
     auto_discovery_preserves_broken_primary_package_override)
       auto_discovery_preserves_broken_primary_package_override secondary
       ;;
+    auto_discovery_requires_package_coverage)
+      auto_discovery_requires_package_coverage
+      ;;
     path_last_known_good)
       auto_discovery_preserves_broken_primary_package_override last_known_good
       ;;
@@ -957,5 +1135,6 @@ else
   worktree_matches_nix_with_bracket_filenames
   build_verifies_input_override_provenance
   run_case auto_discovery_preserves_broken_primary_package_override
+  run_case auto_discovery_requires_package_coverage
   run_case path_last_known_good
 fi

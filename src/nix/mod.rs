@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -359,8 +359,9 @@ impl PackageDiscoveryPort for NixCliAdapter {
         cwd: &Path,
         target: &TargetConfig,
         packages_cfg: &PackagesConfig,
+        discovered_checks: &BTreeMap<String, String>,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        discovery::resolve_explicit_packages(cwd, target, packages_cfg)
+        discovery::resolve_explicit_packages(cwd, target, packages_cfg, discovered_checks)
     }
 }
 

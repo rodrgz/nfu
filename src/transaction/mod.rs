@@ -508,7 +508,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             *last_written.borrow_mut() = Some(serialized);
             Ok(())
         };
-        let discover_baseline = |policy: &crate::policy::EffectivePolicy| {
+        let discover_baseline = || {
             let baseline = self
                 .prepare_working_tree_worktree(
                     candidate.base_head,
@@ -526,20 +526,26 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     };
                     EvalDiag::from_error(err, kind)
                 })?;
-            let base_policy = match resolve_effective_policy(
+            let mut base_policy = resolve_effective_policy(
                 self.nix,
                 baseline.path(),
                 candidate.config,
                 candidate.target,
-            ) {
-                Ok(base_policy) => base_policy,
-                Err(err) if err.aborts_resolution() => {
-                    return Err(baseline_discovery_error(&err));
-                }
-                Err(_) => policy.clone(),
-            };
+            )
+            .map_err(|err| {
+                EvalDiag::from_nix(
+                    &err,
+                    "network error reading baseline policy",
+                    "baseline policy evaluation failed",
+                    EvalFailureKind::LocalModule,
+                )
+            })?;
+            // The baseline supplies discovered check attributes. The candidate
+            // policy applies any configured check override during recovery.
+            for entry in base_policy.packages.policy.values_mut() {
+                entry.check_attr = None;
+            }
             discover_packages(self.nix, baseline.path(), candidate.target, &base_policy)
-                .map(|discovered| discovered.packages)
                 .map_err(|err| baseline_discovery_error(&err))
         };
         run(&EvaluationContext {

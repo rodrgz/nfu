@@ -5,14 +5,16 @@ use crate::history::HistoryReadPort;
 use crate::lockfile::{
     FlakeLock, NfuLock, OverrideEntry, OverrideReason, OverrideSource, RemovalEvidence,
 };
-use crate::policy::{EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig};
+use crate::policy::{
+    DiscoveredPackages, EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig,
+};
 use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::check_interrupted;
 
 use super::probe::{
-    ProbeContext, ProbeOutcome, discover_packages, package_probe_installables,
-    probe_baseline_packages_in_candidate, provenance_marker, resolve_effective_policy,
-    verify_override_provenance, verify_primary_input_locked,
+    ProbeContext, ProbeOutcome, discover_packages, package_probe_installables, provenance_marker,
+    recover_discovery, resolve_effective_policy, verify_override_provenance,
+    verify_primary_input_locked,
 };
 use super::{
     DryRunPlan, EvalDiag, EvalFailureKind, NixFailure, NixResolutionPort, ReleaseArchivePort,
@@ -56,8 +58,7 @@ pub(crate) struct EvaluationContext<'a> {
     pub(crate) candidate_flake_lock: &'a FlakeLock,
     pub(crate) worktree_lock: NfuLock,
     pub(crate) write_lock: &'a dyn Fn(&NfuLock) -> Result<(), EvalDiag>,
-    pub(crate) discover_baseline:
-        &'a dyn Fn(&EffectivePolicy) -> Result<Vec<ManagedPackage>, EvalDiag>,
+    pub(crate) discover_baseline: &'a dyn Fn() -> Result<DiscoveredPackages, EvalDiag>,
     pub(crate) verbose: bool,
 }
 
@@ -344,89 +345,86 @@ fn discover_with_baseline_fallback(
     context: &EvaluationContext<'_>,
     policy: &EffectivePolicy,
 ) -> Result<Vec<ManagedPackage>, EvalDiag> {
-    match discover_packages(context.nix, context.worktree, context.target, policy) {
-        Ok(discovered) if !discovered.incomplete => Ok(discovered.packages),
-        Ok(mut discovered) => {
-            let base_pkgs = match (context.discover_baseline)(policy) {
-                Ok(pkgs) => pkgs,
-                Err(diag)
-                    if matches!(
-                        diag.kind,
-                        EvalFailureKind::Network | EvalFailureKind::Interrupted
-                    ) =>
-                {
-                    return Err(diag);
-                }
-                Err(_) => return Ok(discovered.packages),
-            };
-            let exclude: HashSet<&str> =
-                policy.packages.exclude.iter().map(String::as_str).collect();
-            let seen: HashSet<String> = discovered
+    let mut candidate = discover_packages(context.nix, context.worktree, context.target, policy)
+        .map_err(|error| {
+            EvalDiag::from_nix(
+                &error,
+                "network error during package discovery",
+                &format!(
+                    "package discovery failed for target '{}'",
+                    context.target.name
+                ),
+                EvalFailureKind::LocalModule,
+            )
+        })?;
+    let Some(first_issue) = candidate.unresolved.first() else {
+        return Ok(candidate.packages);
+    };
+    let baseline = (context.discover_baseline)().map_err(|mut diag| {
+        diag.headline = format!(
+            "{}: {}",
+            first_issue.describe(&context.target.name),
+            diag.headline
+        );
+        diag
+    })?;
+
+    // A partial list cannot confirm the removal of a previously managed package.
+    let mut required: BTreeMap<String, Option<String>> = context
+        .worktree_lock
+        .effective_overrides(&context.target.name)
+        .into_keys()
+        .filter(|attr| {
+            !candidate
                 .packages
                 .iter()
-                .map(|pkg| pkg.attr.clone())
-                .collect();
-            let missing: Vec<ManagedPackage> = base_pkgs
-                .into_iter()
-                .filter(|pkg| !seen.contains(&pkg.attr) && !exclude.contains(pkg.attr.as_str()))
-                .collect();
-            if !missing.is_empty() {
-                let probed = probe_baseline_packages_in_candidate(
-                    context.nix,
-                    context.worktree,
-                    context.target,
-                    &missing,
-                )
-                .map_err(|e| {
-                    EvalDiag::from_nix(
-                        &e,
-                        "network error probing baseline packages",
-                        "",
-                        EvalFailureKind::LocalModule,
-                    )
-                })?;
-                discovered.packages.extend(probed);
-                discovered.packages.sort_by(|a, b| a.attr.cmp(&b.attr));
-            }
-            Ok(discovered.packages)
+                .any(|package| &package.attr == attr)
+        })
+        .filter(|attr| {
+            !policy.packages.exclude.contains(attr) || policy.packages.include.contains(attr)
+        })
+        .map(|attr| (attr, None))
+        .collect();
+    for issue in &candidate.unresolved {
+        if let Some(attr) = &issue.attr {
+            required.entry(attr.clone()).or_default();
         }
-        Err(e) if e.aborts_resolution() => Err(EvalDiag::from_nix(
-            &e,
-            "network error during package discovery",
-            "",
-            EvalFailureKind::LocalModule,
-        )),
-        Err(candidate_error) => match (context.discover_baseline)(policy) {
-            Ok(base_pkgs) if !base_pkgs.is_empty() => probe_baseline_packages_in_candidate(
-                context.nix,
-                context.worktree,
-                context.target,
-                &base_pkgs,
-            )
-            .map_err(|e| {
-                EvalDiag::from_nix(
-                    &e,
-                    "network error probing baseline packages",
-                    "",
-                    EvalFailureKind::LocalModule,
-                )
-            }),
-            Err(diag)
-                if matches!(
-                    diag.kind,
-                    EvalFailureKind::Network | EvalFailureKind::Interrupted
-                ) =>
-            {
-                Err(diag)
-            }
-            _ => Err(EvalDiag::from_nix(
-                &candidate_error,
-                "network error during package discovery",
-                "local module error during package discovery",
-                EvalFailureKind::LocalModule,
-            )),
-        },
     }
+    for (attr, check) in &mut required {
+        *check = baseline
+            .unresolved
+            .iter()
+            .find_map(|issue| {
+                (issue.attr.as_ref() == Some(attr))
+                    .then_some(issue.check_attr.as_ref())
+                    .flatten()
+            })
+            .or_else(|| {
+                baseline
+                    .packages
+                    .iter()
+                    .find(|pkg| &pkg.attr == attr)
+                    .map(|pkg| &pkg.check_attr)
+            })
+            .cloned();
+    }
+    recover_discovery(
+        context.nix,
+        context.worktree,
+        context.target,
+        &policy.packages,
+        &mut candidate,
+        required,
+    )
+    .map_err(|error| {
+        EvalDiag::from_nix(
+            &error,
+            "network error recovering package discovery",
+            "package discovery is incomplete",
+            EvalFailureKind::LocalModule,
+        )
+    })?;
+    Ok(candidate.packages)
 }
 
 fn run_batch_primary_dry_run(

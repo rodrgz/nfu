@@ -263,7 +263,7 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
     assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), before);
     let main_preview = fs::read(&preview_path).unwrap();
     let stored: serde_json::Value = serde_json::from_slice(&main_preview).unwrap();
-    assert_eq!(stored["version"], 1);
+    assert_eq!(stored["version"], 2);
     assert_eq!(stored["report"]["phase"], "preview");
 
     let linked = h.root.join("linked");
@@ -284,7 +284,7 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
         &fs::read(h.repo_dir.join(".git/worktrees/linked/nfu/preview.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(linked_preview["version"], 1);
+    assert_eq!(linked_preview["version"], 2);
     assert_eq!(linked_preview["report"]["phase"], "preview");
     assert!(
         linked_preview["flakeLock"]
@@ -292,6 +292,21 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
             .unwrap()
             .contains("rev-linked")
     );
+}
+
+#[test]
+fn update_discards_preview_from_older_discovery_rules() {
+    let h = TestHarness::new("preview-old-discovery-rules");
+    let path = h.repo_dir.join(".git/nfu/preview.json");
+    h.set_next_flake_lock("rev-preview", "sha256-preview=", "other-preview");
+    json_success(h.run_nfu(&["update", "--dry-run", "--json"]));
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["version"] = 1.into();
+    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    h.set_next_flake_lock("rev-new", "sha256-new=", "other-new");
+    let result = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(result["previewReused"], false);
+    assert!(h.read_flake_lock().contains("rev-new"));
 }
 
 #[test]

@@ -400,6 +400,69 @@ fn build_rejects_missing_invalid_or_stale_locks() {
 }
 
 #[test]
+fn build_validates_each_discovery_issue_before_publishing_outputs() {
+    let h = TestHarness::new("build-discovery-coverage");
+    rewrite_config(&h, |cfg| {
+        cfg.replace("mode = \"explicit\"", "mode = \"auto\"")
+            .replace("include = [\"qutebrowser\"]", "include = []")
+    });
+    write_stable_override(&h, "qutebrowser");
+    json_success(h.run_nfu(&["build", "--json", "--out-link", "result"]));
+    let link = h.repo_dir.join("result");
+    let previous_link = fs::read_link(&link).unwrap();
+    let previous_history = fs::read(history_path(&h)).unwrap();
+    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+    for (second, cause) in [
+        (
+            r#"{"attr":null,"checkAttr":null,"stage":"home.packages"}"#,
+            "home.packages",
+        ),
+        (
+            r#"{"attr":"other","checkAttr":null,"stage":"__nfuCheckAttr"}"#,
+            "other",
+        ),
+    ] {
+        h.set_state("partial-discovery", &format!(
+            r#"[{{"attr":"qutebrowser","checkAttr":"qutebrowser","stage":"primary drvPath"}},{second}]"#
+        ));
+        h.clear_state("nix-calls");
+        let stderr = failure(h.run_nfu(&["build", "--json", "--out-link", "result"]), 1);
+        assert!(
+            stderr.contains("host") && stderr.contains(cause),
+            "{stderr}"
+        );
+        let calls = nix_calls(&h);
+        assert!(
+            calls.iter().all(|call| !call.starts_with("build ")
+                && !call.starts_with("flake check")
+                && !call.starts_with("flake update")),
+            "{calls:?}"
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), previous_link);
+        assert_eq!(fs::read(history_path(&h)).unwrap(), previous_history);
+        assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+    }
+    h.set_state(
+        "partial-discovery",
+        r#"[{"attr":"qutebrowser","checkAttr":"qutebrowser","stage":"primary drvPath"}]"#,
+    );
+    h.clear_state("nix-calls");
+    json_success(h.run_nfu(&["build", "--json"]));
+    let records = history_records(&h);
+    let packages = &records.last().unwrap()["packages"];
+    assert_eq!(packages.as_object().unwrap().len(), 2);
+    assert_eq!(packages["fclones"]["source"], "primary");
+    assert_eq!(packages["qutebrowser"]["source"], "input");
+    assert_eq!(packages["qutebrowser"]["version"], "3.6.0");
+    assert!(
+        nix_calls(&h)
+            .iter()
+            .all(|call| !call.starts_with("flake update"))
+    );
+    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+}
+
+#[test]
 fn build_enforces_binary_only_selections() {
     let h = TestHarness::new("build-binary-firefox");
     rewrite_config(&h, |cfg| cfg.replace("qutebrowser", "firefox"));

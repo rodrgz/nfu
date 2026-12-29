@@ -7,8 +7,8 @@ use crate::policy::{EffectivePolicy, ManagedPackage};
 
 use super::{RunAction, RunPhase, RunReport};
 
-const VERSION: u32 = 1;
-const UPDATE_CACHE_VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const UPDATE_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

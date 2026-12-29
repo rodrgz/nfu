@@ -76,6 +76,26 @@ fn update_fast_path_skips_probes_when_unchanged_without_overrides_across_build_a
 }
 
 #[test]
+fn update_discards_cache_from_older_discovery_rules() {
+    let h = TestHarness::new("fast-path-old-discovery-rules");
+    json_success(h.run_nfu(&["update", "--json"]));
+    let path = h.repo_dir.join(".git/nfu/last-update.json");
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored["version"], 2);
+    stored["version"] = 1.into();
+    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    h.clear_state("nix-calls");
+    json_success(h.run_nfu(&["update", "--json"]));
+    let calls = nix_calls(&h);
+    assert!(
+        calls.iter().any(|call| call.starts_with("eval ")),
+        "{calls:?}"
+    );
+    let replaced: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(replaced["version"], 2);
+}
+
+#[test]
 fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
     let h = archive_fixture();
     rewrite_config(&h, |cfg| {

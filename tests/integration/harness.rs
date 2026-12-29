@@ -313,6 +313,10 @@ case "$sub" in
       exit 0
     fi
     if echo "$all_args" | grep -q "_internal.spec"; then
+      if [ -f "$STATE_DIR/fail-baseline-policy" ] && [ "$(qb_override_source)" = stable ]; then
+        echo "error: baseline policy unavailable" >&2
+        exit 1
+      fi
       echo "error: flake does not provide attribute 'config.programs.nfu._internal.spec'" >&2
       exit 1
     fi
@@ -347,10 +351,25 @@ case "$sub" in
     fi
     if echo "$all_args" | grep -q "nixosConfigurations.host" && echo "$all_args" | grep -q "mkTagOverlay"; then
       rev="$(cur_rev)"
-      if [ -f packages.txt ] && grep -q "fclones" packages.txt; then
-        printf '{{"packages":[{{"attr":"fclones","checkAttr":"fclones","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/44444444444444444444444444444444-fclones-%s.drv","version":"0.35.0"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}],"incomplete":false}}\n' "$rev" "$rev"
+      if [ -f "$STATE_DIR/fail-candidate-discovery" ] && [ "$(qb_override_source)" = primary ]; then
+        echo "error: candidate discovery unavailable" >&2
+        exit 1
+      fi
+      if [ -f "$STATE_DIR/fail-baseline-discovery" ] && [ "$(qb_override_source)" = stable ]; then
+        echo "error: baseline discovery unavailable" >&2
+        exit 1
+      fi
+      if [ -f "$STATE_DIR/partial-discovery" ]; then
+        unresolved="$(cat "$STATE_DIR/partial-discovery")"
+        printf '{{"packages":[{{"attr":"fclones","checkAttr":"fclones","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/44444444444444444444444444444444-fclones-%s.drv","version":"0.35.0"}}],"incomplete":true,"unresolved":%s}}\n' "$rev" "$unresolved"
+        exit 0
+      fi
+      if echo "$all_args" | grep -Fq 'exclude = [ "qutebrowser" ];'; then
+        printf '{{"packages":[],"incomplete":false,"unresolved":[]}}\n'
+      elif [ -f packages.txt ] && grep -q "fclones" packages.txt; then
+        printf '{{"packages":[{{"attr":"fclones","checkAttr":"fclones","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/44444444444444444444444444444444-fclones-%s.drv","version":"0.35.0"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}],"incomplete":false,"unresolved":[]}}\n' "$rev" "$rev"
       else
-        printf '{{"packages":[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}],"incomplete":false}}\n' "$rev"
+        printf '{{"packages":[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}],"incomplete":false,"unresolved":[]}}\n' "$rev"
       fi
       exit 0
     fi
@@ -435,7 +454,7 @@ case "$sub" in
         exit 0
       fi
       # Check scenario table by rev + src when qutebrowser, fclones, or check is requested
-      if echo "$all_args" | grep -q "fclones"; then
+      if echo "$all_args" | grep -q "fclones" && {{ [ ! -f "$STATE_DIR/partial-discovery" ] || ! echo "$all_args" | grep -q "qutebrowser"; }}; then
         rule_key="$rev:fclones:$src"
         rule="$(read_flag "rule-$rule_key" "ok")"
       elif echo "$all_args" | grep -q "\.check"; then

@@ -3,7 +3,7 @@ mod probe;
 pub(crate) mod tests;
 mod waterfall;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -124,6 +124,7 @@ pub(crate) trait PackageDiscoveryPort {
         cwd: &Path,
         target: &TargetConfig,
         packages: &PackagesConfig,
+        discovered_checks: &BTreeMap<String, String>,
     ) -> Result<Vec<ManagedPackage>, NixFailure>;
 }
 

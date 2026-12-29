@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::lockfile::{FlakeLock, LockfileError, OverrideEntry, OverrideReason, OverrideSource};
 use crate::policy::{
     CacheUrl, DiscoveredPackages, EffectivePolicy, FallbackStep, ManagedPackage, PackageMode,
-    PolicyError, RepoConfig, TargetConfig, TargetType,
+    PackagesConfig, PolicyError, RepoConfig, TargetConfig, TargetType,
 };
 
 use super::{
@@ -229,38 +229,123 @@ pub(crate) fn discover_packages(
         }
     } else {
         Ok(DiscoveredPackages {
-            packages: nix.resolve_explicit_packages(wt_path, target, &policy.packages)?,
-            incomplete: false,
+            packages: nix.resolve_explicit_packages(
+                wt_path,
+                target,
+                &policy.packages,
+                &BTreeMap::new(),
+            )?,
+            unresolved: Vec::new(),
         })
     }
 }
 
-pub(super) fn probe_baseline_packages_in_candidate(
-    nix: &dyn BuildProbePort,
-    wt_path: &Path,
+pub(super) fn recover_discovery(
+    nix: &dyn PackageDiscoveryPort,
+    cwd: &Path,
     target: &TargetConfig,
-    base_pkgs: &[ManagedPackage],
-) -> Result<Vec<ManagedPackage>, NixFailure> {
-    let mut out = Vec::with_capacity(base_pkgs.len());
-    for p in base_pkgs {
-        let mut next = p.clone();
-        if let Ok(inst) = target.pkg_installable(&p.check_attr) {
-            let drv_attr = format!("{inst}.drvPath");
-            match nix.eval_raw(wt_path, &drv_attr) {
-                Ok(drv) => {
-                    next.eval_ok = true;
-                    next.drv_path = drv;
-                }
-                Err(e) if e.aborts_resolution() => return Err(e),
-                Err(_) => {
-                    next.eval_ok = false;
-                    next.drv_path = String::new();
-                }
-            }
+    policy: &PackagesConfig,
+    report: &mut DiscoveredPackages,
+    mut required: BTreeMap<String, Option<String>>,
+) -> Result<(), NixFailure> {
+    let mut reported_checks = BTreeMap::new();
+    for issue in &report.unresolved {
+        let unresolved = |cause: &str| {
+            NixFailure::validation(
+                "recover package discovery",
+                format!("{}: {cause}", issue.describe(&target.name)),
+            )
+        };
+        let attr = issue
+            .attr
+            .as_ref()
+            .ok_or_else(|| unresolved("package identity is unknown"))?;
+        let check = required.entry(attr.clone()).or_default();
+        if policy
+            .policy
+            .get(attr)
+            .is_some_and(|entry| entry.check_attr.is_some())
+        {
+            // The explicit policy takes precedence over discovery hints.
+            continue;
         }
-        out.push(next);
+        let listed = report.packages.iter().find(|package| &package.attr == attr);
+        if let Some(candidate) = &issue.check_attr {
+            let previous = reported_checks
+                .insert(attr, candidate)
+                .or_else(|| listed.map(|pkg| &pkg.check_attr));
+            if let Some(other) = previous.filter(|other| *other != candidate && *other != attr) {
+                if candidate != attr {
+                    return Err(unresolved("conflicting check attributes"));
+                }
+                reported_checks.insert(attr, other);
+                *check = Some(other.clone());
+            } else {
+                *check = Some(candidate.clone());
+            }
+        } else if let Some(pkg) = listed.filter(|_| !policy.include.contains(attr)) {
+            *check = Some(pkg.check_attr.clone());
+        }
     }
-    Ok(out)
+    for issue in &report.unresolved {
+        if let Some(attr) = &issue.attr
+            && required[attr].is_none()
+            && !policy.include.contains(attr)
+            && !policy
+                .policy
+                .get(attr)
+                .is_some_and(|entry| entry.check_attr.is_some())
+        {
+            return Err(NixFailure::validation(
+                "recover package discovery",
+                format!(
+                    "{}: check attribute is unknown",
+                    issue.describe(&target.name)
+                ),
+            ));
+        }
+    }
+    if required.is_empty() {
+        return Ok(());
+    }
+
+    let mut recovery_policy = policy.clone();
+    recovery_policy.include = required.keys().cloned().collect();
+    let checks = required
+        .into_iter()
+        .filter_map(|(attr, check)| check.map(|check| (attr, check)))
+        .collect();
+    let recovered = nix
+        .resolve_explicit_packages(cwd, target, &recovery_policy, &checks)
+        .map_err(|error| {
+            let context = report.unresolved.first().map_or_else(
+                || format!("resolve locked packages for target '{}'", target.name),
+                |issue| issue.describe(&target.name),
+            );
+            error.with_context(&context)
+        })?;
+
+    for attr in &recovery_policy.include {
+        if !recovered.iter().any(|package| &package.attr == attr) {
+            return Err(NixFailure::validation(
+                "recover package discovery",
+                format!(
+                    "target '{}' could not resolve package '{attr}' for discovery coverage",
+                    target.name
+                ),
+            ));
+        }
+    }
+    report
+        .packages
+        .retain(|package| !recovery_policy.include.contains(&package.attr));
+    report.packages.extend(
+        recovered
+            .into_iter()
+            .filter(|pkg| recovery_policy.include.contains(&pkg.attr)),
+    );
+    report.packages.sort_by(|a, b| a.attr.cmp(&b.attr));
+    Ok(())
 }
 
 pub(crate) struct LockedPackages<'a> {
@@ -281,19 +366,44 @@ pub(crate) fn validate_locked_packages(
     if !selected.fallback.enable {
         selected.packages.mode = PackageMode::Explicit;
     }
-    let mut packages = discover_packages(nix, context.cwd, context.target, &selected)?.packages;
-    selected.packages.include = context
+    let mut report =
+        discover_packages(nix, context.cwd, context.target, &selected).map_err(|error| {
+            error.with_context(&format!(
+                "discover packages for target '{}'",
+                context.target.name
+            ))
+        })?;
+    let missing_overrides = context
         .overrides
         .keys()
-        .filter(|attr| !packages.iter().any(|package| &package.attr == *attr))
-        .cloned()
+        .filter(|attr| !report.packages.iter().any(|package| &package.attr == *attr))
+        .map(|attr| (attr.clone(), None))
         .collect();
-    if !selected.packages.include.is_empty() {
-        packages.extend(nix.resolve_explicit_packages(
-            context.cwd,
-            context.target,
-            &selected.packages,
-        )?);
+    recover_discovery(
+        nix,
+        context.cwd,
+        context.target,
+        &selected.packages,
+        &mut report,
+        missing_overrides,
+    )?;
+    let DiscoveredPackages {
+        mut packages,
+        unresolved,
+    } = report;
+    for issue in &unresolved {
+        if packages
+            .iter()
+            .any(|package| issue.attr.as_ref() == Some(&package.attr) && !package.eval_ok)
+        {
+            return Err(NixFailure::validation(
+                "verify package discovery coverage",
+                format!(
+                    "{}: package evaluation failed on the locked pair",
+                    issue.describe(&context.target.name)
+                ),
+            ));
+        }
     }
 
     let allow_primary_build = !context.policy.fallback.enable
@@ -329,6 +439,9 @@ pub(crate) fn validate_locked_packages(
             realize_locked_binary(nix, &context, index, &installables, entry, &label)?;
         } else if context.policy.packages.include.contains(&package.attr)
             || package.check_attr != package.attr
+            || unresolved
+                .iter()
+                .any(|issue| issue.attr.as_ref() == Some(&package.attr))
         {
             nix.realize_packages(
                 context.cwd,

@@ -421,6 +421,103 @@ fn update_locked_validates_secondary_base_drv_path_even_with_separate_check_attr
 }
 
 #[test]
+fn update_requires_package_coverage_before_promoting_or_saving_preview() {
+    let h = TestHarness::new("update-discovery-coverage");
+    rewrite_config(&h, |cfg| {
+        cfg.replace("mode = \"explicit\"", "mode = \"auto\"")
+            .replace("include = [\"qutebrowser\"]", "include = []")
+            .replace(
+                "enable = true",
+                "enable = true\norder = [\"primary\", \"secondary\"]",
+            )
+    });
+    write_stable_override(&h, "qutebrowser");
+    json_success(h.run_nfu(&["build", "--json"]));
+    let before = (
+        h.read_flake_lock(),
+        h.read_nfu_lock(),
+        fs::read(history_path(&h)).unwrap(),
+    );
+    let known = r#"[{"attr":"qutebrowser","checkAttr":"qutebrowser","stage":"meta.position"}]"#;
+    let unknown = r#"[{"attr":"qutebrowser","checkAttr":"qutebrowser","stage":"meta.position"},
+        {"attr":null,"checkAttr":null,"stage":"home-manager.users"}]"#;
+    for flags in [
+        vec!["--locked"],
+        vec!["--locked", "--dry-run"],
+        vec!["--dry-run"],
+        vec![],
+    ] {
+        let mut args = vec!["update", "--json"];
+        args.extend(flags);
+        for (flag, cause, pending) in [
+            ("fail-baseline-policy", "baseline policy unavailable", known),
+            (
+                "fail-baseline-discovery",
+                "baseline discovery unavailable",
+                known,
+            ),
+            (
+                "fail-candidate-discovery",
+                "candidate discovery unavailable",
+                known,
+            ),
+            ("", "home-manager.users", unknown),
+        ] {
+            h.set_state("partial-discovery", pending);
+            if !flag.is_empty() {
+                h.set_state(flag, "1");
+            }
+            let stderr = failure(h.run_nfu(&args), 1);
+            assert!(
+                stderr.contains("host") && stderr.contains(cause),
+                "{stderr}"
+            );
+            if flag.starts_with("fail-baseline") {
+                assert!(
+                    stderr.contains("meta.position") && stderr.contains("qutebrowser"),
+                    "{stderr}"
+                );
+            }
+            assert_eq!(
+                (
+                    h.read_flake_lock(),
+                    h.read_nfu_lock(),
+                    fs::read(history_path(&h)).unwrap()
+                ),
+                before
+            );
+            assert!(!h.repo_dir.join(".git/nfu/preview.json").exists());
+            if !flag.is_empty() {
+                h.clear_state(flag);
+            }
+        }
+    }
+
+    h.set_state("partial-discovery", known);
+    h.set_state("rule-rev-init:primary", "cache-miss");
+    let preview = json_success(h.run_nfu(&["update", "--locked", "--dry-run", "--json"]));
+    assert_eq!(
+        preview["activeOverrides"]["qutebrowser"]["input"],
+        "nixpkgs-stable"
+    );
+    assert_eq!(h.read_nfu_lock(), before.1);
+    let prepared = json_success(h.run_nfu(&["update", "--locked", "--json"]));
+    assert_eq!(prepared["transitions"][0]["kind"], "kept");
+
+    // Changing the policy excludes the pending package from automatic discovery.
+    h.clear_state("partial-discovery");
+    rewrite_config(&h, |cfg| {
+        cfg.replace("include = []", "include = []\nexclude = [\"qutebrowser\"]")
+    });
+    let excluded = json_success(h.run_nfu(&["update", "--locked", "--json"]));
+    assert_eq!(
+        removal_reason(&excluded, "qutebrowser"),
+        "override removed (not in managed package list)"
+    );
+    assert_eq!(fs::read(history_path(&h)).unwrap(), before.2);
+}
+
+#[test]
 fn update_locked_reports_accurate_removed_override_reasons() {
     let h = TestHarness::new("removed-override-reasons");
     let cfg_path = h.repo_dir.join("nfu.toml");

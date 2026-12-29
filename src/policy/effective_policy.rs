@@ -18,11 +18,31 @@ pub(crate) struct EffectivePolicy {
     pub(crate) packages: PackagesConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DiscoveredPackages {
     pub(crate) packages: Vec<ManagedPackage>,
-    pub(crate) incomplete: bool,
+    pub(crate) unresolved: Vec<UnresolvedPackage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnresolvedPackage {
+    pub(crate) attr: Option<String>,
+    pub(crate) check_attr: Option<String>,
+    pub(crate) stage: String,
+}
+
+impl UnresolvedPackage {
+    pub(crate) fn describe(&self, target: &str) -> String {
+        let package = self.attr.as_ref().map_or_else(
+            || "an unidentified package".into(),
+            |attr| format!("package '{attr}'"),
+        );
+        format!(
+            "discovery for target '{target}' could not classify {package} at {}",
+            self.stage
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,15 +259,32 @@ pub(crate) fn parse_discovered_packages(value: &Value) -> Result<DiscoveredPacka
     #[serde(rename_all = "camelCase")]
     struct RawDiscoveryReport {
         packages: Value,
-        #[serde(default)]
         incomplete: bool,
+        unresolved: Vec<UnresolvedPackage>,
     }
     let raw = RawDiscoveryReport::deserialize(value).map_err(|err| {
         PolicyError::Invalid(format!("invalid discovered packages report: {err}"))
     })?;
+    if raw.incomplete == raw.unresolved.is_empty()
+        || raw.unresolved.iter().any(|failure| {
+            failure.stage.trim().is_empty()
+                || failure
+                    .attr
+                    .as_ref()
+                    .is_some_and(|attr| attr.trim().is_empty())
+                || failure
+                    .check_attr
+                    .as_ref()
+                    .is_some_and(|attr| attr.trim().is_empty() || failure.attr.is_none())
+        })
+    {
+        return Err(PolicyError::Invalid(
+            "inconsistent discovered packages report".into(),
+        ));
+    }
     Ok(DiscoveredPackages {
         packages: parse_managed_packages(&raw.packages)?,
-        incomplete: raw.incomplete,
+        unresolved: raw.unresolved,
     })
 }
 
@@ -627,6 +664,38 @@ attr = "nixosConfigurations.host"
         // fallback.enable = false -> [Primary]
         let disabled = config("enable = false").unwrap();
         assert_eq!(disabled.fallback_policy().fallback_steps(), vec![Primary]);
+    }
+
+    #[test]
+    fn discovery_report_distinguishes_absence_and_unresolved_packages() {
+        let empty = serde_json::json!({"packages": [], "incomplete": false, "unresolved": []});
+        assert_eq!(
+            parse_discovered_packages(&empty).unwrap(),
+            DiscoveredPackages::default()
+        );
+        let partial = serde_json::json!({
+            "packages": [{"attr": "healthy", "evalOk": true}],
+            "incomplete": true,
+            "unresolved": [
+                {"attr": "hello", "checkAttr": "hello.fhs", "stage": "meta.position"},
+                {"attr": null, "checkAttr": null, "stage": "home-manager.users"}
+            ]
+        });
+        let report = parse_discovered_packages(&partial).unwrap();
+        assert_eq!(report.packages[0].attr, "healthy");
+        assert_eq!(report.unresolved[0].attr.as_deref(), Some("hello"));
+        assert_eq!(
+            report.unresolved[0].check_attr.as_deref(),
+            Some("hello.fhs")
+        );
+        assert_eq!(report.unresolved[1].attr, None);
+        for mut invalid in [empty, partial.clone()] {
+            invalid["incomplete"] = (!invalid["incomplete"].as_bool().unwrap()).into();
+            assert!(parse_discovered_packages(&invalid).is_err());
+        }
+        let mut invalid = partial;
+        invalid["unresolved"][1]["checkAttr"] = "unattributed".into();
+        assert!(parse_discovered_packages(&invalid).is_err());
     }
 
     #[test]

@@ -547,6 +547,18 @@ let
     target = syntheticFhsTarget;
     mode = "auto";
   };
+  syntheticReport =
+    config:
+    nfuLib.discoverFromTargetReport {
+      target = {
+        inherit config;
+        pkgs = syntheticFhsPkgs;
+      };
+    };
+  taggedOther = syntheticFhsPkgs.other // {
+    __nfuAttr = "other";
+    __nfuCheckAttr = "other";
+  };
   goldenValidDir = ../fixtures/lock-v1/valid;
   goldenInvalidDir = ../fixtures/lock-v1/invalid;
   goldenValidFiles = builtins.sort builtins.lessThan (
@@ -901,12 +913,74 @@ in
     {
       condition =
         syntheticBrokenReport.incomplete == true
+        &&
+          syntheticBrokenReport.unresolved == [
+            {
+              attr = "brokenApp";
+              checkAttr = "brokenApp";
+              stage = "drvPath";
+            }
+          ]
         && builtins.length syntheticBrokenReport.packages == 1
         && (builtins.head syntheticBrokenReport.packages).attr == "other"
         && syntheticHealthyReport.incomplete == false
         && builtins.length syntheticHealthyReport.packages == 1
         && (builtins.head syntheticHealthyReport.packages).attr == "fhsApp";
-      message = "discoverFromTargetReport must mark incomplete=true when a home.packages candidate throws and incomplete=false when healthy";
+      message = "discoverFromTargetReport must identify the failing package and retain its healthy sibling";
+    }
+    {
+      condition =
+        syntheticReport {
+          home.packages = [ ];
+          programs.disabled = {
+            enable = false;
+            package = throw "disabled package must stay lazy";
+          };
+        } == {
+          packages = [ ];
+          unresolved = [ ];
+          incomplete = false;
+        };
+      message = "empty discovery and disabled programs must be classified as complete";
+    }
+    {
+      condition =
+        (syntheticReport {
+          home.packages = [ (throw "no package identity") ];
+          home-manager.users = {
+            broken = throw "broken user";
+            healthy.home.packages = [ taggedOther ];
+          };
+        }).unresolved == [
+          {
+            attr = null;
+            checkAttr = null;
+            stage = "home-manager.users.broken";
+          }
+          {
+            attr = null;
+            checkAttr = null;
+            stage = "__nfuAttr";
+          }
+        ];
+      message = "broken users and unevaluated packages must be reported without a package name";
+    }
+    {
+      condition =
+        (syntheticReport {
+          home.packages = [ ];
+          programs.example = {
+            enable = throw "enable unavailable";
+            package = taggedOther;
+          };
+        }).unresolved == [
+          {
+            attr = "other";
+            checkAttr = "other";
+            stage = "programs.example.enable";
+          }
+        ];
+      message = "a program enable error must preserve the tagged package identity";
     }
   ];
 

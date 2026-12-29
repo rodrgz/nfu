@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -51,6 +52,7 @@ pub(crate) fn resolve_explicit_packages(
     cwd: &Path,
     target: &TargetConfig,
     packages_cfg: &PackagesConfig,
+    discovered_checks: &BTreeMap<String, String>,
 ) -> Result<Vec<ManagedPackage>, NixFailure> {
     if packages_cfg.include.is_empty() {
         return Ok(Vec::new());
@@ -67,6 +69,10 @@ pub(crate) fn resolve_explicit_packages(
         }
     })?;
 
+    let mut checks = String::new();
+    for (attr, check) in discovered_checks {
+        let _ = write!(checks, "{} = {}; ", nix_string(attr), nix_string(check));
+    }
     let apply = format!(
         r"pkgs:
 let
@@ -77,6 +83,7 @@ in discovery.discoverExplicit {{
   inherit pkgs;
   include = [ {include} ];
   policy = {{ {policy} }};
+  discoveredChecks = {{ {checks} }};
 }}",
         discovery = DISCOVERY_NIX,
         include = nix_strings(&packages_cfg.include),

@@ -95,6 +95,7 @@ impl PackageDiscoveryPort for TestNix {
         _: &Path,
         _: &TargetConfig,
         _: &PackagesConfig,
+        _: &BTreeMap<String, String>,
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
         match self.discovery_failure {
             Some(kind) => Err(failure(kind)),
@@ -461,7 +462,7 @@ fn evaluate_with_releases(
             writes.borrow_mut().push(lock.clone());
             Ok(())
         },
-        discover_baseline: &|_| Ok(vec![package(false)]),
+        discover_baseline: &|| unreachable!(),
         verbose: false,
     })
 }
@@ -600,33 +601,6 @@ fn aborts_without_fallback(failure_kind: NixFailureKind, expected_kind: EvalFail
     assert!(matches!(result, Err(ref diag) if diag.kind == expected_kind));
     assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
     assert_eq!(history.lookups.get(), 0);
-}
-
-#[test]
-fn baseline_probe_propagates_network_inconclusive() {
-    baseline_probe_failure(
-        NixFailureKind::NetworkInconclusive,
-        EvalFailureKind::Network,
-    );
-}
-
-#[test]
-fn baseline_probe_propagates_interruption() {
-    baseline_probe_failure(NixFailureKind::Interrupted, EvalFailureKind::Interrupted);
-}
-
-fn baseline_probe_failure(failure_kind: NixFailureKind, expected_kind: EvalFailureKind) {
-    let nix = TestNix {
-        discovery_failure: Some(NixFailureKind::EvalOrBuildFailure),
-        raw_failure: Some(failure_kind),
-        ..Default::default()
-    };
-    let mut writes = Vec::new();
-    let result = evaluate(&nix, &TestHistory::default(), &mut writes);
-    assert!(
-        matches!(result, Err(ref diag) if diag.kind == expected_kind && diag.log.contains("fixture stderr"))
-    );
-    assert_eq!(writes.len(), 1);
 }
 
 #[test]
@@ -1025,7 +999,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
             writes.borrow_mut().push(lock.clone());
             Ok(())
         },
-        discover_baseline: &|_| Ok(vec![package(false)]),
+        discover_baseline: &|| unreachable!(),
         verbose: false,
     })
     .err()
@@ -1060,7 +1034,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         candidate_flake_lock: &candidate_flake_lock,
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
-        discover_baseline: &|_| Ok(vec![package(false)]),
+        discover_baseline: &|| unreachable!(),
         verbose: false,
     })
     .expect("should fall through to LKG");
@@ -1085,7 +1059,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         candidate_flake_lock: &candidate_flake_lock,
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
-        discover_baseline: &|_| Ok(vec![package(false)]),
+        discover_baseline: &|| unreachable!(),
         verbose: false,
     })
     .expect("primary passing should ignore missing secondary");
@@ -1235,6 +1209,7 @@ attr = "nixosConfigurations.host"
             _: &Path,
             _: &TargetConfig,
             packages: &PackagesConfig,
+            _: &BTreeMap<String, String>,
         ) -> Result<Vec<ManagedPackage>, NixFailure> {
             *self.seen_include.borrow_mut() = packages.include.clone();
             Ok(packages
@@ -1375,7 +1350,7 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
                 candidate_flake_lock: &candidate_flake_lock,
                 worktree_lock: NfuLock::empty(),
                 write_lock: &|_| Ok(()),
-                discover_baseline: &|_| unreachable!(),
+                discover_baseline: &|| unreachable!(),
                 verbose: false,
             },
             &policy,
@@ -1417,7 +1392,7 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
                 reused_writes.borrow_mut().push(lock.clone());
                 Ok(())
             },
-            discover_baseline: &|_| unreachable!(),
+            discover_baseline: &|| unreachable!(),
             verbose: false,
         },
         &policy,
@@ -1603,7 +1578,7 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
             candidate_flake_lock: &candidate_flake_lock,
             worktree_lock: NfuLock::empty(),
             write_lock: &|_| Ok(()),
-            discover_baseline: &|_| unreachable!(),
+            discover_baseline: &|| unreachable!(),
             verbose: false,
         },
         &lkg_policy,
@@ -1827,11 +1802,11 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
         checks: false,
     };
     cfg.targets.insert(target.name.clone(), target.clone());
-    let policy = cfg.fallback_policy();
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
 
     struct AutoDiscoveryNix {
         incomplete: bool,
+        recovery_failure: Option<NixFailureKind>,
         candidate_packages: Vec<ManagedPackage>,
         broken_attr: Option<String>,
         override_active: Cell<bool>,
@@ -1883,16 +1858,36 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
         ) -> Result<DiscoveredPackages, NixFailure> {
             Ok(DiscoveredPackages {
                 packages: self.candidate_packages.clone(),
-                incomplete: self.incomplete,
+                unresolved: serde_json::from_value(if self.incomplete {
+                    serde_json::json!([{"attr":"brokenOnPrimary","checkAttr":"brokenOnPrimary","stage":"drvPath"}])
+                } else {
+                    serde_json::json!([])
+                }).unwrap(),
             })
         }
         fn resolve_explicit_packages(
             &self,
             _: &Path,
             _: &TargetConfig,
-            _: &PackagesConfig,
+            config: &PackagesConfig,
+            checks: &BTreeMap<String, String>,
         ) -> Result<Vec<ManagedPackage>, NixFailure> {
-            unreachable!()
+            if let Some(kind) = self.recovery_failure {
+                return Err(failure(kind));
+            }
+            Ok(config
+                .include
+                .iter()
+                .map(|attr| {
+                    let mut package = named_package(attr, false);
+                    package.check_attr.clone_from(&checks[attr]);
+                    if self.broken_attr.as_ref() == Some(attr) && !self.override_active.get() {
+                        package.eval_ok = false;
+                        package.drv_path.clear();
+                    }
+                    package
+                })
+                .collect())
         }
     }
 
@@ -1984,6 +1979,7 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
     //    (resolving via Secondary), while skipping excludedPkg.
     let nix_incomplete = AutoDiscoveryNix {
         incomplete: true,
+        recovery_failure: None,
         candidate_packages: vec![named_package("healthy", false)],
         broken_attr: Some("brokenOnPrimary".to_string()),
         override_active: Cell::new(false),
@@ -1992,32 +1988,36 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
             Ok(DryRunPlan::default()),
         ])),
     };
-    let _ = policy;
     let baseline_calls = Cell::new(0usize);
-    let eval_incomplete = evaluate_candidate_in_worktree(&EvaluationContext {
-        nix: &nix_incomplete,
-        releases: &TestReleaseArchive::default(),
-        history: &TestHistory::default(),
-        observer: &TestObserver,
-        worktree: Path::new("/worktree"),
-        config: &cfg,
-        target: &target,
-        candidate_flake_lock: &candidate_flake_lock,
-        worktree_lock: NfuLock::empty(),
-        write_lock: &|lock| {
-            nix_incomplete.override_active.set(
-                lock.effective_overrides(&target.name)
-                    .contains_key("brokenOnPrimary"),
-            );
-            Ok(())
-        },
-        discover_baseline: &|_| {
-            baseline_calls.set(baseline_calls.get() + 1);
-            Ok(baseline_pkgs.clone())
-        },
-        verbose: false,
-    })
-    .unwrap();
+    let evaluate_partial = |nix: &AutoDiscoveryNix| {
+        evaluate_candidate_in_worktree(&EvaluationContext {
+            nix,
+            releases: &TestReleaseArchive::default(),
+            history: &TestHistory::default(),
+            observer: &TestObserver,
+            worktree: Path::new("/worktree"),
+            config: &cfg,
+            target: &target,
+            candidate_flake_lock: &candidate_flake_lock,
+            worktree_lock: NfuLock::empty(),
+            write_lock: &|lock| {
+                nix.override_active.set(
+                    lock.effective_overrides(&target.name)
+                        .contains_key("brokenOnPrimary"),
+                );
+                Ok(())
+            },
+            discover_baseline: &|| {
+                baseline_calls.set(baseline_calls.get() + 1);
+                Ok(DiscoveredPackages {
+                    packages: baseline_pkgs.clone(),
+                    unresolved: Vec::new(),
+                })
+            },
+            verbose: false,
+        })
+    };
+    let eval_incomplete = evaluate_partial(&nix_incomplete).unwrap();
     assert_eq!(baseline_calls.get(), 1);
     assert!(matches!(
         eval_incomplete
@@ -2038,9 +2038,31 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
             .contains("healthy")
     );
 
+    for (failure_kind, expected_kind) in [
+        (
+            NixFailureKind::NetworkInconclusive,
+            EvalFailureKind::Network,
+        ),
+        (NixFailureKind::Interrupted, EvalFailureKind::Interrupted),
+    ] {
+        let failing = AutoDiscoveryNix {
+            incomplete: true,
+            recovery_failure: Some(failure_kind),
+            candidate_packages: vec![named_package("healthy", false)],
+            broken_attr: Some("brokenOnPrimary".into()),
+            override_active: Cell::new(false),
+            dry_runs: RefCell::new(VecDeque::new()),
+        };
+        assert!(matches!(
+            evaluate_partial(&failing),
+            Err(diag) if diag.kind == expected_kind && diag.log.contains("fixture stderr")
+        ));
+    }
+
     // 2. incomplete == false: removed/absent baseline package is NOT re-introduced.
     let nix_complete = AutoDiscoveryNix {
         incomplete: false,
+        recovery_failure: None,
         candidate_packages: vec![named_package("healthy", false)],
         broken_attr: None,
         override_active: Cell::new(false),
@@ -2057,7 +2079,7 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
         candidate_flake_lock: &candidate_flake_lock,
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
-        discover_baseline: &|_| panic!("baseline discovery must not run when complete"),
+        discover_baseline: &|| panic!("baseline discovery must not run when complete"),
         verbose: false,
     })
     .unwrap();

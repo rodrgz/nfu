@@ -495,6 +495,7 @@ impl PackageDiscoveryPort for MockNix<'_> {
         _: &Path,
         _: &TargetConfig,
         config: &PackagesConfig,
+        _: &BTreeMap<String, String>,
     ) -> NixResult<Vec<ManagedPackage>> {
         self.discovery_calls.set(self.discovery_calls.get() + 1);
         if config.include.is_empty() {
