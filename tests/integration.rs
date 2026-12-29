@@ -4682,3 +4682,32 @@ fn sensitive_cache_url_never_persists_in_preview_or_update_cache_even_with_fallb
         }
     }
 }
+
+#[test]
+fn update_after_build_does_not_invalidate_nfu_lock_with_history_counts() {
+    let h = TestHarness::new("no-self-invalidation-loop");
+    h.set_state("rule-rev-init:primary", "cache-miss");
+
+    // 1. First update opens secondary because there is no prior primary history.
+    let first = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(first["transitions"][0]["kind"], "opened");
+    let lock_after_first = h.read_nfu_lock();
+    assert!(
+        !lock_after_first.contains("history record(s)"),
+        "volatile history counts must not be written to nfu.lock: {lock_after_first}"
+    );
+
+    // 2. Build records a secondary receipt in history.jsonl; status becomes validated.
+    json_success(h.run_nfu(&["build", "--json"]));
+    let status_before = json_success(h.run_nfu(&["status", "--json"]));
+    assert_eq!(status_before["lockPairStatus"], "validated");
+
+    // 3. Re-running update without upstream changes must keep nfu.lock byte-identical and status validated.
+    let second = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(second["flakeLockChanged"], false);
+    assert_eq!(second["nfuLockChanged"], false);
+    assert_eq!(h.read_nfu_lock(), lock_after_first);
+
+    let status_after = json_success(h.run_nfu(&["status", "--json"]));
+    assert_eq!(status_after["lockPairStatus"], "validated");
+}

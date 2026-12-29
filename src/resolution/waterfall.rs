@@ -939,12 +939,18 @@ fn candidate_for_step(
                 .last_working_primary(&context.target.name, &policy.inputs.primary, &pkg.attr)
                 .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?
             else {
-                let message = context.history.primary_history_diagnostic(
-                    &context.target.name,
-                    &policy.inputs.primary,
-                    &pkg.attr,
-                );
-                return Ok(Candidate::Skip(message));
+                if context.verbose {
+                    let diagnostic = context.history.primary_history_diagnostic(
+                        &context.target.name,
+                        &policy.inputs.primary,
+                        &pkg.attr,
+                    );
+                    context.observer.emit(RunEvent::Verbose(&diagnostic));
+                }
+                return Ok(Candidate::Skip(format!(
+                    "no validated primary revision in local history for '{}'",
+                    policy.inputs.primary
+                )));
             };
             let label = format!("last-known-good ({})", record.locked.short_rev());
             (
@@ -979,8 +985,9 @@ fn candidate_for_step(
                     "{description}: exhausted {index} earlier releases"
                 )));
             };
+            let channel_label = short_channel_label(&channel);
             let label = format!(
-                "{channel} {}/{limit} ({}) {step}",
+                "{channel_label} {}/{limit} ({}) {step}",
                 index + 1,
                 locked.short_rev()
             );
@@ -988,4 +995,16 @@ fn candidate_for_step(
         }
     };
     Ok(Candidate::Probe(source, label))
+}
+
+fn short_channel_label(description: &str) -> &str {
+    let Some((name, rest)) = description.split_once(' ') else {
+        return description;
+    };
+    let rev = rest.split_once(' ').map_or(rest, |(sha, _)| sha);
+    if rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        name
+    } else {
+        description
+    }
 }

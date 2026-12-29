@@ -80,7 +80,7 @@ pub(crate) struct OverrideEntry {
 
 impl OverrideEntry {
     pub(crate) fn semantic_eq(&self, other: &Self) -> bool {
-        self.source == other.source && self.reason == other.reason && self.detail == other.detail
+        self.source == other.source && self.reason == other.reason
     }
 }
 
@@ -417,6 +417,18 @@ mod tests {
         let error =
             NfuLock::new(2, BTreeMap::new(), BTreeMap::new()).expect_err("unsupported version");
         assert!(error.to_string().contains("unsupported version 2"));
+    }
+
+    #[test]
+    fn semantic_eq_ignores_detail_when_source_and_reason_match() {
+        let mut a = input_override("nixpkgs-stable");
+        a.detail = "first diagnostic".to_string();
+        let mut b = input_override("nixpkgs-stable");
+        b.detail = "second diagnostic".to_string();
+        assert!(a.semantic_eq(&b));
+
+        b.reason = OverrideReason::BuildFailure;
+        assert!(!a.semantic_eq(&b));
     }
 
     #[test]

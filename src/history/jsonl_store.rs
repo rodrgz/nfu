@@ -196,11 +196,12 @@ impl HistoryReadPort for JsonlHistoryStore {
     }
 
     fn primary_history_diagnostic(&self, target: &str, primary: &str, package: &str) -> String {
-        // Called after last_working_primary has loaded the index.
-        let index = self.index.borrow();
+        let Ok(index) = self.load_index() else {
+            return format!("no package history available for primary '{primary}'");
+        };
         let counts = index
-            .as_ref()
-            .and_then(|idx| idx.inputs_by_target.get(target))
+            .inputs_by_target
+            .get(target)
             .and_then(|by_pkg| by_pkg.get(package));
         let mut total = 0usize;
         let mut sources = String::new();
@@ -480,6 +481,12 @@ mod tests {
         for _ in 0..15 {
             store.append(&secondary).unwrap();
         }
+        let store = JsonlHistoryStore::new(temp.path());
+        assert!(
+            store
+                .primary_history_diagnostic("host", "nixpkgs", "fclones")
+                .contains("15 history record(s) [nixpkgs-stable: 15]")
+        );
         assert!(
             store
                 .last_working_primary("host", "nixpkgs", "fclones")
