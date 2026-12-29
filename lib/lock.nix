@@ -235,9 +235,7 @@ let
                 checkedTarget = assertAllowedKeys "targets.${targetName}" allowedTargetFields targetEntry;
               in
               builtins.seq checkedTarget {
-                overrides = validateOverridesMap "targets.${targetName}.overrides" (
-                  checkedTarget.overrides or { }
-                );
+                overrides = validateOverridesMap "targets.${targetName}.overrides" (checkedTarget.overrides or { });
               }
           ) rawTargets;
     in
