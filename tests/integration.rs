@@ -1105,6 +1105,34 @@ fn sigint_and_sigterm_cleanup_the_isolated_worktree() {
 }
 
 #[test]
+fn rollback_input_restores_shared_pins_and_discards_preview_offline() {
+    let h = TestHarness::new("rollback-shared");
+    rewrite_config(&h, |cfg| {
+        cfg + "\n[targets.other]\ntype = \"nixos\"\nattr = \"nixosConfigurations.other\"\n"
+    });
+    let pin = include_str!("fixtures/lock-v1/valid/release-target.json");
+    fs::write(h.repo_dir.join("nfu.lock"), pin).unwrap();
+    h.git(&["commit", "-am", "test: pin release"]);
+    fs::write(
+        h.repo_dir.join("nfu.lock"),
+        r#"{"version":1,"overrides":{}}"#,
+    )
+    .unwrap();
+    fs::write(
+        h.repo_dir.join("flake.lock"),
+        make_flake_lock("rev-init", "sha256-init=", "other-new"),
+    )
+    .unwrap();
+    let preview = h.repo_dir.join(".git/nfu/preview.json");
+    fs::create_dir_all(preview.parent().unwrap()).unwrap();
+    fs::write(&preview, "expired").unwrap();
+    success(h.run_nfu(&["rollback", "--input", "other"]));
+    assert_eq!(h.read_nfu_lock(), pin);
+    assert!(!preview.exists());
+    assert!(nix_calls(&h).is_empty());
+}
+
+#[test]
 fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     let h = TestHarness::new("rollback");
     let head0 = h.git(&["rev-parse", "HEAD"]).trim().to_string();
@@ -1132,7 +1160,7 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head0);
 
     // 2. User commits locks with any message (even mixed with other files) ->
-    // rollback --input other reverts other + child_other in working tree, keeping nixpkgs + nfu.lock.
+    // A last-known-good pin requires restoring nfu.lock even for an unrelated TOML input.
     let out_u2 = h.run_nfu(&["update"]);
     assert!(out_u2.status.success());
     fs::write(h.repo_dir.join("notes.txt"), "mixed commit\n").unwrap();
@@ -1151,7 +1179,7 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     assert!(lock_after_one.contains("\"rev\": \"rev-NC\""));
     assert!(lock_after_one.contains("\"rev\": \"other-init\""));
     assert!(lock_after_one.contains("\"rev\": \"child-other-init\""));
-    assert!(h.read_nfu_lock().contains("last-known-good"));
+    assert!(!h.read_nfu_lock().contains("last-known-good"));
     h.git(&["commit", "-am", "chore: keep partial rollback"]);
 
     // 3. After another lock update + a later unrelated commit, rollback --all finds the last
@@ -1175,7 +1203,7 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     assert_eq!(rb_json["mode"], "previous-lock");
     assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head3);
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
-    assert!(h.read_nfu_lock().contains("last-known-good"));
+    assert!(!h.read_nfu_lock().contains("last-known-good"));
     assert!(!h.has_any_nfu_ref());
 }
 
@@ -4023,6 +4051,10 @@ fn update_preview_explains_invalidation() {
         );
         h.clear_state("nix-calls");
         let fresh = json_success(h.run_nfu(&args));
+        assert!(
+            !h.repo_dir.join(".git/nfu/preview.json").exists(),
+            "{changed}"
+        );
         assert_eq!(fresh["phase"], "prepared", "{changed}: {fresh}");
         assert_eq!(fresh["previewReused"], false, "{changed}: {fresh}");
         if changed != "locked" {

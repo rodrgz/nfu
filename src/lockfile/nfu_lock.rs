@@ -209,8 +209,10 @@ impl NfuLock {
         self.overrides
             .values()
             .chain(self.targets.values().flat_map(BTreeMap::values))
-            .any(|entry| {
-                matches!(&entry.source, OverrideSource::Input { input } if input == input_name)
+            .any(|entry| match &entry.source {
+                OverrideSource::Input { input } => input == input_name,
+                // A module can choose the input for a pin without recording its name.
+                OverrideSource::Release { .. } | OverrideSource::LastKnownGood { .. } => true,
             })
     }
 

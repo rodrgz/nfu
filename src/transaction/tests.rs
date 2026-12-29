@@ -730,8 +730,7 @@ fn seeded_history(target: &str) -> MemoryHistory {
 fn run_rollback(repo: &MemoryWorkspace, mode: RollbackMode) -> Result<RollbackReport> {
     let mut history = MemoryHistory::default();
     let diagnostics = MemoryDiagnostics::default();
-    deps(repo, &TestNix::default(), &mut history, &diagnostics)
-        .rollback(&RollbackOptions { mode, target: None })
+    deps(repo, &TestNix::default(), &mut history, &diagnostics).rollback(&RollbackOptions { mode })
 }
 
 fn update_with_candidate(repo: &MemoryWorkspace, candidate: &str) -> Result<super::RunReport> {

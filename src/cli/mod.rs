@@ -209,10 +209,9 @@ fn dispatch_command(
                 Ok(format_status_human(&report, verbose))
             }
         }
-        Commands::Rollback { mode, target, json } => {
+        Commands::Rollback { mode, json } => {
             let opts = RollbackOptions {
                 mode: mode.into_mode(),
-                target,
             };
             let report = deps.rollback(&opts).map_err(CliError::execution)?;
             if json {

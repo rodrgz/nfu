@@ -14,7 +14,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let repo = self.repo;
         let _run_lock = repo.acquire_run_lock()?;
         let config = self.load_config()?;
-        let _target = config.select_target(opts.target.as_deref())?;
 
         if matches!(opts.mode, RollbackMode::Input(_))
             || !repo.has_commits()?
@@ -88,6 +87,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             });
         }
 
+        let _ = repo.remove_file(&repo.preview_path());
         let (mode, message) = match baseline.source {
             BaselineSource::Uncommitted => (
                 RollbackOutcomeMode::Uncommitted,

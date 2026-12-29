@@ -263,7 +263,7 @@ See the [command summary](../README.md#commands) for everyday use. The former `p
 
 ### Flags and automation
 
-- Use `--target NAME` to select a target. Supply a target when more than one is configured; a sole target is selected automatically.
+- Use `--target NAME` with init, update, build and status to select a target. Rollback applies to all targets. Supply a target when more than one is configured; a sole target is selected automatically.
 - All five commands (`init`, `update`, `build`, `status`, `rollback`) support `--json`. Successful commands emit one JSON object on stdout. Errors go to stderr.
 - Process exit codes:
   - `0`: success (`init`, `update` preview/prepared, `build` validated, `status`, `rollback`)
@@ -285,4 +285,4 @@ See the [command summary](../README.md#commands) for everyday use. The former `p
 
 When both locks match `HEAD`, `rollback --all` finds the most recent commit that modified `flake.lock` or `nfu.lock` (regardless of commit message) and restores both locks to its parent (`<commit>^`) in the working tree.
 
-`--input all` is an alias for `--all`; `--input NAME` restores a single input (and its transitive dependencies) from `HEAD` when locks are dirty, or from the parent of the most recent commit that modified `flake.lock` when locks are clean. It also restores `nfu.lock` when reverting the primary/secondary input or any input referenced by overrides.
+`--input all` is an alias for `--all`; `--input NAME` restores a single input (and its transitive dependencies) from `HEAD` when locks are dirty, or from the parent of the most recent commit that modified `flake.lock` when locks are clean. It also restores `nfu.lock` when reverting the primary/secondary input or any input referenced by overrides. A release or last-known-good pin in either lock also triggers restoration of the override lock because its input can depend on module policy. Rollback runs offline.

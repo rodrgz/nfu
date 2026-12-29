@@ -133,13 +133,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             Some(&candidate.flake_lock),
             Some(&candidate.nfu_lock),
         )?;
-        if candidate.report.preview_reused {
-            repo.remove_file(&preview_path).map_err(|err| {
-                TransactionError::Failure(format!(
-                    "prepared the lock pair, but could not consume the saved preview: {err}"
-                ))
-            })?;
-        }
+        // A completed update consumes or supersedes any saved candidate.
+        let _ = repo.remove_file(&preview_path);
         if let Some(cache) = candidate.update_cache.as_ref()
             && let Ok(serialized) = serde_json::to_string(cache)
         {

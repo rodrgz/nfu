@@ -143,9 +143,6 @@ pub(super) enum Commands {
     Rollback {
         #[command(flatten)]
         mode: RollbackModeArgs,
-        /// Target name from nfu.toml
-        #[arg(long, value_name = "NAME")]
-        target: Option<String>,
         /// Emit machine-readable JSON on stdout
         #[arg(long)]
         json: bool,

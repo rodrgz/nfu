@@ -122,7 +122,6 @@ pub(crate) enum RollbackMode {
 #[derive(Debug, Clone)]
 pub(crate) struct RollbackOptions {
     pub(crate) mode: RollbackMode,
-    pub(crate) target: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
