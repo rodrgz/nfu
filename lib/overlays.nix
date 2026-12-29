@@ -160,13 +160,33 @@ let
           {
             inherit parts;
             # A passthru marker leaves the derivation unchanged and lets the CLI
-            # verify that the target actually consumed the pinned overlay.
+            # verify that the target actually consumed the selected overlay.
             value =
-              if entry.source == "input" || !(entry.locked ? rev) || !(builtins.isAttrs package) then
+              if !(builtins.isAttrs package) then
                 package
+              else if entry.source == "input" then
+                package
+                // {
+                  passthru = (package.passthru or { }) // {
+                    nfuInput = entry.input;
+                  };
+                }
               else
-                package // {
-                  passthru = (package.passthru or { }) // { nfuRevision = entry.locked.rev; };
+                package
+                // {
+                  passthru =
+                    (package.passthru or { })
+                    // {
+                      nfuNarHash = entry.locked.narHash;
+                    }
+                    // (
+                      if entry.locked ? rev then
+                        {
+                          nfuRevision = entry.locked.rev;
+                        }
+                      else
+                        { }
+                    );
                 };
           };
       in

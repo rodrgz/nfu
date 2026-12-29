@@ -126,6 +126,10 @@ impl LockedSource {
         self.fields.get("rev").map(String::as_str)
     }
 
+    pub(crate) fn nar_hash(&self) -> Option<&str> {
+        self.fields.get("narHash").map(String::as_str)
+    }
+
     pub(crate) fn is_official_nixpkgs(&self) -> bool {
         self.fields.get("type").map(String::as_str) == Some("github")
             && self

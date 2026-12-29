@@ -5,7 +5,9 @@ use crate::history::{
     ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
     LastKnownGood, LockPairIdentity, PreparedHistoryAppend,
 };
-use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
+use crate::lockfile::{
+    FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideReason, OverrideSource,
+};
 use crate::policy::{EffectivePolicy, RepoConfig};
 use crate::shared::observer::{RunEvent, RunObserverPort};
 
@@ -114,6 +116,12 @@ impl BuildProbePort for TestNix {
                 .borrow_mut()
                 .pop_front()
                 .unwrap_or_else(|| "known-good".into()));
+        }
+        if attr.ends_with(".passthru.nfuInput") {
+            return Ok("nixpkgs-stable".into());
+        }
+        if attr.ends_with(".passthru.nfuNarHash") {
+            return Ok("sha256-tarball=".into());
         }
         match self.raw_failure {
             Some(kind) => Err(failure(kind)),
@@ -1463,4 +1471,81 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
         &lkg_res.eval.selected_overrides["qutebrowser"].source,
         OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
     ));
+}
+
+#[test]
+fn missing_or_mismatched_provenance_markers_fail_update_and_build() {
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
+        crate::policy::FallbackStep::Primary,
+        crate::policy::FallbackStep::Secondary,
+    ]);
+    let target = cfg.select_target(None).unwrap().clone();
+    let policy = cfg.fallback_policy();
+    let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
+
+    // 1. Input override with mismatched passthru.nfuInput is rejected in update.
+    let nix_bad_input = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
+        raw_responses: RefCell::new(BTreeMap::from([(
+            ".#nixosConfigurations.host.pkgs.firefox.passthru.nfuInput".to_string(),
+            VecDeque::from([Ok("wrong-input".to_string())]),
+        )])),
+        ..Default::default()
+    };
+    let err = evaluate_with_config(
+        &nix_bad_input,
+        &TestHistory::default(),
+        cfg,
+        &mut Vec::new(),
+    )
+    .err()
+    .expect("mismatched nfuInput must fail");
+    assert!(
+        err.headline.contains("nfu.lib.mkOverlay"),
+        "{}",
+        err.headline
+    );
+
+    // 2. Tarball LKG override with missing/mismatched passthru.nfuNarHash is rejected in build validation.
+    let tarball_locked: LockedSource = serde_json::from_value(serde_json::json!({
+        "type": "tarball",
+        "url": "https://example.org/nixpkgs.tar.gz",
+        "narHash": "sha256-tarball="
+    }))
+    .unwrap();
+    let overrides = BTreeMap::from([(
+        "firefox".to_string(),
+        OverrideEntry {
+            source: OverrideSource::LastKnownGood {
+                locked: tarball_locked,
+                approved_commit: None,
+            },
+            reason: OverrideReason::CacheMiss,
+            detail: String::new(),
+            candidate_nixpkgs_rev: None,
+        },
+    )]);
+    let roots = tempfile::tempdir().unwrap();
+    let nix_bad_tarball = TestNix {
+        raw_responses: RefCell::new(BTreeMap::from([(
+            ".#nixosConfigurations.host.pkgs.firefox.passthru.nfuNarHash".to_string(),
+            VecDeque::from([Ok("sha256-wrong=".to_string())]),
+        )])),
+        ..Default::default()
+    };
+    let err = validate_locked_packages(
+        &nix_bad_tarball,
+        LockedPackages {
+            cwd: Path::new("/worktree"),
+            temporary_roots: roots.path(),
+            target: &target,
+            policy: &policy,
+            flake_lock: &candidate_flake_lock,
+            overrides: &overrides,
+            verbose: false,
+        },
+    )
+    .expect_err("mismatched nfuNarHash must fail build validation");
+    assert!(err.summary.contains("nfu.lib.mkOverlay"), "{}", err.summary);
 }

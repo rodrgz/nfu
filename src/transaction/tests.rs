@@ -508,6 +508,12 @@ impl BuildProbePort for MockNix<'_> {
         if attr.ends_with(".passthru.nfuRevision") {
             return Ok("base".into());
         }
+        if attr.ends_with(".passthru.nfuInput") {
+            return Ok("nixpkgs-stable".into());
+        }
+        if attr.ends_with(".passthru.nfuNarHash") {
+            return Ok("sha256-tarball=".into());
+        }
         Ok(TEST_DRV.to_string())
     }
 

@@ -128,6 +128,32 @@ let
   };
   lkgApplied = lkgOverlay basePrev basePrev;
 
+  tarballLock = {
+    version = 1;
+    overrides.qutebrowser = {
+      source = "last-known-good";
+      locked = {
+        type = "tarball";
+        url = "https://example.org/nixpkgs.tar.gz";
+        narHash = "sha256-tarball-test=";
+      };
+      reason = "cache-miss";
+    };
+  };
+  tarballApplied =
+    (nfuLib.mkOverlay {
+      inputs = { };
+      lockFile = tarballLock;
+      fetchTree =
+        locked:
+        if locked.narHash == "sha256-tarball-test=" then
+          fakeHistoricalSrc
+        else
+          throw "unexpected tarball narHash";
+    })
+      basePrev
+      basePrev;
+
   releaseOverlay = nfuLib.mkOverlay {
     inputs = { };
     lockFile = {
@@ -541,20 +567,25 @@ in
     {
       condition =
         stableApplied.qutebrowser.name == "qutebrowser-stable"
+        && stableApplied.qutebrowser.passthru.nfuInput == "nixpkgs-stable"
         && stableApplied.qutebrowser.allowUnfreeForwarded == true
         && stableApplied.qutebrowser.insecureForwarded == [ "qutebrowser-3.7.0" ]
         && !(builtins.hasAttr "hello" stableApplied);
-      message = "input override must substitute only the overridden package and forward nixpkgs config";
+      message = "input override must substitute only the overridden package, tag nfuInput, and forward nixpkgs config";
     }
     {
       condition =
         releaseApplied.qutebrowser.name == "qutebrowser-lkg-aaaa"
-        && releaseApplied.qutebrowser.passthru.nfuRevision == lkgLock.overrides.qutebrowser.locked.rev;
+        && releaseApplied.qutebrowser.passthru.nfuRevision == lkgLock.overrides.qutebrowser.locked.rev
+        && releaseApplied.qutebrowser.passthru.nfuNarHash == lkgLock.overrides.qutebrowser.locked.narHash;
       message = "release override must resolve via locked source with no flake inputs or local history";
     }
     {
-      condition = lkgApplied.qutebrowser.name == "qutebrowser-lkg-aaaa";
-      message = "last-known-good override must resolve package via fetchTree locked revision";
+      condition =
+        lkgApplied.qutebrowser.name == "qutebrowser-lkg-aaaa"
+        && tarballApplied.qutebrowser.passthru.nfuNarHash == "sha256-tarball-test="
+        && !(tarballApplied.qutebrowser.passthru ? nfuRevision);
+      message = "last-known-good override must resolve package via fetchTree locked revision or tarball narHash";
     }
     {
       condition = multiTargetHost.qutebrowser.name == "qutebrowser-stable" && multiTargetOther == { };

@@ -313,6 +313,83 @@ pub(crate) fn validate_locked_packages(
     Ok(packages)
 }
 
+pub(super) struct ProvenanceMarker<'a> {
+    pub(super) attr: &'static str,
+    pub(super) expected: &'a str,
+}
+
+pub(super) fn provenance_marker(
+    source: &OverrideSource,
+) -> Result<ProvenanceMarker<'_>, NixFailure> {
+    match source {
+        OverrideSource::Input { input } => Ok(ProvenanceMarker {
+            attr: "nfuInput",
+            expected: input,
+        }),
+        OverrideSource::Release { locked } | OverrideSource::LastKnownGood { locked, .. } => {
+            if let Some(rev) = locked.rev() {
+                Ok(ProvenanceMarker {
+                    attr: "nfuRevision",
+                    expected: rev,
+                })
+            } else if let Some(nar_hash) = locked.nar_hash() {
+                Ok(ProvenanceMarker {
+                    attr: "nfuNarHash",
+                    expected: nar_hash,
+                })
+            } else {
+                Err(NixFailure::validation(
+                    "verify locked package provenance",
+                    "locked override is missing both 'rev' and 'narHash'",
+                ))
+            }
+        }
+    }
+}
+
+pub(super) fn verify_override_provenance(
+    nix: &dyn BuildProbePort,
+    cwd: &Path,
+    flake_lock: &FlakeLock,
+    installable: &str,
+    source: &OverrideSource,
+    label: &str,
+) -> Result<(), NixFailure> {
+    if let OverrideSource::Input { input } = source {
+        flake_lock.root_input_locked(input).map_err(|error| {
+            NixFailure::validation(
+                "resolve locked override input",
+                format!("{label} selects input '{input}': {error}. Run nfu update to prepare the lock pair"),
+            )
+        })?;
+        nix.eval_raw(cwd, &format!("{installable}.drvPath"))
+            .map_err(|error| {
+                error.with_context(&format!("cannot verify {label} from input '{input}'"))
+            })?;
+    }
+    let marker = provenance_marker(source)?;
+    let cause = format!(
+        "cannot verify {label} at {}; check that the target applies nfu.lib.mkOverlay with the candidate lock and matching target",
+        marker.expected
+    );
+    let actual = nix
+        .eval_raw(cwd, &format!("{installable}.passthru.{}", marker.attr))
+        .map_err(|error| {
+            if error.aborts_resolution() {
+                error
+            } else {
+                error.with_context(&cause)
+            }
+        })?;
+    if actual.trim() != marker.expected {
+        return Err(NixFailure::validation(
+            "verify locked package provenance",
+            cause,
+        ));
+    }
+    Ok(())
+}
+
 fn verify_locked_override(
     nix: &dyn NixToolchainPort,
     context: &LockedPackages<'_>,
@@ -320,38 +397,14 @@ fn verify_locked_override(
     source: &OverrideSource,
     label: &str,
 ) -> Result<(), NixFailure> {
-    match source {
-        OverrideSource::Input { input } => {
-            context.flake_lock.root_input_locked(input).map_err(|error| {
-                NixFailure::validation(
-                    "resolve locked override input",
-                    format!("{label} selects input '{input}': {error}. Run nfu update to prepare the lock pair"),
-                )
-            })?;
-            nix.eval_raw(context.cwd, &format!("{installable}.drvPath"))
-                .map_err(|error| {
-                    error.with_context(&format!("cannot verify {label} from input '{input}'"))
-                })?;
-        }
-        OverrideSource::LastKnownGood { locked, .. } | OverrideSource::Release { locked } => {
-            if let Some(expected) = locked.rev() {
-                let marker = format!("{installable}.passthru.nfuRevision");
-                let cause = format!(
-                    "cannot verify {label} at {expected}; check that the target applies nfu.lib.mkOverlay"
-                );
-                let actual = nix
-                    .eval_raw(context.cwd, &marker)
-                    .map_err(|error| error.with_context(&cause))?;
-                if actual != expected {
-                    return Err(NixFailure::validation(
-                        "verify locked package revision",
-                        cause,
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
+    verify_override_provenance(
+        nix,
+        context.cwd,
+        context.flake_lock,
+        installable,
+        source,
+        label,
+    )
 }
 
 fn realize_locked_binary(

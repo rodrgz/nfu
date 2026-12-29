@@ -519,6 +519,144 @@ PY
   echo "worktree_matches_nix_with_bracket_filenames ok"
 }
 
+build_verifies_input_override_provenance() {
+  local stable_src="$TMP_ROOT/stable-src"
+  init_git_repo "$stable_src"
+  cat > "$stable_src/default.nix" <<EOF
+{ localSystem ? { system = "$SYSTEM"; }, config ? {} }:
+let
+  pkgs = import "$NIXPKGS_PATH" { inherit localSystem config; };
+in pkgs // {
+  hello = pkgs.writeText "hello-from-stable" "stable-pkg" // {
+    type = "derivation";
+    version = "9.9.9-stable";
+  };
+}
+EOF
+  git -C "$stable_src" add default.nix
+  git -C "$stable_src" commit -q -m "chore: fake stable nixpkgs"
+
+  local dir="$TMP_ROOT/input-provenance"
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs = {
+    nixpkgs.url = "path:$NIXPKGS_PATH";
+    stable = {
+      url = "path:$stable_src";
+      flake = false;
+    };
+    nfu.url = "path:$REPO_ROOT";
+  };
+
+  outputs = { nixpkgs, nfu, ... }@inputs:
+    let
+      pkgsWithOverlay = import nixpkgs {
+        system = "$SYSTEM";
+        overlays = [
+          (nfu.lib.mkOverlay {
+            inherit inputs;
+            lockFile = ./nfu.lock;
+          })
+        ];
+      };
+      pkgsWithoutOverlay = import nixpkgs { system = "$SYSTEM"; };
+    in {
+      nixosConfigurations.withOverlay = {
+        pkgs = pkgsWithOverlay;
+        config.system.build.toplevel = pkgsWithOverlay.hello;
+      };
+      nixosConfigurations.withoutOverlay = {
+        pkgs = pkgsWithoutOverlay;
+        config.system.build.toplevel = pkgsWithoutOverlay.hello;
+      };
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+secondary = "stable"
+
+[targets.withOverlay]
+type = "nixos"
+attr = "nixosConfigurations.withOverlay"
+checks = false
+
+[targets.withoutOverlay]
+type = "nixos"
+attr = "nixosConfigurations.withoutOverlay"
+checks = false
+
+[fallback]
+enable = true
+order = ["primary", "secondary"]
+
+[packages]
+mode = "explicit"
+include = ["hello"]
+EOF
+  cat > "$dir/nfu.lock" <<'EOF'
+{
+  "overrides": {
+    "hello": {
+      "input": "stable",
+      "reason": "cache-miss",
+      "source": "input"
+    }
+  },
+  "version": 1
+}
+EOF
+  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: input provenance fixture"
+
+  # Pre-realize the synthetic stable derivation so binary-only validation finds it in the store.
+  (cd "$dir" && nix build --no-link --no-update-lock-file ".#nixosConfigurations.withOverlay.pkgs.hello") >/dev/null
+
+  # 1. With mkOverlay applied, build validates and records source="input" with version="9.9.9-stable".
+  local ok_json
+  ok_json="$(cd "$dir" && "$NFU_BIN" build --target withOverlay --json)"
+  python3 - "$ok_json" "$dir/.git/nfu/history.jsonl" <<'PY'
+import json, sys
+report = json.loads(sys.argv[1])
+assert report["phase"] == "validated", report
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    rec = json.loads(fh.read().strip().splitlines()[-1])
+assert rec["packages"]["hello"]["source"] == "input", rec
+assert rec["packages"]["hello"]["input"] == "stable", rec
+assert rec["packages"]["hello"]["version"] == "9.9.9-stable", rec
+PY
+
+  # 2. Without mkOverlay, build must reject primary fallback spoofing without writing history or out-link.
+  local history_before
+  history_before="$(cat "$dir/.git/nfu/history.jsonl")"
+  local bad_stderr="$TMP_ROOT/provenance-bad.stderr"
+  set +e
+  (cd "$dir" && "$NFU_BIN" build --target withoutOverlay --out-link "$dir/bad-result") >"$TMP_ROOT/provenance-bad.stdout" 2>"$bad_stderr"
+  local rc=$?
+  set -e
+  if [ "$rc" -ne 1 ]; then
+    echo "expected exit 1 when mkOverlay is missing, got $rc" >&2
+    cat "$bad_stderr" >&2
+    return 1
+  fi
+  if ! grep -q "mkOverlay" "$bad_stderr"; then
+    echo "expected mkOverlay guidance in stderr, got:" >&2
+    cat "$bad_stderr" >&2
+    return 1
+  fi
+  test ! -e "$dir/bad-result"
+  test "$(cat "$dir/.git/nfu/history.jsonl")" = "$history_before"
+
+  echo "build_verifies_input_override_provenance ok"
+}
+
 run_case() {
   local name="$1"
   case "$name" in
@@ -543,6 +681,9 @@ run_case() {
     worktree_matches_nix_with_bracket_filenames)
       worktree_matches_nix_with_bracket_filenames
       ;;
+    build_verifies_input_override_provenance)
+      build_verifies_input_override_provenance
+      ;;
     *)
       echo "unknown test case: $name" >&2
       return 2
@@ -562,4 +703,5 @@ else
   standalone_example_workflow
   workflow_reference_documents_commands
   worktree_matches_nix_with_bracket_filenames
+  build_verifies_input_override_provenance
 fi

@@ -240,7 +240,23 @@ case "$sub" in
   eval)
     all_args="$*"
     if echo "$all_args" | grep -q '\.passthru\.nfuInput'; then
-      sed -n 's/.*"input": "\([^"]*\)".*/\1/p' nfu.lock | head -n 1
+      if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
+      lock_file="nfu.lock"
+      if [ -f nfu.toml ]; then
+        cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
+        if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
+      fi
+      sed -n 's/.*"input": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1
+      exit 0
+    fi
+    if echo "$all_args" | grep -q '\.passthru\.nfuNarHash'; then
+      if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
+      lock_file="nfu.lock"
+      if [ -f nfu.toml ]; then
+        cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
+        if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
+      fi
+      sed -n 's/.*"narHash": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1
       exit 0
     fi
     if echo "$all_args" | grep -q ".#homeConfigurations" && echo "$all_args" | grep -q "builtins.attrNames"; then
