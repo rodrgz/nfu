@@ -3,6 +3,7 @@
 Bug reports, documentation fixes, and code changes are welcome. The
 [GNU Hello tutorial](docs/tutorial.md) gives you a small flake for testing
 changes without touching a system configuration.
+[Architecture](docs/architecture.md) describes how the code is organized.
 
 ## Report a problem
 

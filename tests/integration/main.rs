@@ -1,5 +1,6 @@
 //! Integration tests for the `nfu` CLI.
 
+mod architecture;
 mod build;
 mod cli;
 mod discovery;
