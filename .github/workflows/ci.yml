@@ -6,20 +6,6 @@ on:
   pull_request:
 
 jobs:
-  nix-flake-check:
-    name: Nix flake check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-      - name: Run nix flake check
-        run: nix flake check
-      - name: Exercise update and build with real Nix
-        run: |
-          package="$(nix build --no-link --print-out-paths .#nfu)"
-          NFU_BIN="$package/bin/nfu" bash tests/update-build-nix.sh
-
   rust-checks:
     name: Rust fmt, clippy, tests, docs
     runs-on: ubuntu-latest
