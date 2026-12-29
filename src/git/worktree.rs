@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use std::process::Command;
 use tempfile::{NamedTempFile, TempDir};
 
 use super::GitError;
-use crate::shared::fs_atomic::FsError;
+use crate::shared::fs_atomic::{self, FsError};
 use crate::shared::process::run_command;
 use crate::shared::signal;
 use crate::transaction::workspace::{TrackedFileChange, WorktreeHandle};
@@ -48,7 +48,7 @@ impl WorktreeGuard {
                     let parent = relative.parent().ok_or_else(|| {
                         GitError::Message("expected a relative tracked path".into())
                     })?;
-                    crate::shared::fs_atomic::check_path(&self.path, parent)?;
+                    fs_atomic::check_directory_path(&self.path, parent)?;
                     match fs::remove_file(&destination) {
                         Ok(()) => (),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -79,8 +79,8 @@ impl WorktreeGuard {
                     let parent = relative.parent().ok_or_else(|| {
                         GitError::Message("expected a relative tracked path".into())
                     })?;
-                    crate::shared::fs_atomic::check_path(repository_root, parent)?;
-                    crate::shared::fs_atomic::check_path(&self.path, parent)?;
+                    fs_atomic::check_directory_path(repository_root, parent)?;
+                    fs_atomic::check_directory_path(&self.path, parent)?;
                     let metadata = match fs::symlink_metadata(&source) {
                         Ok(metadata) => metadata,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -117,7 +117,18 @@ impl WorktreeGuard {
                             .and_then(|link| std::os::unix::fs::symlink(link, &staged))
                             .map_err(|e| FsError::new("copy symbolic link", &source, e))?;
                     } else {
-                        fs::copy(&source, &staged)
+                        let (mut input, metadata) = fs_atomic::open_regular_file(&source)?
+                            .ok_or_else(|| {
+                                FsError::new(
+                                    "copy into worktree",
+                                    &source,
+                                    io::ErrorKind::NotFound.into(),
+                                )
+                            })?;
+                        let mut output = fs::File::create(&staged)
+                            .map_err(|e| FsError::new("create staged file", &staged, e))?;
+                        io::copy(&mut input, &mut output)
+                            .and_then(|_| output.set_permissions(metadata.permissions()))
                             .map_err(|e| FsError::new("copy into worktree", &source, e))?;
                     }
                     fs::rename(&staged, &destination)
@@ -158,8 +169,8 @@ impl WorktreeHandle for WorktreeGuard {
         Ok(())
     }
 
-    fn check_safe_path(&self, relative_path: &Path) -> Result<(), GitError> {
-        crate::shared::fs_atomic::check_path(&self.path, relative_path)?;
+    fn check_file_path(&self, relative_path: &Path) -> Result<(), GitError> {
+        fs_atomic::check_file_path(&self.path, relative_path)?;
         Ok(())
     }
 

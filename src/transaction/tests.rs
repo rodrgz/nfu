@@ -79,7 +79,7 @@ impl WorktreeHandle for MemoryWorktree {
         Ok(())
     }
 
-    fn check_safe_path(&self, _: &Path) -> std::result::Result<(), GitError> {
+    fn check_file_path(&self, _: &Path) -> std::result::Result<(), GitError> {
         Ok(())
     }
 
@@ -115,19 +115,23 @@ impl GitWorkspacePort for MemoryWorkspace {
         PathBuf::from("/git/nfu/last-update.json")
     }
 
-    fn read_file(&self, path: &Path) -> GitResult<Option<String>> {
-        Ok(self.files.borrow().get(path.to_str().unwrap()).cloned())
+    fn read_file_bytes(&self, path: &Path) -> GitResult<Option<Vec<u8>>> {
+        Ok(self
+            .files
+            .borrow()
+            .get(path.to_str().unwrap())
+            .map(|raw| raw.as_bytes().to_vec()))
     }
 
     fn file_exists(&self, path: &Path) -> bool {
         self.files.borrow().contains_key(path.to_str().unwrap())
     }
 
-    fn check_safe_path(&self, _: &Path) -> GitResult<()> {
+    fn check_file_path(&self, _: &Path) -> GitResult<()> {
         Ok(())
     }
 
-    fn write_file(&self, path: &Path, value: &str) -> GitResult<()> {
+    fn write_file_bytes(&self, path: &Path, value: &[u8]) -> GitResult<()> {
         let name = path.to_str().unwrap().to_string();
         if name.starts_with("/base/") {
             self.writes.borrow_mut().push(name.clone());
@@ -149,7 +153,9 @@ impl GitWorkspacePort for MemoryWorkspace {
                 }
             }
         }
-        self.files.borrow_mut().insert(name, value.to_string());
+        self.files
+            .borrow_mut()
+            .insert(name, std::str::from_utf8(value).unwrap().to_owned());
         Ok(())
     }
 

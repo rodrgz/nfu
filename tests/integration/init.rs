@@ -3,7 +3,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 use super::harness::{
-    FIXTURE_OUT_PATH, TestHarness, failure, json_success, nix_calls, success, target_realizations,
+    FIXTURE_OUT_PATH, TestHarness, failure, json_success, nix_calls, reject_non_regular_files,
+    success, target_realizations,
 };
 
 #[test]
@@ -104,6 +105,14 @@ fn init_discovers_opaque_home_configurations_and_honors_umask() {
             assert_eq!(actual & 0o777, mode, "{file} under umask {mask}");
         }
     }
+}
+
+#[test]
+fn init_force_rejects_non_regular_configuration_and_locks() {
+    reject_non_regular_files(
+        &["init", "--force", "--json"],
+        &["nfu.lock", "flake.lock", "nfu.toml"],
+    );
 }
 
 #[test]

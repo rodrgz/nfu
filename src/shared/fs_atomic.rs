@@ -1,5 +1,6 @@
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -28,32 +29,105 @@ impl FsError {
     }
 }
 
-/// Reject links, including dangling ones, before accessing a lock or mirroring a path.
-pub(crate) fn check_path(root: &Path, relative: &Path) -> Result<(), FsError> {
+/// Checks existing directory components without following symbolic links.
+pub(crate) fn check_directory_path(root: &Path, relative: &Path) -> Result<(), FsError> {
     let mut path = root.to_path_buf();
     for component in relative.components() {
         let std::path::Component::Normal(name) = component else {
-            return Err(FsError::new(
-                "resolve repository path",
-                relative,
-                std::io::Error::other("expected a relative path without '..'"),
-            ));
+            return Err(invalid_relative_path(relative));
         };
         path.push(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_symlink() => {
-                return Err(FsError::new(
-                    "resolve repository path",
-                    &path,
-                    std::io::Error::other("symbolic links are not allowed"),
-                ));
-            }
-            Ok(_) => (),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Err(err) => return Err(FsError::new("inspect repository path", path, err)),
-        }
+        checked_metadata(&path, fs::Metadata::is_dir, "expected a directory")?;
     }
     Ok(())
+}
+
+/// Checks a repository-relative regular file path, allowing a missing destination.
+pub(crate) fn check_file_path(root: &Path, relative: &Path) -> Result<(), FsError> {
+    let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
+        return Err(invalid_relative_path(relative));
+    };
+    check_directory_path(root, parent)?;
+    regular_file_metadata(&root.join(parent).join(name))?;
+    Ok(())
+}
+
+fn invalid_relative_path(path: &Path) -> FsError {
+    FsError::new(
+        "resolve repository path",
+        path,
+        io::Error::other("expected a relative path without '..'"),
+    )
+}
+
+fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, FsError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(FsError::new("inspect path", path, error)),
+    }
+}
+
+fn checked_metadata(
+    path: &Path,
+    expected: fn(&fs::Metadata) -> bool,
+    description: &'static str,
+) -> Result<Option<fs::Metadata>, FsError> {
+    let Some(metadata) = path_metadata(path)? else {
+        return Ok(None);
+    };
+    if expected(&metadata) {
+        return Ok(Some(metadata));
+    }
+    let message = if metadata.is_symlink() {
+        "symbolic links are not allowed"
+    } else {
+        description
+    };
+    Err(FsError::new(
+        "inspect path",
+        path,
+        io::Error::other(message),
+    ))
+}
+
+fn regular_file_metadata(path: &Path) -> Result<Option<fs::Metadata>, FsError> {
+    checked_metadata(path, fs::Metadata::is_file, "expected a regular file")
+}
+
+/// Opens an existing regular file without following a final symlink or blocking on a FIFO.
+pub(crate) fn open_regular_file(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>, FsError> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(FsError::new("open", path, error)),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| FsError::new("inspect open file", path, error))?;
+    if !metadata.is_file() {
+        return Err(FsError::new(
+            "read",
+            path,
+            io::Error::other("expected a regular file"),
+        ));
+    }
+    Ok(Some((file, metadata)))
+}
+
+/// Reads the original bytes of a regular file if it exists.
+pub(crate) fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, FsError> {
+    let Some((mut file, _)) = open_regular_file(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| FsError::new("read", path, error))?;
+    Ok(Some(bytes))
 }
 
 /// Atomically replaces the destination with a temporary file in the same directory.
@@ -61,22 +135,33 @@ pub(crate) fn check_path(root: &Path, relative: &Path) -> Result<(), FsError> {
 /// The temporary file is synced before the rename and inherits the permissions
 /// of an existing destination.
 pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsError> {
+    atomic_write(dest, content.as_bytes(), false)
+}
+
+/// Atomically creates or replaces a regular file.
+pub(crate) fn atomic_write_regular_file(dest: &Path, content: &[u8]) -> Result<(), FsError> {
+    atomic_write(dest, content, true)
+}
+
+fn atomic_write(dest: &Path, content: &[u8], require_regular: bool) -> Result<(), FsError> {
     let parent = dest
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|error| FsError::new("create directory", parent, error))?;
 
-    let target_permissions = match fs::symlink_metadata(dest) {
-        Ok(metadata) => metadata.is_file().then(|| metadata.permissions()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(FsError::new("inspect existing destination", dest, error)),
+    let metadata = if require_regular {
+        regular_file_metadata(dest)?
+    } else {
+        path_metadata(dest)?
     };
+    let target_permissions = metadata
+        .filter(fs::Metadata::is_file)
+        .map(|meta| meta.permissions());
 
     let mut builder = tempfile::Builder::new();
     builder.prefix(".nfu.tmp.");
     if target_permissions.is_none() {
-        use std::os::unix::fs::PermissionsExt;
         // Let the kernel apply the process umask at creation on every Unix host.
         builder.permissions(fs::Permissions::from_mode(0o666));
     }
@@ -84,7 +169,7 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
         .tempfile_in(parent)
         .map_err(|error| FsError::new("create temporary file in", parent, error))?;
     temporary
-        .write_all(content.as_bytes())
+        .write_all(content)
         .map_err(|error| FsError::new("write temporary file", temporary.path(), error))?;
     temporary
         .as_file()
@@ -100,6 +185,9 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
             })?;
     }
 
+    if require_regular {
+        regular_file_metadata(dest)?;
+    }
     temporary
         .persist(dest)
         .map_err(|error| FsError::new("replace atomically", dest, error.error))?;
@@ -108,11 +196,14 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
 
 /// Returns the BLAKE3 hash for an existing file.
 pub(crate) fn file_hash(path: &Path) -> Result<Option<blake3::Hash>, FsError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(blake3::hash(&bytes))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(FsError::new("read", path, error)),
-    }
+    let Some((file, _)) = open_regular_file(path)? else {
+        return Ok(None);
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update_reader(file)
+        .map_err(|error| FsError::new("hash", path, error))?;
+    Ok(Some(hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -170,5 +261,21 @@ mod tests {
     fn missing_file_has_no_hash() {
         let temp = tempfile::tempdir().expect("temporary directory");
         assert_eq!(file_hash(&temp.path().join("missing")).expect("hash"), None);
+    }
+
+    #[test]
+    fn hashing_requires_a_regular_open_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("link");
+        let target = temp.path().join("target");
+        fs::write(&target, "contents").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            file_hash(temp.path())
+                .unwrap_err()
+                .to_string()
+                .contains("regular file")
+        );
+        assert!(file_hash(&link).is_err());
     }
 }

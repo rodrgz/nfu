@@ -5,7 +5,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::harness::{TestHarness, success};
+use super::harness::{
+    TestHarness, json_success, reject_non_regular_files, rewrite_config, success,
+};
 
 #[test]
 fn sigint_and_sigterm_cleanup_the_isolated_worktree() {
@@ -66,6 +68,32 @@ fn sigint_and_sigterm_cleanup_the_isolated_worktree() {
                 .contains("nfu-worktree-")
         );
     }
+}
+
+#[test]
+fn status_rejects_non_regular_configuration_and_locks() {
+    reject_non_regular_files(
+        &["status", "--json"],
+        &["nfu.toml", "flake.lock", "nfu.lock", "locks/nfu.lock"],
+    );
+}
+
+#[test]
+fn configured_lock_in_a_directory_can_be_read_and_mirrored() {
+    let h = TestHarness::new("nested-regular-lock");
+    fs::create_dir(h.repo_dir.join("locks")).unwrap();
+    fs::rename(
+        h.repo_dir.join("nfu.lock"),
+        h.repo_dir.join("locks/nfu.lock"),
+    )
+    .unwrap();
+    rewrite_config(&h, |raw| raw.replace("nfu.lock", "locks/nfu.lock"));
+    assert_eq!(
+        json_success(h.run_nfu(&["status", "--json"]))["lockPresent"],
+        true
+    );
+    h.git(&["add", "locks/nfu.lock"]);
+    json_success(h.run_nfu(&["build", "--json"]));
 }
 
 #[test]

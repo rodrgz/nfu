@@ -36,8 +36,8 @@ pub(crate) struct BaseSnapshot {
 
 impl BaseSnapshot {
     pub(crate) fn capture(repository: &GitCliAdapter, lock_file: &str) -> Result<Self, GitError> {
-        repository.check_safe_path(Path::new("flake.lock"))?;
-        repository.check_safe_path(Path::new(lock_file))?;
+        repository.check_file_path(Path::new("flake.lock"))?;
+        repository.check_file_path(Path::new(lock_file))?;
         Ok(Self {
             head_sha: repository.head_sha()?,
             flake_lock_hash: fs_atomic::file_hash(&repository.root().join("flake.lock"))?,
@@ -360,19 +360,13 @@ impl GitWorkspacePort for GitCliAdapter {
         )
     }
 
-    fn read_file(&self, path: &Path) -> Result<Option<String>, GitError> {
-        let resolved = self.resolve_path(path);
-        match fs::read_to_string(&resolved) {
-            Ok(content) => Ok(Some(content)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(FsError::new("read", resolved, error).into()),
-        }
+    fn read_file_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>, GitError> {
+        fs_atomic::read_regular_file(&self.resolve_path(path)).map_err(GitError::from)
     }
 
-    fn write_file(&self, path: &Path, content: &str) -> Result<(), GitError> {
-        let resolved = self.resolve_path(path);
-        fs_atomic::atomic_write_file(&resolved, content)?;
-        Ok(())
+    fn write_file_bytes(&self, path: &Path, content: &[u8]) -> Result<(), GitError> {
+        fs_atomic::atomic_write_regular_file(&self.resolve_path(path), content)
+            .map_err(GitError::from)
     }
 
     fn remove_file(&self, path: &Path) -> Result<(), GitError> {
@@ -385,11 +379,11 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 
     fn file_exists(&self, path: &Path) -> bool {
-        self.resolve_path(path).is_file()
+        fs::symlink_metadata(self.resolve_path(path)).is_ok_and(|metadata| metadata.is_file())
     }
 
-    fn check_safe_path(&self, relative_path: &Path) -> Result<(), GitError> {
-        fs_atomic::check_path(&self.root, relative_path)?;
+    fn check_file_path(&self, relative_path: &Path) -> Result<(), GitError> {
+        fs_atomic::check_file_path(&self.root, relative_path)?;
         Ok(())
     }
 

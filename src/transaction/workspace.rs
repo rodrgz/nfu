@@ -48,17 +48,17 @@ pub(crate) trait DiagnosticStorePort {
 
 pub(super) fn check_repo_lock_paths(repo: &impl GitWorkspacePort, lock_file: &str) -> Result<()> {
     for file in ["flake.lock", lock_file] {
-        repo.check_safe_path(Path::new(file))?;
+        repo.check_file_path(Path::new(file))?;
     }
     Ok(())
 }
 
-pub(super) fn check_worktree_lock_paths(
+pub(super) fn check_worktree_file_paths(
     worktree: &impl WorktreeHandle,
     lock_file: &str,
 ) -> Result<()> {
-    for file in ["flake.lock", lock_file] {
-        worktree.check_safe_path(Path::new(file))?;
+    for file in ["nfu.toml", "flake.lock", lock_file] {
+        worktree.check_file_path(Path::new(file))?;
     }
     Ok(())
 }
@@ -66,7 +66,7 @@ pub(super) fn check_worktree_lock_paths(
 pub(crate) trait WorktreeHandle {
     fn path(&self) -> &Path;
     fn ensure_tracked_in_worktree(&self, path: &str) -> Result<()>;
-    fn check_safe_path(&self, relative_path: &Path) -> Result<()>;
+    fn check_file_path(&self, relative_path: &Path) -> Result<()>;
     fn source_fingerprint(&self, lock_file: &str) -> Result<String>;
     fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String>;
 }
@@ -79,11 +79,27 @@ pub(crate) trait GitWorkspacePort {
     fn root(&self) -> &Path;
     fn preview_path(&self) -> PathBuf;
     fn update_cache_path(&self) -> PathBuf;
-    fn read_file(&self, path: &Path) -> Result<Option<String>>;
-    fn write_file(&self, path: &Path, content: &str) -> Result<()>;
+    fn read_file_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>>;
+    fn write_file_bytes(&self, path: &Path, content: &[u8]) -> Result<()>;
+    fn read_file(&self, path: &Path) -> Result<Option<String>> {
+        self.read_file_bytes(path)?
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|error| {
+                FsError::new(
+                    "read",
+                    path,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                )
+                .into()
+            })
+    }
+    fn write_file(&self, path: &Path, content: &str) -> Result<()> {
+        self.write_file_bytes(path, content.as_bytes())
+    }
     fn remove_file(&self, path: &Path) -> Result<()>;
     fn file_exists(&self, path: &Path) -> bool;
-    fn check_safe_path(&self, relative_path: &Path) -> Result<()>;
+    fn check_file_path(&self, relative_path: &Path) -> Result<()>;
     fn acquire_run_lock(&self) -> Result<Self::RunLock>;
     fn head_sha(&self) -> Result<String>;
     fn has_commits(&self) -> Result<bool>;

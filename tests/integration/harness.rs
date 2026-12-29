@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -753,6 +753,76 @@ pub(super) fn failure(out: Output, code: i32) -> String {
 pub(super) fn json_success(out: Output) -> serde_json::Value {
     let stdout = success(out);
     serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\n{stdout}"))
+}
+
+pub(super) fn reject_non_regular_files(args: &[&str], paths: &[&str]) {
+    for relative in paths {
+        for kind in ["fifo", "directory", "symlink"] {
+            let h = TestHarness::new("non-regular-file");
+            let mut files = vec!["nfu.toml", "flake.lock", "nfu.lock"];
+            if *relative == "locks/nfu.lock" {
+                fs::create_dir(h.repo_dir.join("locks")).unwrap();
+                fs::copy(h.repo_dir.join("nfu.lock"), h.repo_dir.join(relative)).unwrap();
+                rewrite_config(&h, |raw| raw.replace("nfu.lock", relative));
+                files.push(relative);
+            }
+            let original: Vec<_> = files
+                .into_iter()
+                .filter(|file| file != relative)
+                .map(|file| {
+                    let path = h.repo_dir.join(file);
+                    let bytes = fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect();
+            let path = h.repo_dir.join(relative);
+            let referent = h.root.join("referent");
+            let payload = fs::read(&path).unwrap();
+            fs::rename(&path, &referent).unwrap();
+            match kind {
+                "fifo" => assert!(h.command("mkfifo").arg(&path).status().unwrap().success()),
+                "directory" => fs::create_dir(&path).unwrap(),
+                "symlink" => symlink(&referent, &path).unwrap(),
+                _ => unreachable!(),
+            }
+            let before = fs::symlink_metadata(&path).unwrap();
+            let mut child = h
+                .nfu_command(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    state => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "{args:?} did not exit promptly for {kind} at {relative}: {state:?}"
+                        );
+                    }
+                }
+            }
+            let stderr = failure(child.wait_with_output().unwrap(), 1);
+            assert!(stderr.contains(*relative), "{kind}: {stderr}");
+            assert!(
+                stderr.contains("regular file") || stderr.contains("symbolic link"),
+                "{kind}: {stderr}"
+            );
+            let after = fs::symlink_metadata(&path).unwrap();
+            assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+            assert_eq!(before.file_type(), after.file_type());
+            assert_eq!(fs::read(&referent).unwrap(), payload);
+            for (file, bytes) in original {
+                assert_eq!(fs::read(&file).unwrap(), bytes, "{}", file.display());
+            }
+        }
+    }
 }
 
 pub(super) fn history_path(h: &TestHarness) -> PathBuf {

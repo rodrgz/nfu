@@ -343,7 +343,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
         let dirty_files = self.repo.dirty_tracked_files()?;
         self.repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
-        workspace::check_worktree_lock_paths(&wt, lock_file)?;
+        workspace::check_worktree_file_paths(&wt, lock_file)?;
         for (relative, content) in [("flake.lock", &locks.flake), (lock_file, &locks.nfu)] {
             let path = wt.path().join(relative);
             let current = self.repo.read_file(&path)?;
@@ -367,7 +367,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
     fn read_config(&self) -> Result<(RepoConfig, String)> {
         let path = self.repo.root().join("nfu.toml");
-        self.repo.check_safe_path(Path::new("nfu.toml"))?;
+        self.repo.check_file_path(Path::new("nfu.toml"))?;
         let raw = self.repo.read_file(&path)?.ok_or_else(|| {
             TransactionError::Failure(format!(
                 "nfu.toml missing in '{}'. Run nfu init there or change to the intended Git flake. The current Git flake takes precedence over $FLAKE.",
@@ -461,7 +461,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         candidate: &Candidate<'_>,
         run: impl FnOnce(&EvaluationContext<'_>) -> std::result::Result<T, EvalDiag>,
     ) -> std::result::Result<T, EvalDiag> {
-        workspace::check_worktree_lock_paths(worktree, &candidate.config.lock_file)
+        workspace::check_worktree_file_paths(worktree, &candidate.config.lock_file)
             .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
         let worktree_lock_path = worktree.path().join(&candidate.config.lock_file);
         let initial_raw = self.repo.read_file(&worktree_lock_path).map_err(|err| {
@@ -494,7 +494,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             if last_written.borrow().as_deref() == Some(serialized.as_str()) {
                 return Ok(());
             }
-            workspace::check_worktree_lock_paths(worktree, &candidate.config.lock_file)
+            workspace::check_worktree_file_paths(worktree, &candidate.config.lock_file)
                 .and_then(|()| self.repo.write_file(&worktree_lock_path, &serialized))
                 .and_then(|()| worktree.ensure_tracked_in_worktree(&candidate.config.lock_file))
                 .map_err(|err| {
