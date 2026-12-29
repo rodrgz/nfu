@@ -1,14 +1,21 @@
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
 use super::signal;
+
+const POLL_MS: u16 = 25;
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Controls how a subprocess forwards its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +61,14 @@ pub(crate) enum ProcessError {
     Interrupted { program: String },
     #[error("output reader for '{program}' panicked")]
     ReaderPanicked { program: String },
+    #[error(
+        "output drain timed out for '{program}' after {timeout:?} waiting for {streams} after the direct child exited"
+    )]
+    OutputDrainTimeout {
+        program: String,
+        timeout: Duration,
+        streams: &'static str,
+    },
 }
 
 fn io_err(program: &str, source: io::Error) -> ProcessError {
@@ -102,35 +117,61 @@ pub(crate) fn run_command_with_mode(
         .stderr(Stdio::piped());
     command.process_group(0);
 
-    let mut child = command.spawn().map_err(|source| ProcessError::Spawn {
-        program: program.to_owned(),
-        source,
-    })?;
+    let mut child = SupervisedChild {
+        child: command.spawn().map_err(|source| ProcessError::Spawn {
+            program: program.to_owned(),
+            source,
+        })?,
+        owns_pid: true,
+    };
+    let cancel = CancelReaders(Arc::new(AtomicBool::new(false)));
+    let tee = mode == OutputMode::Tee;
+    let stdout_reader = spawn_reader(
+        child.child.stdout.take(),
+        StreamKind::Stdout,
+        tee,
+        program,
+        &cancel,
+    )?;
+    let stderr_reader = spawn_reader(
+        child.child.stderr.take(),
+        StreamKind::Stderr,
+        tee,
+        program,
+        &cancel,
+    )?;
 
-    let (stdout_reader, stderr_reader) =
-        match spawn_readers(&mut child, mode == OutputMode::Tee, program) {
-            Ok(readers) => readers,
-            Err(error) => {
-                terminate_child(&mut child);
-                // Best-effort reap after spawn-reader failure; primary error is returned below.
-                let _ = child.wait();
-                return Err(error);
-            }
-        };
-
-    let status = wait_for_exit(&mut child, program)?;
-    // A descendant can hold a pipe open after the direct child exits.
-    // `child` was already reaped by `wait_for_exit`, so do not signal
-    // its PID/PGID again on interruption; intentionally detach the
-    // reader threads rather than blocking shutdown indefinitely.
-    while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
+    wait_for_exit(&mut child, program)?;
+    let deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+    loop {
         if signal::is_interrupted() {
             return Err(interrupted(program));
         }
-        thread::sleep(Duration::from_millis(25));
+        let streams = match (stdout_reader.is_finished(), stderr_reader.is_finished()) {
+            (true, true) => break,
+            (false, true) => "stdout",
+            (true, false) => "stderr",
+            (false, false) => "stdout and stderr",
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ProcessError::OutputDrainTimeout {
+                program: program.to_owned(),
+                timeout: OUTPUT_DRAIN_TIMEOUT,
+                streams,
+            });
+        }
+        thread::sleep(remaining.min(Duration::from_millis(u64::from(POLL_MS))));
     }
     let stdout = join_reader(stdout_reader, program)?;
     let stderr = join_reader(stderr_reader, program)?;
+    if signal::is_interrupted() {
+        return Err(interrupted(program));
+    }
+    let status = child.reap().map_err(|source| io_err(program, source))?;
+    if signal::is_interrupted() {
+        return Err(interrupted(program));
+    }
 
     Ok(CommandOutput {
         status,
@@ -168,21 +209,48 @@ fn write_and_flush(output: &mut (impl Write + ?Sized), bytes: &[u8]) -> io::Resu
     output.flush()
 }
 
-fn spawn_readers(
-    child: &mut Child,
-    tee: bool,
-    program: &str,
-) -> Result<(Reader, Reader), ProcessError> {
-    let stdout = spawn_reader(child.stdout.take(), StreamKind::Stdout, tee, program)?;
-    let stderr = spawn_reader(child.stderr.take(), StreamKind::Stderr, tee, program)?;
-    Ok((stdout, stderr))
+struct CancelReaders(Arc<AtomicBool>);
+
+impl Drop for CancelReaders {
+    fn drop(&mut self) {
+        // Error paths skip joining readers so a blocked Tee destination cannot
+        // hold up cleanup. Polling lets readers close pipes held by any writer.
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
+struct CancellablePipe<R> {
+    stream: R,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl<R: Read + AsRawFd> Read for CancellablePipe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while !self.cancelled.load(Ordering::Relaxed) {
+            let mut fd = libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd describes our sole read end of the pipe and the
+            // pointer is valid for one pollfd for the duration of the call.
+            let ready = unsafe { libc::poll(&raw mut fd, 1, i32::from(POLL_MS)) };
+            match ready {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => (),
+                _ => return self.stream.read(buf),
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
     stream: Option<R>,
     kind: StreamKind,
     tee: bool,
     program: &str,
+    cancel: &CancelReaders,
 ) -> Result<Reader, ProcessError> {
     let stream_name = kind.name();
     let reader = stream.ok_or_else(|| {
@@ -194,9 +262,13 @@ fn spawn_reader<R: Read + Send + 'static>(
             ),
         )
     })?;
+    let pipe = CancellablePipe {
+        stream: reader,
+        cancelled: Arc::clone(&cancel.0),
+    };
     thread::Builder::new()
         .name(format!("nfu-{program}-{stream_name}"))
-        .spawn(move || read_stream(reader, tee, kind))
+        .spawn(move || read_stream(pipe, tee, kind))
         .map_err(|source| io_err(program, source))
 }
 
@@ -255,55 +327,77 @@ fn join_reader(reader: Reader, program: &str) -> Result<Vec<u8>, ProcessError> {
     }
 }
 
-fn wait_for_exit(child: &mut Child, program: &str) -> Result<ExitStatus, ProcessError> {
+fn wait_for_exit(child: &mut SupervisedChild, program: &str) -> Result<(), ProcessError> {
     loop {
         // Check the sticky flag before observing exit status. A signal racing
         // with a fast child must still unwind as an interruption.
         if signal::is_interrupted() {
-            terminate_child(child);
-            // Best-effort reap during signal unwind; interruption error takes precedence.
-            let _ = child.wait();
             return Err(interrupted(program));
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if signal::is_interrupted() {
-                    return Err(interrupted(program));
-                }
-                return Ok(status);
-            }
-            Ok(None) => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(source) => {
-                terminate_child(child);
-                // Best-effort reap after try_wait error; original I/O error is returned.
-                let _ = child.wait();
-                return Err(io_err(program, source));
-            }
+        if child.exited().map_err(|source| io_err(program, source))? {
+            return Ok(());
         }
+        thread::sleep(Duration::from_millis(u64::from(POLL_MS)));
     }
 }
 
-fn terminate_child(child: &mut Child) {
-    if let Ok(pid) = libc::pid_t::try_from(child.id())
-        && pid > 1
-    {
-        // The negative PID targets the private process group. The
-        // individual kill below covers a process that left the group.
-        //
-        // SAFETY: `child` was spawned with `process_group(0)` and has not been
-        // reaped yet, so `pid` identifies its own process group. Checking
-        // `pid > 1` guarantees `-pid` never targets PID 0 (caller's group) or
-        // -1 (all processes). `libc::kill` takes plain integers and has no
-        // Rust memory-safety preconditions.
-        unsafe {
-            // Best-effort group termination; child may already have exited.
-            let _ = libc::kill(-pid, libc::SIGKILL);
+struct SupervisedChild {
+    child: Child,
+    owns_pid: bool,
+}
+
+impl SupervisedChild {
+    fn exited(&mut self) -> io::Result<bool> {
+        loop {
+            // Initialize for platforms that leave siginfo unchanged when no
+            // child status is ready. WNOWAIT retains the leader's PID.
+            let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+            // SAFETY: info points to writable storage for one siginfo_t. P_PID
+            // observes only this direct child, and WNOWAIT does not reap it.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.child.id() as libc::id_t,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                // SAFETY: the buffer was zero initialized and waitid succeeded.
+                return Ok(unsafe { info.assume_init() }.si_signo == libc::SIGCHLD);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                // ECHILD means the kernel can no longer confirm ownership.
+                self.owns_pid = false;
+                return Err(error);
+            }
         }
     }
-    // Best-effort fallback kill; ESRCH if the process already exited is harmless.
-    let _ = child.kill();
+
+    fn reap(mut self) -> io::Result<ExitStatus> {
+        self.owns_pid = false;
+        self.child.wait()
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        if !self.owns_pid || self.exited().is_err() {
+            return;
+        }
+        if let Ok(pid) = libc::pid_t::try_from(self.child.id())
+            && pid > 1
+        {
+            // SAFETY: the private group's leader is still our unreaped child.
+            // A negative PID below -1 selects only that process group.
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +420,69 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"out");
         assert_eq!(output.stderr, b"err");
+    }
+
+    #[test]
+    fn captures_output_written_after_the_direct_child_exits() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = run_command(
+            temp.path(),
+            "sh",
+            [
+                "-c",
+                "(sleep 0.1; printf tail; printf 'last error' >&2) & exit 0",
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"tail");
+        assert_eq!(output.stderr, b"last error");
+    }
+
+    #[test]
+    fn cancelling_a_reader_does_not_require_the_writer_to_close() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let cancel = CancelReaders(Arc::new(AtomicBool::new(false)));
+        let mut pipe = CancellablePipe {
+            stream: reader,
+            cancelled: Arc::clone(&cancel.0),
+        };
+        let (started, ready) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            pipe.read_exact(&mut [0])?;
+            started.send(()).unwrap();
+            read_stream_with(pipe, None)
+        });
+        writer.write_all(b"x").unwrap();
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(u64::from(POLL_MS) * 2));
+        drop(cancel);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let cancelled_before_eof = handle.is_finished();
+        drop(writer);
+        assert_eq!(handle.join().unwrap().unwrap(), b"");
+        assert!(cancelled_before_eof);
+    }
+
+    #[test]
+    fn loss_of_child_status_disarms_group_termination() {
+        let mut child = Command::new("sh").arg("-c").arg("exit").spawn().unwrap();
+        child.wait().unwrap();
+        let mut supervised = SupervisedChild {
+            child,
+            owns_pid: true,
+        };
+        assert_eq!(
+            supervised.exited().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(!supervised.owns_pid);
     }
 
     #[test]

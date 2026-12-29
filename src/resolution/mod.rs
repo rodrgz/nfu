@@ -26,6 +26,7 @@ pub(crate) enum NixFailureKind {
     NetworkInconclusive,
     ImportFromDerivationDisabled,
     Interrupted,
+    OutputDrainTimeout,
     EvalOrBuildFailure,
 }
 
@@ -231,6 +232,7 @@ impl EvalDiag {
             NixFailureKind::ImportFromDerivationDisabled => {
                 (err.summary.clone(), EvalFailureKind::LocalModule)
             }
+            NixFailureKind::OutputDrainTimeout => (err.summary.clone(), EvalFailureKind::Other),
             NixFailureKind::EvalOrBuildFailure => {
                 (format!("{failure_summary}: {}", err.summary), failure_kind)
             }

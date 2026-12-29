@@ -2,8 +2,8 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -181,6 +181,245 @@ fn pty_configuration_failure_closes_both_descriptors() {
     }
 }
 
+fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_running(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !matches!(stat.rsplit_once(") ").unwrap().1.as_bytes()[0], b'Z' | b'X'),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => panic!("read process {pid} state: {error}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_is_running(pid: u32) -> bool {
+    let result = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8(result.stdout).unwrap();
+    let state = state.trim_start();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+struct DrainTestProcess {
+    child: Option<Child>,
+    pty_reader: Option<thread::JoinHandle<Vec<u8>>>,
+    release: PathBuf,
+}
+
+impl DrainTestProcess {
+    fn spawn(h: &TestHarness, use_pty: bool) -> Self {
+        let mut command = h.nfu_command(&["build", "-v"]);
+        let (child, pty_reader) = if use_pty {
+            let (child, reader) = spawn_with_pty(command);
+            (child, Some(reader))
+        } else {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            (command.spawn().unwrap(), None)
+        };
+        Self {
+            child: Some(child),
+            pty_reader,
+            release: h.state_dir.join("release"),
+        }
+    }
+
+    fn finish(&mut self) -> (ExitStatus, String) {
+        let child = self.child.as_mut().unwrap();
+        wait_until("nfu to finish", || child.try_wait().unwrap().is_some());
+        let output = self.child.take().unwrap().wait_with_output().unwrap();
+        let text = if let Some(reader) = self.pty_reader.take() {
+            wait_until("PTY output to close", || reader.is_finished());
+            String::from_utf8_lossy(&reader.join().unwrap()).into_owned()
+        } else {
+            [output.stdout, output.stderr]
+                .iter()
+                .map(|bytes| String::from_utf8_lossy(bytes))
+                .collect()
+        };
+        (output.status, text)
+    }
+}
+
+impl Drop for DrainTestProcess {
+    fn drop(&mut self) {
+        // Let the fixture descendant exit even when the CLI leaves its group running.
+        let _ = fs::write(&self.release, "");
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn configure_drain_builder(h: &TestHarness, held_stream: &str, keep_leader_alive: bool) {
+    let builder = h.bin_dir.join("drain-build");
+    let redirect = if held_stream == "stdout" {
+        "2>/dev/null"
+    } else {
+        ">/dev/null"
+    };
+    let fd = if held_stream == "stdout" { 1 } else { 2 };
+    let wait = if keep_leader_alive {
+        "wait \"$descendant\""
+    } else {
+        ""
+    };
+    fs::write(
+        &builder,
+        format!(
+            r#"#!/bin/sh
+(
+    count=0
+    while [ ! -f "{state}/release" ] && [ "$count" -lt 600 ]; do
+        sleep 0.05
+        count=$((count + 1))
+    done
+    printf '%s\n' "tail from {held_stream}" >&{fd}
+) </dev/null {redirect} &
+descendant=$!
+printf '%s\n%s\n%s\n' "$$" "$descendant" "$PWD" > "{state}/marker.tmp"
+mv "{state}/marker.tmp" "{state}/marker"
+{wait}
+exec nix build "$@"
+"#,
+            state = h.state_dir.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+    rewrite_config(h, |config| {
+        format!(
+            "build_command = [\"{}\", \"{{target}}\"]\n{config}",
+            builder.display()
+        )
+    });
+}
+
+fn drain_builder_state(h: &TestHarness) -> (u32, u32, PathBuf) {
+    let marker = h.state_dir.join("marker");
+    wait_until("the builder process marker", || marker.is_file());
+    let state = fs::read_to_string(marker).unwrap();
+    let mut lines = state.lines();
+    let leader = lines.next().unwrap().parse().unwrap();
+    let descendant = lines.next().unwrap().parse().unwrap();
+    let worktree = PathBuf::from(lines.next().unwrap());
+    (leader, descendant, worktree)
+}
+
+fn assert_run_lock_available(repo: &Path) {
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(repo.join(".git/nfu/run.lock"))
+        .unwrap();
+    lock.try_lock().expect("nfu released run.lock");
+}
+
+fn verify_supervised_build_failure(signal: Option<&str>, keep_leader_alive: bool) {
+    thread::scope(|scope| {
+        for use_pty in [false, true] {
+            for held_stream in ["stdout", "stderr"] {
+                scope.spawn(move || {
+                    let h = TestHarness::new("drain-after-exit");
+                    configure_drain_builder(&h, held_stream, keep_leader_alive);
+                    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+                    let mut test = DrainTestProcess::spawn(&h, use_pty);
+                    let (leader, descendant, worktree) = drain_builder_state(&h);
+                    if keep_leader_alive {
+                        assert!(process_is_running(leader));
+                    } else {
+                        wait_until("the direct child to exit", || !process_is_running(leader));
+                    }
+                    assert!(process_is_running(descendant));
+                    if let Some(signal) = signal {
+                        let child = test.child.as_mut().unwrap();
+                        assert!(
+                            child.try_wait().unwrap().is_none(),
+                            "nfu exited before the signal"
+                        );
+                        assert!(
+                            Command::new("kill")
+                                .args([signal, &child.id().to_string()])
+                                .status()
+                                .unwrap()
+                                .success()
+                        );
+                    }
+                    let (status, output) = test.finish();
+                    assert_eq!(status.code(), Some(1), "{use_pty}, {held_stream}: {output}");
+                    if signal.is_some() {
+                        assert!(output.contains("interrupt"), "{output}");
+                    } else {
+                        assert!(
+                            output.contains("output drain timed out")
+                                && output.contains(held_stream),
+                            "{output}"
+                        );
+                    }
+                    wait_until("the supervised descendant to exit", || {
+                        !process_is_running(descendant)
+                    });
+                    assert_run_lock_available(&h.repo_dir);
+                    assert!(
+                        !worktree.parent().unwrap().exists(),
+                        "{}",
+                        worktree.display()
+                    );
+                    assert!(
+                        !h.git(&["worktree", "list", "--porcelain"])
+                            .contains("nfu-worktree-")
+                    );
+                    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+                    assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn output_drain_timeout_cleans_descendants_after_the_direct_child_exits() {
+    verify_supervised_build_failure(None, false);
+}
+
+#[test]
+fn signals_during_output_drain_clean_descendants_after_the_direct_child_exits() {
+    verify_supervised_build_failure(Some("-INT"), false);
+    verify_supervised_build_failure(Some("-TERM"), false);
+}
+
+#[test]
+fn output_drain_preserves_tail_and_leaves_a_live_build_unlimited() {
+    for keep_leader_alive in [false, true] {
+        let h = TestHarness::new("drain-controls");
+        configure_drain_builder(&h, "stderr", keep_leader_alive);
+        let mut test = DrainTestProcess::spawn(&h, true);
+        let (leader, _, _) = drain_builder_state(&h);
+        if keep_leader_alive {
+            thread::sleep(Duration::from_secs(6));
+            assert!(process_is_running(leader));
+        } else {
+            wait_until("the direct child to exit", || !process_is_running(leader));
+        }
+        fs::write(&test.release, "").unwrap();
+        let (status, output) = test.finish();
+        assert!(status.success(), "{output}");
+        assert!(output.contains("tail from stderr"), "{output}");
+    }
+}
+
 #[test]
 fn verbose_build_classifies_warnings_and_errors_identically_on_pipe_and_pty() {
     for (label, script, expected_class, expected_snippet) in [
@@ -252,115 +491,12 @@ fn verbose_build_classifies_warnings_and_errors_identically_on_pipe_and_pty() {
 
 #[test]
 fn verbose_tee_interrupt_cleans_descendants_and_worktree_on_pipe_and_pty() {
-    for use_pty in [false, true] {
-        for signal in ["-INT", "-TERM"] {
-            let h = TestHarness::new(&format!("tee-int-{use_pty}-{signal}"));
-            let marker = h.state_dir.join("descendant-marker");
-            let builder = h.bin_dir.join("slow-build");
-            fs::write(
-                &builder,
-                format!(
-                    "#!/bin/sh\nsleep 60 &\ndesc=$!\nprintf '%s\\n%s\\n' \"$desc\" \"$PWD\" > \"{}\"\nwait\n",
-                    marker.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+    verify_supervised_build_failure(Some("-INT"), true);
+    verify_supervised_build_failure(Some("-TERM"), true);
+}
 
-            let toml_path = h.repo_dir.join("nfu.toml");
-            let toml = fs::read_to_string(&toml_path).unwrap();
-            fs::write(
-                &toml_path,
-                format!(
-                    "build_command = [\"{}\", \"{{target}}\"]\n{toml}",
-                    builder.display()
-                ),
-            )
-            .unwrap();
-            h.git(&["commit", "-am", "chore: configure slow build command"]);
-            let pre_nfu = h.read_nfu_lock();
-
-            let (mut child, pty_reader) = if use_pty {
-                let (c, r) = spawn_with_pty(h.nfu_command(&["build", "-v"]));
-                (c, Some(r))
-            } else {
-                let mut cmd = h.nfu_command(&["build", "-v"]);
-                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                (cmd.spawn().unwrap(), None)
-            };
-
-            let start = Instant::now();
-            let (desc_pid, worktree) = loop {
-                if let Ok(raw) = fs::read_to_string(&marker) {
-                    let mut lines = raw.lines();
-                    if let (Some(pid_str), Some(wt_str)) = (lines.next(), lines.next())
-                        && !pid_str.trim().is_empty()
-                        && !wt_str.trim().is_empty()
-                    {
-                        break (pid_str.trim().to_owned(), PathBuf::from(wt_str.trim()));
-                    }
-                }
-                if start.elapsed() > Duration::from_secs(10) || child.try_wait().unwrap().is_some()
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("slow-build marker was not written (pty={use_pty}, sig={signal})");
-                }
-                thread::sleep(Duration::from_millis(10));
-            };
-
-            assert!(
-                Command::new("kill")
-                    .args([signal, &child.id().to_string()])
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-
-            let start = Instant::now();
-            while child.try_wait().unwrap().is_none() {
-                if start.elapsed() > Duration::from_secs(5) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("nfu did not exit after {signal} (pty={use_pty})");
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            let output = child.wait_with_output().unwrap();
-            let stream_text = if let Some(reader) = pty_reader {
-                String::from_utf8_lossy(&reader.join().unwrap()).into_owned()
-            } else {
-                String::from_utf8_lossy(&output.stderr).into_owned()
-            };
-            assert!(!output.status.success());
-            assert!(
-                stream_text.contains("interrupt"),
-                "pty={use_pty} sig={signal}: {stream_text}"
-            );
-            assert!(
-                !worktree.parent().unwrap().exists(),
-                "worktree still exists: {}",
-                worktree.display()
-            );
-            assert!(
-                !h.git(&["worktree", "list", "--porcelain"])
-                    .contains("nfu-worktree-")
-            );
-            assert_eq!(h.read_nfu_lock(), pre_nfu);
-
-            // Confirm background descendant in the private process group was terminated.
-            let alive = Command::new("kill")
-                .args(["-0", &desc_pid])
-                .output()
-                .unwrap();
-            assert!(
-                !alive.status.success(),
-                "descendant {desc_pid} survived {signal}"
-            );
-        }
-    }
-
-    // Also verify >128 KiB interleaved stdout + stderr succeeds under live `nfu build -v`.
+#[test]
+fn verbose_tee_drains_large_interleaved_build_output() {
     let h = TestHarness::new("tee-large-interleaved");
     let builder = h.bin_dir.join("flood-build");
     fs::write(

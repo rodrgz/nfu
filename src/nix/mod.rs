@@ -540,6 +540,9 @@ fn process_error_to_failure<S: AsRef<str>>(
             NixFailureKind::Interrupted,
             "execution interrupted".to_string(),
         ),
+        timeout @ ProcessError::OutputDrainTimeout { .. } => {
+            (NixFailureKind::OutputDrainTimeout, timeout.to_string())
+        }
         other => (NixFailureKind::EvalOrBuildFailure, other.to_string()),
     };
     NixFailure {
