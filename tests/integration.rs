@@ -4571,3 +4571,57 @@ fn update_cache_ignores_access_token_rotation_and_invalidates_on_substituter_cha
         "{calls_sub:?}"
     );
 }
+
+#[test]
+fn rollback_preserves_locks_when_git_show_fails_and_handles_historically_missing_nfu_lock() {
+    let h = TestHarness::new("rollback-git-show-error");
+    let committed_nfu = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
+    fs::write(h.repo_dir.join("nfu.lock"), committed_nfu).unwrap();
+    h.git(&["add", "nfu.lock"]);
+    h.git(&["commit", "-m", "chore: commit override"]);
+
+    let dirty_flake = make_flake_lock("rev-dirty", "sha256-dirty=", "other-dirty");
+    let dirty_nfu = "{\n  \"overrides\": {\n    \"hello\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
+    fs::write(h.repo_dir.join("flake.lock"), &dirty_flake).unwrap();
+    fs::write(h.repo_dir.join("nfu.lock"), dirty_nfu).unwrap();
+
+    // Inject exit 128 only on `git show HEAD:nfu.lock`.
+    let git_wrapper = h.bin_dir.join("git");
+    fs::write(
+        &git_wrapper,
+        "#!/bin/sh\nif [ \"${1:-}\" = show ] && [ \"${2:-}\" = HEAD:nfu.lock ]; then\n  echo \"fatal: simulated git show failure\" >&2\n  exit 128\nfi\nPATH=\"${PATH#*:}\"\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let failed = h.run_nfu(&["rollback", "--all", "--json"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(h.read_flake_lock(), dirty_flake);
+    assert_eq!(h.read_nfu_lock(), dirty_nfu);
+
+    // Without the injected failure, rollback restores the committed override.
+    fs::remove_file(&git_wrapper).unwrap();
+    let recovered = json_success(h.run_nfu(&["rollback", "--all", "--json"]));
+    assert_eq!(recovered["mode"], "uncommitted");
+    assert_eq!(h.read_nfu_lock(), committed_nfu);
+
+    // Rolling back to a commit that genuinely pre-dated nfu.lock writes an empty lock.
+    let h_missing = TestHarness::new("rollback-missing-nfu-lock");
+    h_missing.git(&["rm", "nfu.lock"]);
+    h_missing.git(&["commit", "-m", "chore: pre-nfu commit without nfu.lock"]);
+    fs::write(
+        h_missing.repo_dir.join("flake.lock"),
+        make_flake_lock("rev-after", "sha256-after=", "other-after"),
+    )
+    .unwrap();
+    fs::write(h_missing.repo_dir.join("nfu.lock"), committed_nfu).unwrap();
+    h_missing.git(&["add", "flake.lock", "nfu.lock"]);
+    h_missing.git(&["commit", "-m", "chore: add nfu.lock"]);
+
+    let rb_missing = json_success(h_missing.run_nfu(&["rollback", "--all", "--json"]));
+    assert_eq!(rb_missing["mode"], "previous-lock");
+    assert_eq!(
+        h_missing.read_nfu_lock(),
+        "{\n  \"overrides\": {},\n  \"version\": 1\n}\n"
+    );
+}

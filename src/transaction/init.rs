@@ -56,7 +56,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         };
 
         let baseline_validated = if opts.validate_baseline
-            && repo.has_commits()
+            && repo.has_commits()?
             && repo.file_exists(&repo.root().join("flake.lock"))
         {
             self.validate_initial_baseline(&detected.name)?

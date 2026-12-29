@@ -86,7 +86,7 @@ pub(crate) trait GitWorkspacePort {
     fn check_safe_path(&self, relative_path: &Path) -> Result<()>;
     fn acquire_run_lock(&self) -> Result<Self::RunLock>;
     fn head_sha(&self) -> Result<String>;
-    fn has_commits(&self) -> bool;
+    fn has_commits(&self) -> Result<bool>;
     fn is_file_dirty(&self, path: &str) -> Result<bool>;
     fn dirty_tracked_files(&self) -> Result<Vec<TrackedFileChange>>;
     fn capture_snapshot(&self, lock_file: &str) -> Result<Self::Snapshot>;
@@ -107,5 +107,5 @@ pub(crate) trait GitWorkspacePort {
     ) -> Result<()>;
     fn show_file_at(&self, commit: &str, path: &str) -> Result<Option<String>>;
     fn last_commit_touching(&self, paths: &[&str]) -> Result<Option<String>>;
-    fn rev_exists(&self, rev: &str) -> bool;
+    fn rev_exists(&self, rev: &str) -> Result<bool>;
 }

@@ -174,8 +174,8 @@ impl GitWorkspacePort for MemoryWorkspace {
         })
     }
 
-    fn has_commits(&self) -> bool {
-        true
+    fn has_commits(&self) -> GitResult<bool> {
+        Ok(true)
     }
 
     fn dirty_tracked_files(&self) -> GitResult<Vec<TrackedFileChange>> {
@@ -269,8 +269,8 @@ impl GitWorkspacePort for MemoryWorkspace {
         Ok(self.last_lock_commit.clone())
     }
 
-    fn rev_exists(&self, rev: &str) -> bool {
-        rev.ends_with('^') && self.has_parent
+    fn rev_exists(&self, rev: &str) -> GitResult<bool> {
+        Ok(rev.ends_with('^') && self.has_parent)
     }
 }
 

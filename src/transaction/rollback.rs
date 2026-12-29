@@ -17,6 +17,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let _target = config.select_target(opts.target.as_deref())?;
 
         if matches!(opts.mode, RollbackMode::Input(_))
+            || !repo.has_commits()?
             || repo.show_file_at("HEAD", "flake.lock")?.is_none()
         {
             self.ensure_flake_lock_present()?;
@@ -143,7 +144,7 @@ fn latest_update_baseline(
         ))
     })?;
     let parent_rev = format!("{last_commit}^");
-    if !repo.rev_exists(&parent_rev) {
+    if !repo.rev_exists(&parent_rev)? {
         return Err(TransactionError::Failure(format!(
             "cannot find parent commit {} for rollback",
             short_sha(&last_commit)

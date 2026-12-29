@@ -177,13 +177,18 @@ impl GitWorkspacePort for GitCliAdapter {
             .to_owned())
     }
 
-    fn has_commits(&self) -> bool {
-        self.run_git(&["rev-parse", "--verify", "HEAD"])
-            .is_ok_and(|output| output.status.success())
+    fn has_commits(&self) -> Result<bool, GitError> {
+        let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
+        let output = self.run_git(&args)?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(command_failed(&args, &output)),
+        }
     }
 
     fn is_file_dirty(&self, relative_path: &str) -> Result<bool, GitError> {
-        if !self.has_commits() {
+        if !self.has_commits()? {
             return Ok(false);
         }
         let cached_args: &[&str] = &["diff", "--cached", "--quiet", "--", relative_path];
@@ -249,13 +254,23 @@ impl GitWorkspacePort for GitCliAdapter {
         revision: &str,
         relative_path: &str,
     ) -> Result<Option<String>, GitError> {
-        let specification = format!("{revision}:{relative_path}");
-        let output = self.run_git(&["show", &specification])?;
-        if output.status.success() {
-            Ok(Some(output.stdout_lossy()))
-        } else {
-            Ok(None)
+        let ls_args = [
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            revision,
+            "--",
+            relative_path,
+        ];
+        let ls_output = self.run_git(&ls_args)?;
+        if !ls_output.status.success() {
+            return Err(command_failed(&ls_args, &ls_output));
         }
+        if ls_output.stdout.is_empty() {
+            return Ok(None);
+        }
+        let specification = format!("{revision}:{relative_path}");
+        self.run_git_checked(&["show", &specification]).map(Some)
     }
 
     fn last_commit_touching(&self, paths: &[&str]) -> Result<Option<String>, GitError> {
@@ -271,9 +286,14 @@ impl GitWorkspacePort for GitCliAdapter {
         }
     }
 
-    fn rev_exists(&self, revision: &str) -> bool {
-        self.run_git(&["rev-parse", "--verify", revision])
-            .is_ok_and(|output| output.status.success())
+    fn rev_exists(&self, revision: &str) -> Result<bool, GitError> {
+        let args = ["rev-parse", "--verify", "--quiet", revision];
+        let output = self.run_git(&args)?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(command_failed(&args, &output)),
+        }
     }
 
     fn create_worktree(&self, commit_ref: &str) -> Result<WorktreeGuard, GitError> {
@@ -642,5 +662,44 @@ mod tests {
             wt.tracked_tree_fingerprint("nfu.lock").unwrap()
         };
         assert_ne!(fp_symlink_edit, fp_committed_src);
+    }
+
+    #[test]
+    fn show_file_at_has_commits_and_rev_exists_distinguish_absence_from_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test User"],
+            vec!["config", "user.email", "test@example.com"],
+        ] {
+            run_git_checked(root, &args).expect("git setup");
+        }
+        fs::write(root.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        let adapter = GitCliAdapter::from_dir(root).expect("git adapter");
+
+        assert!(!adapter.has_commits().expect("unborn repo"));
+        assert!(!adapter.rev_exists("HEAD").expect("unborn HEAD"));
+
+        fs::write(root.join("tracked.nix"), "\"base\"\n").unwrap();
+        run_git_checked(root, &["add", "flake.nix", "tracked.nix"]).unwrap();
+        run_git_checked(root, &["commit", "-m", "init"]).unwrap();
+
+        assert!(adapter.has_commits().expect("repo has commit"));
+        assert!(adapter.rev_exists("HEAD").expect("HEAD exists"));
+        assert!(!adapter.rev_exists("HEAD^").expect("root parent absent"));
+        assert_eq!(
+            adapter.show_file_at("HEAD", "tracked.nix").unwrap(),
+            Some("\"base\"\n".to_string())
+        );
+        assert_eq!(
+            adapter.show_file_at("HEAD", "missing-file.nix").unwrap(),
+            None
+        );
+
+        let err = adapter
+            .show_file_at("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "tracked.nix")
+            .expect_err("bad revision must error");
+        assert!(matches!(err, GitError::CommandFailed { .. }), "{err:?}");
     }
 }
