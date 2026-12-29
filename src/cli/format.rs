@@ -239,7 +239,7 @@ mod tests {
         let report = RunReport {
             action: RunAction::Update,
             phase: RunPhase::Prepared,
-            target: "lambda".to_string(),
+            target: "host".to_string(),
             input_diffs: Vec::new(),
             transitions: vec![
                 OverrideTransition {
@@ -314,7 +314,7 @@ mod tests {
         let report = StatusReport {
             lock_present: true,
             lock_pair_status: crate::transaction::LockPairStatus::Validated,
-            target: "lambda".to_string(),
+            target: "host".to_string(),
             last_successful_build: Some("2026-12-26T00:00:00Z".to_string()),
             active_count: overrides.len(),
             active_overrides: overrides,

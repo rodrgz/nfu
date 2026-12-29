@@ -35,9 +35,9 @@ lock_file = "nfu.lock"
 primary = "nixpkgs"
 secondary = "nixpkgs-stable"
 
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 checks = true
 
 [fallback]
@@ -899,7 +899,7 @@ fn interrupted_preview_and_update_preserve_the_failure_log() {
     diagnostics.write(sentinel).unwrap();
 
     let repo = run_workspace("base1111", &base_flake());
-    let mut history = seeded_history("lambda");
+    let mut history = seeded_history("host");
 
     for dry_run in [true, false] {
         for nix in [
@@ -934,7 +934,7 @@ fn interrupted_build_returns_interrupted_without_overwriting_failure_log() {
     diagnostics.write(sentinel).unwrap();
 
     let repo = run_workspace("head2222", FLAKE_LOCK);
-    let mut history = seeded_history("lambda");
+    let mut history = seeded_history("host");
     let opts = BuildOptions {
         target: None,
         out_link: None,
@@ -1274,7 +1274,7 @@ fn preview_and_update_predict_identical_lock_changes() {
         updated_flake_lock: Some(base_flake()),
         ..Default::default()
     };
-    let mut history = seeded_history("lambda");
+    let mut history = seeded_history("host");
     let diagnostics = MemoryDiagnostics::default();
     let plan_report = deps(&repo_absent, &nix, &mut history, &diagnostics)
         .update(&UpdateOptions {
@@ -1380,7 +1380,7 @@ fn preview_and_update_predict_identical_lock_changes() {
     };
     let plan_multi = deps(&repo_multi, &nix_multi, &mut history, &diagnostics)
         .update(&UpdateOptions {
-            target: Some("lambda".to_string()),
+            target: Some("host".to_string()),
             inputs: Vec::new(),
             locked: false,
             dry_run: true,
@@ -1393,7 +1393,7 @@ fn preview_and_update_predict_identical_lock_changes() {
 
     let upd_multi = deps(&repo_multi, &nix_multi, &mut history, &diagnostics)
         .update(&UpdateOptions {
-            target: Some("lambda".to_string()),
+            target: Some("host".to_string()),
             inputs: Vec::new(),
             locked: false,
             dry_run: false,
@@ -1406,7 +1406,7 @@ fn preview_and_update_predict_identical_lock_changes() {
     assert!(rewritten.global_overrides().is_empty());
     assert!(
         rewritten
-            .effective_overrides("lambda")
+            .effective_overrides("host")
             .contains_key("firefox")
     );
 }

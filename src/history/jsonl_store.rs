@@ -412,7 +412,7 @@ mod tests {
         ApprovedBuildRecord {
             schema_version: 1,
             validated_at: "2026-12-25T00:00:00Z".to_string(),
-            target: "lambda".to_string(),
+            target: "host".to_string(),
             installable: None,
             lock_pair: None,
             commit: Some("deadbeef".to_string()),
@@ -446,14 +446,14 @@ mod tests {
 
         let store = JsonlHistoryStore::new(temp.path());
         let lkg = store
-            .last_working_primary("lambda", "nixpkgs", "qutebrowser")
+            .last_working_primary("host", "nixpkgs", "qutebrowser")
             .unwrap()
             .unwrap();
         assert_eq!(lkg.locked, locked());
         assert_eq!(lkg.approved_commit, release.commit);
         assert!(
             store
-                .last_working_primary("lambda", "other", "qutebrowser")
+                .last_working_primary("host", "other", "qutebrowser")
                 .unwrap()
                 .is_none()
         );
@@ -465,7 +465,7 @@ mod tests {
         );
         assert!(
             store
-                .last_working_primary("lambda", "nixpkgs", "other")
+                .last_working_primary("host", "nixpkgs", "other")
                 .unwrap()
                 .is_none()
         );
@@ -482,11 +482,11 @@ mod tests {
         }
         assert!(
             store
-                .last_working_primary("lambda", "nixpkgs", "fclones")
+                .last_working_primary("host", "nixpkgs", "fclones")
                 .unwrap()
                 .is_none()
         );
-        let message = store.primary_history_diagnostic("lambda", "nixpkgs", "fclones");
+        let message = store.primary_history_diagnostic("host", "nixpkgs", "fclones");
         assert!(
             message.contains("15 history record(s) [nixpkgs-stable: 15]"),
             "{message}"
@@ -499,7 +499,7 @@ mod tests {
         let mut store = JsonlHistoryStore::new(temp.path());
         assert!(
             store
-                .latest_for_target("lambda")
+                .latest_for_target("host")
                 .expect("empty history")
                 .is_none()
         );
@@ -508,13 +508,13 @@ mod tests {
             .expect("append");
         assert!(
             store
-                .last_working_primary("lambda", "nixpkgs", "hello")
+                .last_working_primary("host", "nixpkgs", "hello")
                 .expect("indexed lookup")
                 .is_some()
         );
         assert!(
             store
-                .last_working_primary("lambda", "release", "hello")
+                .last_working_primary("host", "release", "hello")
                 .expect("different primary input")
                 .is_none()
         );
@@ -532,13 +532,13 @@ mod tests {
         store.append(&fallback).expect("append fallback");
 
         let lkg = store
-            .last_working_primary("lambda", "nixpkgs", "hello")
+            .last_working_primary("host", "nixpkgs", "hello")
             .expect("indexed lookup")
             .expect("primary record");
         assert_eq!(lkg.approved_commit.as_deref(), Some("primary-commit"));
         assert_eq!(
             store
-                .latest_for_target("lambda")
+                .latest_for_target("host")
                 .expect("latest lookup")
                 .expect("latest record")
                 .commit
@@ -572,7 +572,7 @@ mod tests {
 
         let reloaded = JsonlHistoryStore::new(temp.path());
         let lkg = reloaded
-            .last_working_primary("lambda", "nixpkgs", "hello")
+            .last_working_primary("host", "nixpkgs", "hello")
             .expect("lookup")
             .expect("entry");
         assert_eq!(lkg.locked, locked());
@@ -587,7 +587,7 @@ mod tests {
         for (content, expected_line) in [
             (format!("{valid_line}\n{{not-json\n"), "line 2"),
             (
-                r#"{"schemaVersion":1,"target":"lambda"}"#.to_string(),
+                r#"{"schemaVersion":1,"target":"host"}"#.to_string(),
                 "line 1",
             ),
         ] {
@@ -597,7 +597,7 @@ mod tests {
             fs::write(store.history_path(), content).expect("write corrupt history");
 
             let error = store
-                .latest_for_target("lambda")
+                .latest_for_target("host")
                 .expect_err("corrupt or incomplete JSONL must fail");
             assert!(
                 matches!(
@@ -645,13 +645,13 @@ mod tests {
         let reloaded = JsonlHistoryStore::new(temp_no_nl.path());
         assert!(
             reloaded
-                .last_working_primary("lambda", "nixpkgs", "hello")
+                .last_working_primary("host", "nixpkgs", "hello")
                 .unwrap()
                 .is_some()
         );
         assert!(
             reloaded
-                .last_working_primary("lambda", "nixpkgs", "world")
+                .last_working_primary("host", "nixpkgs", "world")
                 .unwrap()
                 .is_some()
         );
@@ -710,7 +710,7 @@ mod tests {
         let reloaded = JsonlHistoryStore::new(temp.path());
         assert!(
             reloaded
-                .last_working_primary("lambda", "nixpkgs", "world")
+                .last_working_primary("host", "nixpkgs", "world")
                 .unwrap()
                 .is_some()
         );
@@ -737,7 +737,7 @@ mod tests {
             let line = serde_json::json!({
                 "schemaVersion": 1,
                 "validatedAt": "2026-12-25T00:00:00Z",
-                "target": "lambda",
+                "target": "host",
                 "commit": "deadbeef",
                 "primaryInput": "nixpkgs",
                 "primaryLocked": {
@@ -755,14 +755,14 @@ mod tests {
             });
             fs::write(store.history_path(), format!("{line}\n")).unwrap();
             let err_latest = store
-                .latest_for_target("lambda")
+                .latest_for_target("host")
                 .expect_err("pinless fallback history must fail");
             assert!(
                 matches!(err_latest, HistoryError::Invalid(_)),
                 "{err_latest:?}"
             );
             let err_lkg = store
-                .last_working_primary("lambda", "nixpkgs", "hello")
+                .last_working_primary("host", "nixpkgs", "hello")
                 .expect_err("pinless fallback history must fail lookup");
             assert!(matches!(err_lkg, HistoryError::Invalid(_)), "{err_lkg:?}");
         }
@@ -774,7 +774,7 @@ mod tests {
         let primary_line = serde_json::json!({
             "schemaVersion": 1,
             "validatedAt": "2026-12-25T00:00:00Z",
-            "target": "lambda",
+            "target": "host",
             "commit": null,
             "primaryInput": "nixpkgs",
             "primaryLocked": {
@@ -793,7 +793,7 @@ mod tests {
         });
         fs::write(store.history_path(), format!("{primary_line}\n")).unwrap();
         let lkg = store
-            .last_working_primary("lambda", "nixpkgs", "hello")
+            .last_working_primary("host", "nixpkgs", "hello")
             .expect("primary history should load")
             .expect("primary entry resolves");
         assert_eq!(lkg.locked, locked());

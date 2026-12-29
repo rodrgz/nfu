@@ -346,9 +346,9 @@ lock_file = "nfu.lock"
 primary = "nixpkgs"
 secondary = "nixpkgs-stable"
 
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 checks = true
 
 [fallback]
@@ -1073,8 +1073,8 @@ fn secondary_probe_and_combined_verification_require_base_drv_path() {
         drv_path: DRV.to_string(),
         version: "1".to_string(),
     };
-    let base_drv_key = ".#nixosConfigurations.lambda.pkgs.editor.drvPath".to_string();
-    let base_ver_key = ".#nixosConfigurations.lambda.pkgs.editor.version".to_string();
+    let base_drv_key = ".#nixosConfigurations.host.pkgs.editor.drvPath".to_string();
+    let base_ver_key = ".#nixosConfigurations.host.pkgs.editor.version".to_string();
 
     // 1. check_attr passes dry-run, but base {editor}.drvPath fails evaluation -> secondary rejected.
     let mut cfg = config();
@@ -1163,9 +1163,9 @@ order = ["primary"]
 [packages]
 mode = "explicit"
 include = ["attrMissingForReview"]
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 "#,
     )
     .unwrap();

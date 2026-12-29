@@ -132,11 +132,11 @@ let
     inputs = { };
     lockFile = {
       version = 1;
-      targets.lambda.overrides.qutebrowser = lkgLock.overrides.qutebrowser // {
+      targets.host.overrides.qutebrowser = lkgLock.overrides.qutebrowser // {
         source = "release";
       };
     };
-    target = "lambda";
+    target = "host";
     fetchTree =
       locked:
       assert locked == lkgLock.overrides.qutebrowser.locked;
@@ -150,26 +150,26 @@ let
     lockFile = {
       version = 1;
       overrides."foo.bar" = stableLock.overrides.qutebrowser;
-      targets.lambda.overrides."foo.nested.baz" = lkgLock.overrides.qutebrowser;
+      targets.host.overrides."foo.nested.baz" = lkgLock.overrides.qutebrowser;
     };
-    target = "lambda";
+    target = "host";
   };
   nestedApplied = nestedOverlay basePrev basePrev;
 
   multiTargetLock = {
     version = 1;
     overrides = { };
-    targets.lambda.overrides.qutebrowser = {
+    targets.host.overrides.qutebrowser = {
       source = "input";
       input = "nixpkgs-stable";
       reason = "cache-miss";
     };
   };
-  multiTargetLambda =
+  multiTargetHost =
     (nfuLib.mkOverlay {
       inputs.nixpkgs-stable = fakeStableSrc;
       lockFile = multiTargetLock;
-      target = "lambda";
+      target = "host";
     })
       basePrev
       basePrev;
@@ -215,7 +215,7 @@ let
             enable = true;
             applyOverlay = true;
             lockFile = moduleLockFile;
-            target = "lambda";
+            target = "host";
             buildCommand = [
               "nix"
               "build"
@@ -557,7 +557,7 @@ in
       message = "last-known-good override must resolve package via fetchTree locked revision";
     }
     {
-      condition = multiTargetLambda.qutebrowser.name == "qutebrowser-stable" && multiTargetOther == { };
+      condition = multiTargetHost.qutebrowser.name == "qutebrowser-stable" && multiTargetOther == { };
       message = "target-scoped overrides must apply only to the matching target";
     }
     {
@@ -621,7 +621,7 @@ in
             "{target}"
           ]
         && evalNixosModule.config.programs.nfu._internal.spec.packages.include == [ "hello" ]
-        && evalNixosModule.config.programs.nfu.target == "lambda"
+        && evalNixosModule.config.programs.nfu.target == "host"
         && evalNixosModule.config.programs.nfu.applyOverlay == true
         && moduleOverlayApplied.qutebrowser.name == "qutebrowser-stable"
         && builtins.elem nfuPackage evalNixosModule.config.environment.systemPackages;

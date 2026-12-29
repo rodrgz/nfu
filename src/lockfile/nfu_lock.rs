@@ -320,14 +320,14 @@ mod tests {
         let entry = input_override("nixpkgs-stable");
         let mut lock = NfuLock::empty();
         lock.set_overrides_for_target(
-            "lambda",
+            "host",
             true,
             BTreeMap::from([
                 ("foo.bar".into(), entry.clone()),
                 ("foo.baz".into(), entry.clone()),
             ]),
         );
-        assert!(lock.validate_paths("lambda").is_ok());
+        assert!(lock.validate_paths("host").is_ok());
         lock.set_overrides_for_target(
             "server",
             true,
@@ -336,7 +336,7 @@ mod tests {
         assert!(lock.validate_paths("server").is_ok());
         lock.overrides.insert("foo".into(), entry);
         assert!(
-            lock.validate_paths("lambda")
+            lock.validate_paths("host")
                 .unwrap_err()
                 .to_string()
                 .contains("foo.bar")
@@ -347,7 +347,7 @@ mod tests {
     fn release_roundtrip_is_target_scoped_and_requires_both_pins() {
         let mut raw = serde_json::json!({
             "version": 1,
-            "targets": {"lambda":{"overrides":{"browser":{
+            "targets": {"host":{"overrides":{"browser":{
                 "source": "release",
                 "locked":{
                     "type":"github", "owner":"NixOS", "repo":"nixpkgs",
@@ -358,7 +358,7 @@ mod tests {
         let lock: NfuLock = raw.to_string().parse().expect("valid release");
         assert!(lock.effective_overrides("server").is_empty());
         assert_eq!(
-            lock.effective_overrides("lambda")["browser"]
+            lock.effective_overrides("host")["browser"]
                 .source
                 .display_label(),
             "release (abc123)"
@@ -372,11 +372,11 @@ mod tests {
         );
         for field in ["rev", "narHash"] {
             let mut invalid = raw.clone();
-            invalid["targets"]["lambda"]["overrides"]["browser"]["locked"][field] =
+            invalid["targets"]["host"]["overrides"]["browser"]["locked"][field] =
                 serde_json::Value::Null;
             assert!(invalid.to_string().parse::<NfuLock>().is_err());
         }
-        raw["targets"]["lambda"]["overrides"]["browser"]["source"] = "last-known-good".into();
+        raw["targets"]["host"]["overrides"]["browser"]["source"] = "last-known-good".into();
         assert!(raw.to_string().parse::<NfuLock>().is_ok());
     }
 
@@ -402,9 +402,9 @@ mod tests {
         let mut lock = NfuLock::new(1, global, BTreeMap::new()).expect("valid lock");
         let mut target = BTreeMap::new();
         target.insert("current".to_string(), input_override("nixpkgs-stable"));
-        lock.set_overrides_for_target("lambda", true, target.clone());
+        lock.set_overrides_for_target("host", true, target.clone());
         assert!(lock.global_overrides().is_empty());
-        assert_eq!(lock.effective_overrides("lambda"), target);
+        assert_eq!(lock.effective_overrides("host"), target);
         assert_eq!(
             NfuLock::from_str(&lock.to_pretty_string().expect("serialize"))
                 .expect("valid multi-target nfu.lock"),
@@ -424,7 +424,7 @@ mod tests {
         for raw in [
             r#"{"version":1,"overrides":{"hello":{"source":"input","input":""}}}"#,
             r#"{"version":1,"overrides":{"hello":{"source":"input","input":"   "}}}"#,
-            r#"{"version":1,"overrides":{},"targets":{"lambda":{"overrides":{"hello":{"source":"input","input":""}}}}}"#,
+            r#"{"version":1,"overrides":{},"targets":{"host":{"overrides":{"hello":{"source":"input","input":""}}}}}"#,
         ] {
             let err = NfuLock::from_str(raw).expect_err("empty input must fail");
             assert!(err.to_string().contains("non-empty 'input'"), "{err}");

@@ -410,9 +410,9 @@ mod tests {
             let source = format!(
                 r#"[inputs]
 {secondary}
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 "#
             );
             assert_eq!(source.parse::<RepoConfig>().unwrap().inputs.secondary, None);
@@ -433,22 +433,22 @@ secondary = "nixpkgs-stable"
 enable = false
 order = ["primary", "last_known_good"]
 
-[targets."erik@lambda"]
+[targets."user@host"]
 type = "home-manager"
-attr = "homeConfigurations.\"erik@lambda\""
+attr = "homeConfigurations.\"user@host\""
 checks = true
 
 [packages]
 mode = "explicit"
-include = ["qutebrowser", "codex"]
+include = ["qutebrowser", "chromium"]
 
-[packages.policy.codex]
+[packages.policy.chromium]
 allow_local_build = true
 "#;
         let config = RepoConfig::parse_toml(source).expect("valid nfu.toml");
-        assert!(config.targets.contains_key("erik@lambda"));
+        assert!(config.targets.contains_key("user@host"));
         assert_eq!(
-            config.targets["erik@lambda"].target_type,
+            config.targets["user@host"].target_type,
             TargetType::HomeManager
         );
         assert!(!config.fallback.enable);
@@ -458,7 +458,7 @@ allow_local_build = true
         );
         assert_eq!(config.packages.include.len(), 2);
         assert_eq!(
-            config.packages.policy["codex"].allow_local_build,
+            config.packages.policy["chromium"].allow_local_build,
             Some(true)
         );
     }
@@ -470,9 +470,9 @@ allow_local_build = true
                 r#"
 [inputs]
 primary = "{primary}"
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 "#
             ))
             .expect_err("empty primary must fail");

@@ -269,9 +269,9 @@ include = ["qutebrowser"]
 allow_local_build = true
 [fallback]
 {fallback}
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 "#
         ))
     }
@@ -388,9 +388,9 @@ attr = "nixosConfigurations.lambda"
             r#"
 [fallback]
 enable = false
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 "#,
         )
         .unwrap();
@@ -499,9 +499,9 @@ attr = "nixosConfigurations.host"
 [inputs]
 primary = "nixpkgs"
 secondary = ""
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 "#,
         )
         .unwrap();

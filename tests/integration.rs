@@ -83,9 +83,9 @@ lock_file = "nfu.lock"
 primary = "nixpkgs"
 secondary = "nixpkgs-stable"
 
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 checks = true
 
 [fallback]
@@ -121,7 +121,7 @@ qb_override_source() {{
   fi
   if [ ! -f "$lock_file" ]; then echo "primary"; return; fi
   if grep -q '^  "targets": {{$' "$lock_file"; then
-    lock_content=$(sed -n '/^  "overrides": {{$/,/^  }},$/p; /^    "lambda": {{/,/^    }}/p' "$lock_file")
+    lock_content=$(sed -n '/^  "overrides": {{$/,/^  }},$/p; /^    "host": {{/,/^    }}/p' "$lock_file")
   else
     lock_content=$(cat "$lock_file")
   fi
@@ -158,10 +158,10 @@ case "$sub" in
       show)
         if [ -f "$STATE_DIR/show-error" ]; then exit 1; fi
         if [ -f "$STATE_DIR/show-opaque-home" ]; then
-          printf '{{"nixosConfigurations":{{"lambda":{{"type":"nixos-configuration"}}}},"homeConfigurations":{{"type":"unknown"}}}}\n'
+          printf '{{"nixosConfigurations":{{"host":{{"type":"nixos-configuration"}}}},"homeConfigurations":{{"type":"unknown"}}}}\n'
           exit 0
         fi
-        printf '{{"nixosConfigurations":{{"lambda":{{}}}},"homeConfigurations":{{"home":{{}}}}}}\n'
+        printf '{{"nixosConfigurations":{{"host":{{}}}},"homeConfigurations":{{"home":{{}}}}}}\n'
         exit 0
         ;;
       update)
@@ -244,7 +244,7 @@ case "$sub" in
       exit 0
     fi
     if echo "$all_args" | grep -q ".#homeConfigurations" && echo "$all_args" | grep -q "builtins.attrNames"; then
-      printf '["erik@generic","erik@lambda"]\n'
+      printf '["user@generic","user@host"]\n'
       exit 0
     fi
     if echo "$all_args" | grep -q 'passthru.nfuRevision'; then
@@ -273,7 +273,7 @@ case "$sub" in
     fi
     if echo "$all_args" | grep -q -- "--apply builtins\.isAttrs$"; then
       if [ "$(read_flag fail-local-module)" = "1" ]; then
-        echo "error: syntax error, unexpected '}}', at hosts/lambda/default.nix:12:1" >&2
+        echo "error: syntax error, unexpected '}}', at hosts/host/default.nix:12:1" >&2
         exit 1
       fi
       if echo "$all_args" | grep -q "absentRoot"; then
@@ -312,7 +312,7 @@ case "$sub" in
       fi
       exit 0
     fi
-    if echo "$all_args" | grep -Eq 'nixosConfigurations\.(lambda|other|laptop)\.pkgs'; then
+    if echo "$all_args" | grep -Eq 'nixosConfigurations\.(host|other|laptop)\.pkgs'; then
       rev="$(cur_rev)"
       allow_local="false"
       if echo "$all_args" | grep -q '"qutebrowser" = {{ allowLocalBuild = true;'; then
@@ -333,7 +333,7 @@ case "$sub" in
       fi
       exit 0
     fi
-    if echo "$all_args" | grep -q "nixosConfigurations.lambda" && echo "$all_args" | grep -q "mkTagOverlay"; then
+    if echo "$all_args" | grep -q "nixosConfigurations.host" && echo "$all_args" | grep -q "mkTagOverlay"; then
       rev="$(cur_rev)"
       if [ -f packages.txt ] && grep -q "fclones" packages.txt; then
         printf '[{{"attr":"fclones","checkAttr":"fclones","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/44444444444444444444444444444444-fclones-%s.drv","version":"0.35.0"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev" "$rev"
@@ -493,7 +493,7 @@ case "$sub" in
         echo "       > FAILED tests/test_otp.py::test_decode_secret" >&2
         echo "       > E ValueError: OTP secret must be at least 80 bits after decoding" >&2
         echo "error: Cannot build '/nix/store/def-qutebrowser-3.7.0.drv'." >&2
-        echo "error: Cannot build '/nix/store/xyz-nixos-system-lambda.drv'." >&2
+        echo "error: Cannot build '/nix/store/xyz-nixos-system-host.drv'." >&2
         exit 1
       fi
       if [ -f "$STATE_DIR/require-local-nix" ]; then
@@ -1177,7 +1177,7 @@ fn init_scaffolds_nfu_toml_and_nfu_lock() {
     assert!(Path::new(&h.repo_dir.join("nfu.toml")).exists());
     assert!(Path::new(&h.repo_dir.join("nfu.lock")).exists());
     let toml = fs::read_to_string(h.repo_dir.join("nfu.toml")).unwrap();
-    assert!(toml.contains("[targets.\"lambda\"]"));
+    assert!(toml.contains("[targets.\"host\"]"));
     assert!(toml.contains("primary = \"nixpkgs\""));
     assert!(toml.contains("secondary = \"nixpkgs-stable\""));
     assert!(toml.contains("mode = \"auto\""));
@@ -1204,9 +1204,9 @@ lock_file = "nfu.lock"
 primary = "nixpkgs"
 secondary = "nixpkgs-stable"
 
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 checks = true
 
 [packages]
@@ -1238,9 +1238,9 @@ lock_file = "nfu.lock"
 primary = "nixpkgs"
 secondary = "nixpkgs-stable"
 
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 checks = true
 
 [packages]
@@ -1574,7 +1574,7 @@ fn init_searches_other_sections_and_rejects_unknown_targets_before_writing() {
     let original = h.read_nfu_lock();
     let out = h.run_nfu(&["init", "--force", "--target", "bogus"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("lambda"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("host"));
     assert_eq!(h.read_nfu_lock(), original);
     assert!(h.git(&["status", "--porcelain"]).is_empty());
     let out = h.run_nfu(&["init", "--force", "--target", "home", "--json"]);
@@ -1745,7 +1745,7 @@ fn init_discovers_opaque_home_configurations_and_honors_umask() {
         "init",
         "--force",
         "--target",
-        "erik@lambda",
+        "user@host",
         "--mode",
         "explicit",
         "--json",
@@ -1756,16 +1756,16 @@ fn init_discovers_opaque_home_configurations_and_honors_umask() {
         String::from_utf8_lossy(&out.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["target"], "erik@lambda");
+    assert_eq!(report["target"], "user@host");
     assert_eq!(report["type"], "home-manager");
-    assert_eq!(report["attr"], "homeConfigurations.\"erik@lambda\"");
+    assert_eq!(report["attr"], "homeConfigurations.\"user@host\"");
     assert_eq!(report["baselineValidated"], false);
     assert!(report["discoveryWarning"].is_null());
 
     // Verify permissions on newly created files honor umask (not stuck at 0600).
     fs::remove_file(h.repo_dir.join("nfu.toml")).unwrap();
     fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
-    let out = h.run_nfu(&["init", "--target", "erik@lambda", "--mode", "explicit"]);
+    let out = h.run_nfu(&["init", "--target", "user@host", "--mode", "explicit"]);
     assert!(out.status.success());
     let mode_toml = fs::metadata(h.repo_dir.join("nfu.toml"))
         .unwrap()
@@ -2006,7 +2006,7 @@ fn combined_build_failure_reports_original_test_and_keeps_approval() {
         "80 bits after decoding",
         "python3.14-pykeepass",
         "qutebrowser",
-        "system-lambda",
+        "system-host",
     ] {
         assert!(summary.contains(term), "{summary}");
     }
@@ -2974,9 +2974,9 @@ lock_file = "nfu.lock"
 [inputs]
 primary = "nixpkgs"
 
-[targets.lambda]
+[targets.host]
 type = "nixos"
-attr = "nixosConfigurations.lambda"
+attr = "nixosConfigurations.host"
 
 [packages]
 mode = "explicit"
@@ -3069,7 +3069,7 @@ fn preview_and_update_agree_on_nfu_lock_changed_when_lock_absent_or_migrating() 
     ]);
     h.set_state("rule-rev-init:primary", "cache-miss");
 
-    let plan_multi = h.run_nfu(&["update", "--dry-run", "--target", "lambda", "--json"]);
+    let plan_multi = h.run_nfu(&["update", "--dry-run", "--target", "host", "--json"]);
     assert!(
         plan_multi.status.success(),
         "{}",
@@ -3080,7 +3080,7 @@ fn preview_and_update_agree_on_nfu_lock_changed_when_lock_absent_or_migrating() 
     assert_eq!(plan_multi_json["nfuLockChanged"], true);
     assert_eq!(h.read_nfu_lock(), global_override_lock);
 
-    let upd_multi = h.run_nfu(&["update", "--target", "lambda", "--json"]);
+    let upd_multi = h.run_nfu(&["update", "--target", "host", "--json"]);
     assert!(
         upd_multi.status.success(),
         "{}",
@@ -3102,7 +3102,7 @@ fn preview_and_update_agree_on_nfu_lock_changed_when_lock_absent_or_migrating() 
             .is_some_and(serde_json::Map::is_empty)
     );
     assert_eq!(
-        migrated["targets"]["lambda"]["overrides"]["qutebrowser"]["input"],
+        migrated["targets"]["host"]["overrides"]["qutebrowser"]["input"],
         "nixpkgs-stable"
     );
 }
@@ -3176,7 +3176,7 @@ fn update_locked_reports_accurate_removed_override_reasons() {
 }
 
 const FIXTURE_OUT_PATH: &str = "/nix/store/55555555555555555555555555555555-fixture";
-const SYSTEM_INSTALLABLE: &str = ".#nixosConfigurations.lambda.config.system.build.toplevel";
+const SYSTEM_INSTALLABLE: &str = ".#nixosConfigurations.host.config.system.build.toplevel";
 
 fn success(out: Output) -> String {
     assert!(
@@ -3354,9 +3354,9 @@ fn update_prepares_stable_override_in_configured_lock() {
     h.set_next_flake_lock("rev-firefox", "sha256-firefox=", "other-init");
     h.set_state("rule-rev-firefox:primary", "cache-miss");
 
-    let report = json_success(h.run_nfu(&["update", "--target", "lambda", "--json"]));
+    let report = json_success(h.run_nfu(&["update", "--target", "host", "--json"]));
     let lock: serde_json::Value = serde_json::from_slice(&fs::read(&relocated).unwrap()).unwrap();
-    let firefox = &lock["targets"]["lambda"]["overrides"]["firefox"];
+    let firefox = &lock["targets"]["host"]["overrides"]["firefox"];
     assert_eq!(firefox["source"], "input");
     assert_eq!(firefox["input"], "nixpkgs-stable");
     assert_eq!(report["activeOverrides"]["firefox"], *firefox);
@@ -3485,12 +3485,12 @@ fn build_validates_exact_committed_pair() {
     let fresh = h.root.join("fresh");
     h.git(&["clone", "-q", ".", fresh.to_str().unwrap()]);
     let out = h
-        .nfu_command(&["build", "--target", "lambda", "--json"])
+        .nfu_command(&["build", "--target", "host", "--json"])
         .current_dir(&fresh)
         .output()
         .unwrap();
     let report = json_success(out);
-    assert_eq!(report["target"], "lambda");
+    assert_eq!(report["target"], "host");
     assert_eq!(
         fs::read_to_string(h.state_dir.join("built-flake.lock")).unwrap(),
         flake
@@ -3637,8 +3637,8 @@ fn build_realizes_explicit_package_and_check() {
         })
         .unwrap();
     for installable in [
-        ".#nixosConfigurations.lambda.pkgs.editor",
-        ".#nixosConfigurations.lambda.pkgs.check",
+        ".#nixosConfigurations.host.pkgs.editor",
+        ".#nixosConfigurations.host.pkgs.check",
     ] {
         assert!(
             calls[..target].iter().any(|line| line.starts_with("build ")
@@ -3719,7 +3719,7 @@ fn build_receipt_matches_exact_pair_and_installable() {
         assert_eq!(report.as_object().unwrap().len(), 11);
         assert_eq!(report["action"], "update");
         assert_eq!(report["phase"], phase);
-        assert_eq!(report["target"], "lambda");
+        assert_eq!(report["target"], "host");
         assert_eq!(report["inputDiffs"].as_array().unwrap().len(), 2);
         assert_eq!(report["transitions"], serde_json::json!([]));
         assert_eq!(report["activeOverrides"], serde_json::json!({}));
@@ -3744,7 +3744,7 @@ fn build_receipt_matches_exact_pair_and_installable() {
         serde_json::json!({
             "action":"build",
             "phase":"validated",
-            "target":"lambda",
+            "target":"host",
             "outPaths":[FIXTURE_OUT_PATH],
             "outLinks":[result_link],
         })
@@ -3756,7 +3756,7 @@ fn build_receipt_matches_exact_pair_and_installable() {
     let receipts = history_records(&h);
     assert_eq!(receipts.len(), 1);
     let receipt = &receipts[0];
-    assert_eq!(receipt["target"], "lambda");
+    assert_eq!(receipt["target"], "host");
     assert_eq!(receipt["installable"], SYSTEM_INSTALLABLE);
     let flake_hash = blake3::hash(h.read_flake_lock().as_bytes())
         .to_hex()
@@ -3773,7 +3773,7 @@ fn build_receipt_matches_exact_pair_and_installable() {
 #[test]
 fn status_tracks_exact_pair_target_and_installable() {
     let h = TestHarness::new("pair-status");
-    let status = || json_success(h.run_nfu(&["status", "--target", "lambda", "--json"]));
+    let status = || json_success(h.run_nfu(&["status", "--target", "host", "--json"]));
     assert_eq!(status()["lockPairStatus"], "pending");
     assert!(status()["lastSuccessfulBuild"].is_null());
     json_success(h.run_nfu(&["build", "--json"]));
@@ -3798,18 +3798,18 @@ fn status_tracks_exact_pair_target_and_installable() {
         assert_eq!(status()["lockPairStatus"], "validated", "{name}");
     }
     rewrite_config(&h, |cfg| {
-        cfg.replace("nixosConfigurations.lambda", "nixosConfigurations.other")
+        cfg.replace("nixosConfigurations.host", "nixosConfigurations.other")
     });
     let pending = status();
     assert_eq!(pending["lockPairStatus"], "pending");
     assert_eq!(pending["lastSuccessfulBuild"], *last);
-    json_success(h.run_nfu(&["build", "--target", "lambda", "--json"]));
+    json_success(h.run_nfu(&["build", "--target", "host", "--json"]));
     rewrite_config(&h, |cfg| {
-        cfg.replace("nixosConfigurations.other", "nixosConfigurations.lambda")
+        cfg.replace("nixosConfigurations.other", "nixosConfigurations.host")
     });
     assert_eq!(status()["lockPairStatus"], "validated");
     rewrite_config(&h, |cfg| {
-        cfg + "\n[targets.remote]\ntype = \"nixos\"\nattr = \"nixosConfigurations.lambda\"\n"
+        cfg + "\n[targets.remote]\ntype = \"nixos\"\nattr = \"nixosConfigurations.host\"\n"
     });
     let remote = json_success(h.run_nfu(&["status", "--target", "remote", "--json"]));
     assert_eq!(remote["lockPairStatus"], "pending");
@@ -3962,8 +3962,8 @@ fn update_preview_explains_invalidation() {
         }
         h.set_next_flake_lock("rev-planned", "sha256-planned=", "other-planned");
         let preview =
-            json_success(h.run_nfu(&["update", "--target", "lambda", "--dry-run", "--json"]));
-        assert_eq!(preview["target"], "lambda");
+            json_success(h.run_nfu(&["update", "--target", "host", "--dry-run", "--json"]));
+        assert_eq!(preview["target"], "host");
         let mut args = vec!["update", "--json"];
         let path = h.repo_dir.join(".git/nfu/preview.json");
         match changed {
@@ -4043,7 +4043,7 @@ fn update_preview_explains_invalidation() {
         if changed == "target" {
             assert_eq!(fresh["target"], "other");
         } else {
-            assert_eq!(fresh["target"], "lambda");
+            assert_eq!(fresh["target"], "host");
         }
     }
 

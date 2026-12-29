@@ -1,7 +1,7 @@
 {
   "overrides": {},
   "targets": {
-    "lambda": {
+    "host": {
       "overrides": {
         "foo.bar": {
           "source": "input",

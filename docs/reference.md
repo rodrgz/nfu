@@ -197,7 +197,7 @@ Configure `programs.nfu` in a module at the repository root. Adjust the lock pat
       mode = "explicit";
       include = [
         "qutebrowser"
-        "codex"
+        "chromium"
         "firefox"
       ];
     };
