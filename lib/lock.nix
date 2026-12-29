@@ -17,6 +17,7 @@ let
     "host"
     "dir"
     "ref"
+    "path"
   ];
 
   isNonEmptyString = value: builtins.isString value && value != "";
@@ -80,6 +81,10 @@ let
         )
       then
         throw "nfu.lock: override '${name}' locked ${sanitized.type} source must include 'owner', 'repo', and 'rev'"
+      else if sanitized.type == "path" && !(sanitized ? path) then
+        throw "nfu.lock: override '${name}' locked path source must include 'path'"
+      else if sanitized.type == "git" && (!(sanitized ? url) || !(sanitized ? rev)) then
+        throw "nfu.lock: override '${name}' locked git source must include 'url' and 'rev'"
       else if sanitized.type == "tarball" && !(builtins.hasAttr "url" sanitized) then
         throw "nfu.lock: override '${name}' locked tarball source must include 'url'"
       else

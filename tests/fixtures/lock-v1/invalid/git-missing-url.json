@@ -1,0 +1,14 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "last-known-good",
+      "locked": {
+        "type": "git",
+        "rev": "1234",
+        "narHash": "sha256-example="
+      },
+      "reason": "cache-miss"
+    }
+  },
+  "version": 1
+}

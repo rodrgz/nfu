@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use super::{LockfileError, Result};
 
 const ALLOWED_LOCKED_FIELDS: &[&str] = &[
-    "type", "owner", "repo", "rev", "narHash", "url", "host", "dir", "ref",
+    "type", "owner", "repo", "rev", "narHash", "url", "host", "dir", "ref", "path",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,22 +45,19 @@ impl<'de> Deserialize<'de> for LockedSource {
             ));
         }
 
-        match fields.get("type").map(String::as_str) {
-            Some("github" | "gitlab" | "sourcehut") => {
-                for required in ["owner", "repo", "rev"] {
-                    if !fields.contains_key(required) {
-                        return Err(serde::de::Error::custom(format!(
-                            "locked source must include non-empty '{required}'"
-                        )));
-                    }
-                }
+        let required_fields = match fields.get("type").map(String::as_str) {
+            Some("github" | "gitlab" | "sourcehut") => &["owner", "repo", "rev"][..],
+            Some("tarball") => &["url"][..],
+            Some("git") => &["url", "rev"][..],
+            Some("path") => &["path"][..],
+            _ => &[],
+        };
+        for &required in required_fields {
+            if !fields.contains_key(required) {
+                return Err(serde::de::Error::custom(format!(
+                    "locked source must include non-empty '{required}'"
+                )));
             }
-            Some("tarball") if !fields.contains_key("url") => {
-                return Err(serde::de::Error::custom(
-                    "locked tarball source must include non-empty 'url'",
-                ));
-            }
-            _ => {}
         }
 
         Ok(Self { fields })

@@ -1,0 +1,14 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "last-known-good",
+      "locked": {
+        "type": "path",
+        "path": "",
+        "narHash": "sha256-example="
+      },
+      "reason": "cache-miss"
+    }
+  },
+  "version": 1
+}

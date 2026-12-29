@@ -658,7 +658,8 @@ PY
 }
 
 auto_discovery_preserves_broken_primary_package_override() {
-  local stable_src="$TMP_ROOT/auto-broken-stable"
+  local fallback="$1"
+  local stable_src="$TMP_ROOT/$fallback-auto-broken-stable"
   init_git_repo "$stable_src"
   cat > "$stable_src/default.nix" <<'EOF'
 { localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
@@ -696,7 +697,7 @@ EOF
   git -C "$stable_src" add default.nix
   git -C "$stable_src" commit -q -m "chore: stable channel for broken auto discovery"
 
-  local primary_src="$TMP_ROOT/auto-broken-primary"
+  local primary_src="$TMP_ROOT/$fallback-auto-broken-primary"
   init_git_repo "$primary_src"
   cat > "$primary_src/default.nix" <<'EOF'
 { localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
@@ -734,7 +735,7 @@ EOF
   git -C "$primary_src" add default.nix
   git -C "$primary_src" commit -q -m "chore: healthy primary nixpkgs"
 
-  local dir="$TMP_ROOT/auto-broken-repo"
+  local dir="$TMP_ROOT/$fallback-auto-broken-repo"
   init_git_repo "$dir"
   cat > "$dir/flake.nix" <<EOF
 {
@@ -819,6 +820,17 @@ EOF
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: initial auto-discovery home target"
 
+  if [ "$fallback" = last_known_good ]; then
+    sed -i.bak 's/"secondary"/"last_known_good"/;s/mode = "auto"/mode = "explicit"/' "$dir/nfu.toml"
+    echo 'include = ["hello"]' >> "$dir/nfu.toml"
+    nix build --no-link --file "$primary_src/default.nix" --argstr system "$SYSTEM" hello
+    (cd "$dir" && "$NFU_BIN" build --json) >/dev/null
+    # Keep the approved path immutable while refreshing to a different tree.
+    primary_src="$TMP_ROOT/broken-replacement"
+    init_git_repo "$primary_src"
+    sed -i.bak "s|path:$TMP_ROOT/$fallback-auto-broken-primary|path:$primary_src|" "$dir/flake.nix"
+  fi
+
   # Break hello on primary by throwing during drvPath evaluation, mirroring a broken upstream derivation.
   cat > "$primary_src/default.nix" <<'EOF'
 { localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
@@ -852,14 +864,18 @@ EOF
 
   local update_json
   update_json="$(cd "$dir" && "$NFU_BIN" update --json)"
-  python3 - "$update_json" "$dir/nfu.lock" <<'PY'
+  python3 - "$update_json" "$dir/nfu.lock" "$fallback" <<'PY'
 import json, sys
 upd = json.loads(sys.argv[1])
 assert upd["phase"] == "prepared", upd
 with open(sys.argv[2], "r", encoding="utf-8") as fh:
     lock = json.load(fh)
 hello = lock["overrides"]["hello"]
-assert hello["source"] == "input" and hello["input"] == "stable", lock
+if sys.argv[3] == "last_known_good":
+    assert hello["source"] == "last-known-good", lock
+    assert hello["locked"]["path"].endswith("-auto-broken-primary"), lock
+else:
+    assert hello["source"] == "input" and hello["input"] == "stable", lock
 assert hello["reason"] == "eval-failure", lock
 PY
 
@@ -871,6 +887,11 @@ bld = json.loads(sys.argv[1])
 assert bld["phase"] == "validated", bld
 PY
 
+  if [ "$fallback" = last_known_good ]; then
+    echo "path_last_known_good ok"
+    return
+  fi
+
   # A complete discovery after removing hello must retire the active override.
   sed -i.bak 's/packages = \[ pkgs.hello \]/packages = [ ]/;s/default = pkgs.hello;/default = (import inputs.stable { }).hello;/' "$dir/flake.nix"
   (cd "$dir" && "$NFU_BIN" update --locked --json) >/dev/null
@@ -879,7 +900,7 @@ import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     assert json.load(fh)["overrides"] == {}
 PY2
-  echo "auto_discovery_preserves_broken_primary_package_override ok"
+  echo "auto discovery with $fallback ok"
 }
 
 run_case() {
@@ -910,7 +931,10 @@ run_case() {
       build_verifies_input_override_provenance
       ;;
     auto_discovery_preserves_broken_primary_package_override)
-      auto_discovery_preserves_broken_primary_package_override
+      auto_discovery_preserves_broken_primary_package_override secondary
+      ;;
+    path_last_known_good)
+      auto_discovery_preserves_broken_primary_package_override last_known_good
       ;;
     *)
       echo "unknown test case: $name" >&2
@@ -932,5 +956,6 @@ else
   workflow_reference_documents_commands
   worktree_matches_nix_with_bracket_filenames
   build_verifies_input_override_provenance
-  auto_discovery_preserves_broken_primary_package_override
+  run_case auto_discovery_preserves_broken_primary_package_override
+  run_case path_last_known_good
 fi

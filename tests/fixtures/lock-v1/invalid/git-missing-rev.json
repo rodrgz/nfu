@@ -1,0 +1,14 @@
+{
+  "overrides": {
+    "hello": {
+      "source": "last-known-good",
+      "locked": {
+        "type": "git",
+        "url": "https://example.org/pkgs.git",
+        "narHash": "sha256-example="
+      },
+      "reason": "cache-miss"
+    }
+  },
+  "version": 1
+}
