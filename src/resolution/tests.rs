@@ -26,6 +26,8 @@ pub(crate) struct TestNix {
     eval_rev_calls: Cell<usize>,
     allow_local_build: bool,
     remote: RefCell<VecDeque<bool>>,
+    remote_calls: Cell<usize>,
+    remote_results: RefCell<VecDeque<Result<Option<String>, NixFailure>>>,
     raw_responses: RefCell<BTreeMap<String, VecDeque<Result<String, NixFailure>>>>,
     affected_drvs: Option<HashSet<String>>,
     recorded_dry_runs: RefCell<Vec<Vec<String>>>,
@@ -158,6 +160,10 @@ impl BuildProbePort for TestNix {
         _: &str,
         _: &[String],
     ) -> Result<Option<String>, NixFailure> {
+        self.remote_calls.set(self.remote_calls.get() + 1);
+        if let Some(res) = self.remote_results.borrow_mut().pop_front() {
+            return res;
+        }
         let present = self
             .remote
             .borrow_mut()
@@ -366,6 +372,19 @@ pub(crate) struct TestObserver;
 
 impl RunObserverPort for TestObserver {
     fn emit(&self, _: RunEvent<'_>) {}
+}
+
+#[derive(Default)]
+struct RecordingObserver {
+    verbose: RefCell<Vec<String>>,
+}
+
+impl RunObserverPort for RecordingObserver {
+    fn emit(&self, event: RunEvent<'_>) {
+        if let RunEvent::Verbose(line) = event {
+            self.verbose.borrow_mut().push(line.to_owned());
+        }
+    }
 }
 
 pub(crate) fn config() -> RepoConfig {
@@ -2086,4 +2105,395 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
     assert!(eval_complete.selected_overrides.is_empty());
     assert_eq!(eval_complete.packages.len(), 1);
     assert_eq!(eval_complete.packages[0].attr, "healthy");
+}
+
+#[test]
+fn cache_step_explains_skipped_remote_query_and_redacts_urls() {
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    let raw_url = "https://alice:secret@cache.example.org/nix?token=topsecret#frag";
+    let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
+
+    for (eval_ok, allow_local_build) in [(true, false), (false, true)] {
+        let mut cfg = config();
+        cfg.fallback.order = Some(vec![Primary, Cache(CacheUrl::parse(raw_url).unwrap())]);
+        let target = cfg.select_target(None).unwrap().clone();
+        let releases = TestReleaseArchive {
+            limit: Some(1),
+            entries: vec![Ok(locked_rev("release-1"))],
+            ..Default::default()
+        };
+        let dry_runs = if eval_ok {
+            VecDeque::from([
+                cache_miss(),
+                cache_miss(),
+                Ok(DryRunPlan {
+                    will_be_built: vec![DRV.to_string()],
+                    raw_stderr: format!(
+                        "building from {raw_url}: /nix/store/11111111111111111111111111111111-firefox.drv"
+                    ),
+                    ..Default::default()
+                }),
+            ])
+        } else {
+            VecDeque::from([Ok(DryRunPlan {
+                will_be_built: vec![DRV.to_string()],
+                raw_stderr: format!(
+                    "building from {raw_url}: /nix/store/11111111111111111111111111111111-firefox.drv"
+                ),
+                ..Default::default()
+            })])
+        };
+        let nix = TestNix {
+            packages: Some(vec![ManagedPackage {
+                eval_ok,
+                ..package(allow_local_build)
+            }]),
+            dry_runs: RefCell::new(dry_runs),
+            revisions: RefCell::new(VecDeque::from(["release-1".into()])),
+            ..Default::default()
+        };
+        let observer = RecordingObserver::default();
+        let writes = RefCell::new(Vec::new());
+        let err = evaluate_candidate_in_worktree(&EvaluationContext {
+            nix: &nix,
+            releases: &releases,
+            history: &TestHistory::default(),
+            observer: &observer,
+            worktree: Path::new("/worktree"),
+            config: &cfg,
+            target: &target,
+            candidate_flake_lock: &candidate_flake_lock,
+            worktree_lock: NfuLock::empty(),
+            write_lock: &|lock| {
+                writes.borrow_mut().push(lock.clone());
+                Ok(())
+            },
+            discover_baseline: &|| unreachable!(),
+            verbose: true,
+        })
+        .err()
+        .expect("local build requirement must reject release pin without remote query");
+
+        assert_eq!(nix.remote_calls.get(), 0);
+        assert!(
+            err.headline.contains("requires local build"),
+            "{}",
+            err.headline
+        );
+        assert!(
+            err.headline
+                .contains("skipped remote cache query (https://cache.example.org)"),
+            "{}",
+            err.headline
+        );
+        assert!(
+            !err.headline.contains("missing transitive closure"),
+            "{}",
+            err.headline
+        );
+        let verbose_joined = observer.verbose.borrow().join("\n");
+        assert!(
+            verbose_joined.contains("skipped remote cache query (https://cache.example.org)"),
+            "{verbose_joined}"
+        );
+        for text in [&err.headline, &err.log, &verbose_joined] {
+            for secret in ["alice", "secret", "topsecret", "frag"] {
+                assert!(!text.contains(secret), "leaked {secret} in {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cache_step_handles_complete_missing_and_inconclusive_remote_cache_outcomes() {
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    let raw_url = "https://alice:secret@cache.example.org/nix?token=topsecret#frag";
+    let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
+        Primary,
+        Cache(CacheUrl::parse(raw_url).unwrap()),
+        LastKnownGood,
+    ]);
+    let target = cfg.select_target(None).unwrap().clone();
+
+    // 1. Local plan needs no build + complete closure -> selects release-1.
+    let releases_ok = TestReleaseArchive {
+        limit: Some(1),
+        entries: vec![Ok(locked_rev("release-1"))],
+        ..Default::default()
+    };
+    let nix_ok = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from(["release-1".into(), "release-1".into()])),
+        remote_results: RefCell::new(VecDeque::from([Ok(None)])),
+        ..Default::default()
+    };
+    let ok = evaluate_with_releases(
+        &nix_ok,
+        &releases_ok,
+        &TestHistory::default(),
+        cfg.clone(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(nix_ok.remote_calls.get(), 1);
+    assert!(matches!(
+        &ok.selected_overrides["firefox"].source,
+        OverrideSource::Release { locked } if locked.rev() == Some("release-1")
+    ));
+
+    // 2. Local plan needs no build + missing closure -> reports missing transitive closure and advances.
+    let releases_miss = TestReleaseArchive {
+        limit: Some(1),
+        entries: vec![Ok(locked_rev("release-1"))],
+        ..Default::default()
+    };
+    let nix_miss = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from([
+            "release-1".into(),
+            "known-good".into(),
+            "known-good".into(),
+        ])),
+        remote_results: RefCell::new(VecDeque::from([Ok(Some(format!(
+            "/nix/store/deadbeef-dep (from {raw_url})"
+        )))])),
+        ..Default::default()
+    };
+    let observer = RecordingObserver::default();
+    let history_miss = TestHistory::default();
+    let miss_res = evaluate_candidate_in_worktree(&EvaluationContext {
+        nix: &nix_miss,
+        releases: &releases_miss,
+        history: &history_miss,
+        observer: &observer,
+        worktree: Path::new("/worktree"),
+        config: &cfg,
+        target: &target,
+        candidate_flake_lock: &candidate_flake_lock,
+        worktree_lock: NfuLock::empty(),
+        write_lock: &|_| Ok(()),
+        discover_baseline: &|| unreachable!(),
+        verbose: true,
+    })
+    .unwrap();
+    assert_eq!(nix_miss.remote_calls.get(), 1);
+    assert_eq!(history_miss.lookups.get(), 1);
+    assert!(matches!(
+        &miss_res.selected_overrides["firefox"].source,
+        OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
+    ));
+    let verbose_miss = observer.verbose.borrow().join("\n");
+    assert!(
+        verbose_miss
+            .contains("missing transitive closure on remote cache (https://cache.example.org)"),
+        "{verbose_miss}"
+    );
+    for secret in ["alice", "secret", "topsecret", "frag"] {
+        assert!(!verbose_miss.contains(secret), "leaked {secret}");
+    }
+
+    // 3. Local plan needs no build + inconclusive remote query -> aborts without advancing or promoting.
+    let releases_err = TestReleaseArchive {
+        limit: Some(1),
+        entries: vec![Ok(locked_rev("release-1"))],
+        ..Default::default()
+    };
+    let nix_err = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from(["release-1".into()])),
+        remote_results: RefCell::new(VecDeque::from([Err(failure(
+            NixFailureKind::NetworkInconclusive,
+        ))])),
+        ..Default::default()
+    };
+    let history_err = TestHistory::default();
+    let err = evaluate_with_releases(&nix_err, &releases_err, &history_err, cfg, &mut Vec::new())
+        .err()
+        .expect("inconclusive remote cache query must abort");
+    assert_eq!(err.kind, EvalFailureKind::Network);
+    assert_eq!(nix_err.remote_calls.get(), 1);
+    assert_eq!(nix_err.eval_rev_calls.get(), 1);
+    assert_eq!(history_err.lookups.get(), 0);
+}
+
+#[test]
+fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_outcomes() {
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    let raw_url = "https://alice:secret@cache.example.org/nix?token=topsecret#frag";
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
+        Primary,
+        Cache(CacheUrl::parse(raw_url).unwrap()),
+        LastKnownGood,
+    ]);
+    let target = cfg.select_target(None).unwrap().clone();
+    let policy = cfg.fallback_policy();
+    let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
+    let packages = vec![package(false)];
+    let cached = BTreeMap::from([(
+        "firefox".to_string(),
+        OverrideEntry {
+            source: OverrideSource::Release {
+                locked: locked_rev("release-1"),
+            },
+            reason: OverrideReason::CacheMiss,
+            detail: "cached".to_string(),
+            candidate_nixpkgs_rev: None,
+        },
+    )]);
+
+    // 1. Local plan for release-1 requires build -> remote query skipped (0 calls), LKG selected.
+    let releases_skip = TestReleaseArchive {
+        limit: Some(1),
+        entries: vec![Ok(locked_rev("release-1"))],
+        ..Default::default()
+    };
+    let nix_skip = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            Ok(DryRunPlan {
+                will_be_built: vec![DRV.to_string()],
+                ..Default::default()
+            }),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from([
+            "release-1".into(),
+            "known-good".into(),
+            "known-good".into(),
+        ])),
+        ..Default::default()
+    };
+    let observer = RecordingObserver::default();
+    let skip_res = reprobe_cached_overrides_in_worktree(
+        &EvaluationContext {
+            nix: &nix_skip,
+            releases: &releases_skip,
+            history: &TestHistory::default(),
+            observer: &observer,
+            worktree: Path::new("/worktree"),
+            config: &cfg,
+            target: &target,
+            candidate_flake_lock: &candidate_flake_lock,
+            worktree_lock: NfuLock::empty(),
+            write_lock: &|_| Ok(()),
+            discover_baseline: &|| unreachable!(),
+            verbose: true,
+        },
+        &policy,
+        &packages,
+        &cached,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(nix_skip.remote_calls.get(), 0);
+    assert!(skip_res.selections_changed);
+    assert!(matches!(
+        &skip_res.eval.selected_overrides["firefox"].source,
+        OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
+    ));
+    let verbose = observer.verbose.borrow().join("\n");
+    assert!(
+        verbose.contains("skipped remote cache query (https://cache.example.org)"),
+        "{verbose}"
+    );
+    for secret in ["alice", "secret", "topsecret", "frag"] {
+        assert!(!verbose.contains(secret), "leaked {secret}");
+    }
+
+    // 2. Local plan needs no build: complete / missing / inconclusive remote cache outcomes.
+    for outcome in [
+        Ok(None),
+        Ok(Some("/nix/store/deadbeef-dep".to_string())),
+        Err(failure(NixFailureKind::NetworkInconclusive)),
+    ] {
+        let releases = TestReleaseArchive {
+            limit: Some(1),
+            entries: vec![Ok(locked_rev("release-1"))],
+            ..Default::default()
+        };
+        let dry_runs = match &outcome {
+            Ok(Some(_)) => VecDeque::from([
+                cache_miss(),
+                Ok(DryRunPlan::default()),
+                Ok(DryRunPlan::default()),
+            ]),
+            _ => VecDeque::from([cache_miss(), Ok(DryRunPlan::default())]),
+        };
+        let revisions = match &outcome {
+            Ok(Some(_)) => {
+                VecDeque::from(["release-1".into(), "known-good".into(), "known-good".into()])
+            }
+            _ => VecDeque::from(["release-1".into()]),
+        };
+        let nix = TestNix {
+            dry_runs: RefCell::new(dry_runs),
+            revisions: RefCell::new(revisions),
+            remote_results: RefCell::new(VecDeque::from([outcome.clone()])),
+            ..Default::default()
+        };
+        let history = TestHistory::default();
+        let res = reprobe_cached_overrides_in_worktree(
+            &EvaluationContext {
+                nix: &nix,
+                releases: &releases,
+                history: &history,
+                observer: &TestObserver,
+                worktree: Path::new("/worktree"),
+                config: &cfg,
+                target: &target,
+                candidate_flake_lock: &candidate_flake_lock,
+                worktree_lock: NfuLock::empty(),
+                write_lock: &|_| Ok(()),
+                discover_baseline: &|| unreachable!(),
+                verbose: false,
+            },
+            &policy,
+            &packages,
+            &cached,
+            &[],
+        );
+        assert_eq!(nix.remote_calls.get(), 1);
+        match outcome {
+            Ok(None) => {
+                let res = res.unwrap();
+                assert!(!res.selections_changed);
+                assert!(matches!(
+                    &res.eval.selected_overrides["firefox"].source,
+                    OverrideSource::Release { locked } if locked.rev() == Some("release-1")
+                ));
+            }
+            Ok(Some(_)) => {
+                let res = res.unwrap();
+                assert!(res.selections_changed);
+                assert!(matches!(
+                    &res.eval.selected_overrides["firefox"].source,
+                    OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
+                ));
+            }
+            Err(_) => {
+                let err = res.err().expect("inconclusive query must abort");
+                assert_eq!(err.kind, EvalFailureKind::Network);
+                assert_eq!(history.lookups.get(), 0);
+            }
+        }
+    }
 }

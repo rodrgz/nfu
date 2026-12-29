@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nfu-real-nix.XXXXXX")"
 cleanup() {
+  chmod -R u+w "$TMP_ROOT" 2>/dev/null || true
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
@@ -1078,6 +1079,322 @@ PY
   echo "auto_discovery_requires_package_coverage ok"
 )
 
+release_cache_requires_local_substitution_and_remote_closure() (
+  local cache_root="$TMP_ROOT/release-cache-test"
+  mkdir -p "$cache_root/store" "$cache_root/xdg" "$cache_root/cache"
+  export XDG_CACHE_HOME="$cache_root/xdg"
+  export NIX_CONFIG="store = local?root=$cache_root/store
+require-sigs = false
+experimental-features = nix-command flakes
+substituters ="
+
+  local unique
+  unique="$(basename "$TMP_ROOT")"
+  local primary="$cache_root/primary"
+  local release="$cache_root/release"
+  local dir="$cache_root/repo"
+  mkdir -p "$primary" "$release"
+
+  local rev_a rev_b
+  rev_a="$(printf 'a%.0s' $(seq 1 40))"
+  rev_b="$(printf 'b%.0s' $(seq 1 40))"
+
+  for pair in "primary:primary" "release:release"; do
+    local name="${pair%%:*}"
+    local src_dir="$cache_root/$name"
+    cat > "$src_dir/default.nix" <<EOF
+{ localSystem ? { }, system ? (localSystem.system or "$SYSTEM"), config ? { }, overlays ? [ ] }:
+let
+  content = "$unique-cache-$name-hello";
+  drv = builtins.derivation {
+    name = "hello-$name";
+    inherit system;
+    builder = "builtin:fetchurl";
+    url = "file://\${builtins.toFile "hello-$name-src" content}";
+    outputHashMode = "flat";
+    outputHashAlgo = "sha256";
+    outputHash = builtins.hashString "sha256" content;
+    executable = false;
+    unpack = false;
+  };
+  base = {
+    path = ./.;
+    stdenv.hostPlatform.system = system;
+    inherit config;
+    hello = drv // {
+      type = "derivation";
+      version = "1.0-$name";
+    };
+    extend = overlay: import ./. { inherit system config; overlays = overlays ++ [ overlay ]; };
+  };
+in builtins.foldl' (acc: overlay: acc // (overlay acc acc)) base overlays
+EOF
+  done
+
+  local primary_nar release_nar nfu_nar
+  primary_nar="$(nix hash path "$primary")"
+  release_nar="$(nix hash path "$release")"
+  nfu_nar="$(nix hash path "$REPO_ROOT/lib")"
+  nix store add-path --name source "$primary" > /dev/null
+  nix store add-path --name source "$release" > /dev/null
+  nix store add-path --name source "$REPO_ROOT/lib" > /dev/null
+
+  # Populate the test cache with release's hello, then delete it from the local store.
+  local release_out
+  release_out="$(nix build --no-link --print-out-paths --file "$release/default.nix" --argstr system "$SYSTEM" hello)"
+  nix copy --to "file://$cache_root/cache" "$release_out"
+  nix store delete "$release_out"
+
+  local server_log="$cache_root/http.log"
+  local port_file="$cache_root/port"
+  local server_pid=""
+  cleanup_cache_server() {
+    if [ -n "$server_pid" ]; then
+      kill "$server_pid" 2>/dev/null || true
+      wait "$server_pid" 2>/dev/null || true
+    fi
+  }
+  trap cleanup_cache_server EXIT
+
+  python3 - "$cache_root/cache" "$port_file" "$server_log" <<'PY' &
+import functools, http.server, os, socketserver, sys
+
+root, port_file, log_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+class LoggingHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{self.command} {self.path}\n")
+
+handler = functools.partial(LoggingHandler, directory=root)
+with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
+    with open(port_file, "w", encoding="utf-8") as fh:
+        fh.write(str(httpd.server_address[1]))
+    httpd.serve_forever()
+PY
+  server_pid=$!
+
+  local waited=0
+  while [ ! -s "$port_file" ]; do
+    sleep 0.05
+    waited=$((waited + 1))
+    if [ "$waited" -ge 100 ]; then
+      echo "cache test HTTP server failed to start" >&2
+      return 1
+    fi
+  done
+  local port cache_url
+  port="$(cat "$port_file")"
+  cache_url="http://127.0.0.1:$port"
+
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs = {
+    nixpkgs = {
+      url = "github:NixOS/nixpkgs/nixos-unstable";
+      flake = false;
+    };
+    nfu = {
+      url = "path:$REPO_ROOT/lib";
+      flake = false;
+    };
+  };
+
+  outputs = { nixpkgs, nfu, ... }@inputs:
+    let
+      pkgs = import nixpkgs {
+        localSystem.system = "$SYSTEM";
+        overlays = [
+          ((import nfu).mkOverlay {
+            inherit inputs;
+            lockFile = ./nfu.lock;
+            fetchTree =
+              locked:
+              if (locked.rev or null) == "$rev_b" then
+                builtins.fetchTree {
+                  type = "path";
+                  path = "$release";
+                  narHash = locked.narHash;
+                }
+              else
+                builtins.fetchTree locked;
+          })
+        ];
+      };
+    in {
+      nixosConfigurations.host = {
+        inherit pkgs;
+        config.system.build.toplevel = pkgs.hello;
+      };
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+
+[targets.host]
+type = "nixos"
+attr = "nixosConfigurations.host"
+checks = false
+
+[fallback]
+enable = true
+order = ["primary", "cache:$cache_url"]
+
+[packages]
+mode = "explicit"
+include = ["hello"]
+EOF
+  python3 - "$dir/flake.lock" "$dir/nfu.lock" "$dir/.git/nfu/release-cache.json" "$rev_a" "$primary_nar" "$rev_b" "$release_nar" "$REPO_ROOT/lib" "$nfu_nar" <<'PY'
+import json, os, sys
+
+flake_path, nfu_path, cache_path, rev_a, nar_a, rev_b, nar_b, nfu_lib_dir, nfu_nar = sys.argv[1:]
+flake = {
+    "nodes": {
+        "nfu": {
+            "flake": False,
+            "locked": {
+                "lastModified": 1,
+                "narHash": nfu_nar,
+                "path": nfu_lib_dir,
+                "type": "path",
+            },
+            "original": {
+                "path": nfu_lib_dir,
+                "type": "path",
+            },
+        },
+        "nixpkgs": {
+            "flake": False,
+            "locked": {
+                "type": "github",
+                "owner": "NixOS",
+                "repo": "nixpkgs",
+                "rev": rev_a,
+                "narHash": nar_a,
+            },
+            "original": {
+                "type": "github",
+                "owner": "NixOS",
+                "repo": "nixpkgs",
+                "ref": "nixos-unstable",
+            },
+        },
+        "root": {"inputs": {"nfu": "nfu", "nixpkgs": "nixpkgs"}},
+    },
+    "root": "root",
+    "version": 7,
+}
+with open(flake_path, "w", encoding="utf-8") as fh:
+    json.dump(flake, fh, indent=2)
+    fh.write("\n")
+
+with open(nfu_path, "w", encoding="utf-8") as fh:
+    json.dump({"overrides": {}, "version": 1}, fh, indent=2)
+    fh.write("\n")
+
+os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+prefix_a = f"nixos/unstable/nixos-26.05pre100001.{rev_a[:12]}/"
+prefix_b = f"nixos/unstable/nixos-26.05pre100000.{rev_b[:12]}/"
+release_cache = {
+    "version": 1,
+    "channels": {
+        "nixos-unstable": {
+            "prefix": "nixos/unstable/",
+            "entries": [prefix_a, prefix_b],
+            "revisions": {
+                prefix_a: rev_a,
+                prefix_b: rev_b,
+            },
+        }
+    },
+    "pinned": {
+        rev_b: {
+            "type": "github",
+            "owner": "NixOS",
+            "repo": "nixpkgs",
+            "rev": rev_b,
+            "narHash": nar_b,
+        }
+    },
+}
+with open(cache_path, "w", encoding="utf-8") as fh:
+    json.dump(release_cache, fh, indent=2)
+PY
+
+  git -C "$dir" add flake.nix flake.lock nfu.toml nfu.lock
+  git -C "$dir" commit -q -m "chore: release cache test fixture"
+
+  cp "$dir/flake.lock" "$cache_root/flake.lock.before"
+  cp "$dir/nfu.lock" "$cache_root/nfu.lock.before"
+  : > "$server_log"
+
+  # 1. Without the test cache in substituters, Nix's local plan requires a build -> skips remote query.
+  local skip_stderr="$cache_root/skip.stderr"
+  local rc=0
+  (cd "$dir" && "$NFU_BIN" update --locked -v) > /dev/null 2> "$skip_stderr" || rc=$?
+  if [ "$rc" -ne 1 ]; then
+    echo "expected exit 1 without test cache substituter, got $rc" >&2
+    cat "$skip_stderr" >&2
+    return 1
+  fi
+  if ! grep -q "requires local build" "$skip_stderr" || ! grep -q "skipped remote cache query ($cache_url)" "$skip_stderr"; then
+    echo "expected skipped remote cache explanation on stderr, got:" >&2
+    cat "$skip_stderr" >&2
+    return 1
+  fi
+  if grep -q "missing transitive closure" "$skip_stderr"; then
+    echo "must not report missing transitive closure when remote query was skipped" >&2
+    cat "$skip_stderr" >&2
+    return 1
+  fi
+  if [ -s "$server_log" ]; then
+    echo "expected zero HTTP requests when local plan requires build, got:" >&2
+    cat "$server_log" >&2
+    return 1
+  fi
+  cmp "$dir/flake.lock" "$cache_root/flake.lock.before"
+  cmp "$dir/nfu.lock" "$cache_root/nfu.lock.before"
+
+  # 2. With the test cache in substituters, local plan substitutes and remote closure query succeeds.
+  export NIX_CONFIG="store = local?root=$cache_root/store
+require-sigs = false
+experimental-features = nix-command flakes
+substituters = $cache_url"
+
+  local ok_stderr="$cache_root/ok.stderr"
+  (cd "$dir" && "$NFU_BIN" update --locked -v --json) > "$cache_root/update.json" 2> "$ok_stderr"
+  if [ ! -s "$server_log" ]; then
+    echo "expected HTTP cache requests when substituter is enabled" >&2
+    return 1
+  fi
+  python3 - "$dir/nfu.lock" "$rev_b" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    lock = json.load(fh)
+hello = lock["overrides"]["hello"]
+assert hello["source"] == "release", lock
+assert hello["locked"]["rev"] == sys.argv[2], lock
+PY
+
+  (cd "$dir" && "$NFU_BIN" build --json) > "$cache_root/build.json"
+  python3 - "$dir/.git/nfu/history.jsonl" "$rev_b" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    rec = json.loads(fh.read().splitlines()[-1])
+hello = rec["packages"]["hello"]
+assert hello["source"] == "release", rec
+assert hello["locked"]["rev"] == sys.argv[2], rec
+PY
+
+  echo "release_cache_requires_local_substitution_and_remote_closure ok"
+)
+
 run_case() {
   local name="$1"
   case "$name" in
@@ -1114,6 +1431,9 @@ run_case() {
     path_last_known_good)
       auto_discovery_preserves_broken_primary_package_override last_known_good
       ;;
+    release_cache_requires_local_substitution_and_remote_closure)
+      release_cache_requires_local_substitution_and_remote_closure
+      ;;
     *)
       echo "unknown test case: $name" >&2
       return 2
@@ -1136,5 +1456,6 @@ else
   build_verifies_input_override_provenance
   run_case auto_discovery_preserves_broken_primary_package_override
   run_case auto_discovery_requires_package_coverage
+  run_case release_cache_requires_local_substitution_and_remote_closure
   run_case path_last_known_good
 fi

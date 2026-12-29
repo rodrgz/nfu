@@ -88,6 +88,21 @@ impl ProbeContext<'_> {
 
         if must_have_binary(step, pkg) {
             let drvs = drv_short_names(required_builds, 4);
+            if let Some(url) = cache {
+                let display = url.redacted();
+                let safe_stderr =
+                    crate::policy::redact_cache_url_in(&plan.raw_stderr, url.as_str());
+                return Ok(ProbeOutcome::Failed {
+                    reason: OverrideReason::CacheMiss,
+                    detail: format!(
+                        "{source_label} requires local build ({drvs}); skipped remote cache query ({display})"
+                    ),
+                    log: format!(
+                        "Local build required for {} ({source_label}); skipped remote cache query ({display}):\n{safe_stderr}\n",
+                        installables.join(", ")
+                    ),
+                });
+            }
             return Ok(ProbeOutcome::Failed {
                 reason: OverrideReason::CacheMiss,
                 detail: format!("{source_label} requires local build ({drvs})"),
@@ -121,13 +136,14 @@ impl ProbeContext<'_> {
             {
                 Ok(None) => {}
                 Ok(Some(missing)) => {
+                    let safe_missing = crate::policy::redact_cache_url_in(&missing, url.as_str());
                     return Ok(ProbeOutcome::Failed {
                         reason: OverrideReason::CacheMiss,
                         detail: format!(
-                            "{source_label} missing transitive closure on remote caches ({display}): {missing}"
+                            "{source_label} missing transitive closure on remote cache ({display}): {safe_missing}"
                         ),
                         log: format!(
-                            "Remote cache check failed for {installable} ({source_label}) across [{display}]: {missing}\n"
+                            "Remote cache check failed for {installable} ({source_label}) across [{display}]: {safe_missing}\n"
                         ),
                     });
                 }
