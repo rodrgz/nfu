@@ -76,6 +76,56 @@ fn update_fast_path_skips_probes_when_unchanged_without_overrides_across_build_a
 }
 
 #[test]
+fn update_fast_path_reports_what_the_full_path_reports() {
+    for scenario in ["primary", "override", "local-build"] {
+        let h = TestHarness::new(&format!("fast-path-parity-{scenario}"));
+        h.set_next_flake_lock("rev-A", "sha256-A=", "other-A");
+        if scenario != "primary" {
+            h.set_state("rule-rev-A:primary", "cache-miss");
+        }
+        if scenario == "local-build" {
+            rewrite_config(&h, |config| {
+                format!("{config}\n[packages.policy.qutebrowser]\nallow_local_build = true\n")
+            });
+            h.git(&["commit", "-am", "test: allow a local build"]);
+        }
+        json_success(h.run_nfu(&["update", "--json"]));
+
+        let run = || {
+            h.clear_state("nix-calls");
+            let report = json_success(h.run_nfu(&["update", "--json"]));
+            let checked_target = nix_calls(&h)
+                .iter()
+                .any(|call| call.contains("system.build.toplevel"));
+            let state = (report, h.read_flake_lock(), h.read_nfu_lock());
+            (state, checked_target)
+        };
+        let (fast, fast_checked_target) = run();
+        // Without the saved result, the same state takes the full path.
+        fs::remove_file(h.repo_dir.join(".git/nfu/last-update.json")).unwrap();
+        let (full, full_checked_target) = run();
+
+        assert!(!fast_checked_target, "{scenario}");
+        assert!(full_checked_target, "{scenario}");
+        assert_eq!(fast, full, "{scenario}");
+        let count = |field: &str| match &full.0[field] {
+            serde_json::Value::Object(map) => map.len(),
+            serde_json::Value::Array(list) => list.len(),
+            _ => panic!("{field}: {}", full.0),
+        };
+        assert_eq!(
+            (count("activeOverrides"), count("plannedLocalBuilds")),
+            match scenario {
+                "override" => (1, 0),
+                "local-build" => (0, 1),
+                _ => (0, 0),
+            },
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
 fn update_discards_cache_from_older_discovery_rules() {
     let h = TestHarness::new("fast-path-old-discovery-rules");
     json_success(h.run_nfu(&["update", "--json"]));

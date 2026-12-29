@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::lockfile::{FlakeLock, NfuLock, diff_transitions_with_evidence};
+use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry, diff_transitions_with_evidence};
 use crate::policy::{RepoConfig, TargetConfig};
+use crate::resolution::CandidateEvalResult;
 use crate::shared::signal::check_interrupted;
 
 use super::plan::{
@@ -237,9 +239,24 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             None
         };
 
-        let flake_digest = digest(&flake_lock);
-        let config_digest = digest(raw_config);
-        let nfu_build = self.nix.discovery_fingerprint();
+        // The source and settings digests are filled in once they are known.
+        let cache_key = UpdateCacheFingerprint {
+            flake_lock: digest(&flake_lock),
+            override_lock: String::new(),
+            source_tree: String::new(),
+            configuration: digest(raw_config),
+            target: target.name.clone(),
+            nix_settings: String::new(),
+            nfu_build: self.nix.discovery_fingerprint(),
+        };
+        let ending = Ending {
+            old_flake,
+            old_nfu_lock,
+            old_overrides,
+            flake_lock,
+            locked: opts.locked,
+            cache_key,
+        };
         let mut computed_env: Option<(String, String)> = None;
 
         if let Some((cached, base_nfu)) = saved_cache {
@@ -256,13 +273,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     )
                 })?;
             let current_fp = UpdateCacheFingerprint {
-                flake_lock: flake_digest.clone(),
                 override_lock: digest(base_nfu),
                 source_tree: source_tree.clone(),
-                configuration: config_digest.clone(),
-                target: target.name.clone(),
                 nix_settings: nix_settings.clone(),
-                nfu_build: nfu_build.clone(),
+                ..ending.cache_key.clone()
             };
 
             if cached.fingerprint == current_fp {
@@ -278,7 +292,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                         target: target.name.clone(),
                         input_diffs: Vec::new(),
                         transitions: Vec::new(),
-                        active_overrides: old_overrides,
+                        active_overrides: ending.old_overrides,
                         flake_lock_changed: false,
                         nfu_lock_changed: false,
                         planned_local_builds: Vec::new(),
@@ -286,7 +300,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                         notes: cached.notes.clone(),
                     };
                     return Ok(PreparedUpdate {
-                        flake_lock,
+                        flake_lock: ending.flake_lock,
                         nfu_lock: base_nfu.to_owned(),
                         report,
                         update_cache: Some(cached),
@@ -311,54 +325,13 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     ));
                 }
 
-                let eval = reprobed.eval;
-                let pair = plan_candidate_lock_pair(CandidateLockPairInput {
-                    current_flake: base_locks.flake.as_deref(),
-                    candidate_flake: &flake_lock,
-                    current_nfu_bytes: base_locks.nfu.as_deref(),
-                    old_nfu_lock: &old_nfu_lock,
-                    old_overrides: &old_overrides,
-                    selected_overrides: &eval.selected_overrides,
-                    target_name: &target.name,
-                    multi_target: config.is_multi_target(),
-                })?;
-
-                if reprobed.selections_changed || pair.nfu_lock_changed {
-                    let nfu_path = wt.path().join(&config.lock_file);
-                    if self.repo.read_file(&nfu_path)?.as_deref() != Some(&pair.new_nfu_bytes) {
-                        self.repo.write_file(&nfu_path, &pair.new_nfu_bytes)?;
-                    }
-                    wt.ensure_tracked_in_worktree(&config.lock_file)?;
-                    self.nix
-                        .dry_run_installables(wt.path(), &[target.build_installable()])
-                        .map_err(|err| {
-                            self.map_nix_failure(
-                                "update",
-                                &target.name,
-                                "could not evaluate the prepared target",
-                                &err,
-                            )
-                        })?;
-                } else if opts.verbose {
-                    self.verbose("Active overrides unchanged; skipping full target dry-run.");
-                }
-
-                return build_prepared_update(
-                    &old_flake,
-                    &parsed_flake,
-                    flake_lock,
-                    &old_overrides,
-                    eval,
-                    pair,
-                    UpdateCacheFingerprint {
-                        flake_lock: flake_digest,
-                        override_lock: String::new(),
-                        source_tree,
-                        configuration: config_digest,
-                        target: target.name.clone(),
-                        nix_settings,
-                        nfu_build,
-                    },
+                return self.finish_candidate(
+                    wt,
+                    &candidate,
+                    ending,
+                    reprobed.eval,
+                    Some(reprobed.selections_changed),
+                    Some((source_tree, nix_settings)),
                 );
             }
             computed_env = Some((source_tree, nix_settings));
@@ -373,33 +346,62 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             ));
         }
         let eval = evaluated.map_err(|diag| self.map_eval_diag("update", &target.name, &diag))?;
+        self.finish_candidate(wt, &candidate, ending, eval, None, computed_env)
+    }
+
+    /// The end of both paths of `prepare_candidate`: writes the pair to the
+    /// worktree, checks the target, and describes the result.
+    fn finish_candidate(
+        &self,
+        wt: &G::Worktree,
+        candidate: &Candidate<'_>,
+        ending: Ending,
+        eval: CandidateEvalResult,
+        // Set on the fast path: whether the re-probe changed a selection.
+        reprobed_changes: Option<bool>,
+        // The source and Nix settings digests, when already known.
+        known_digests: Option<(String, String)>,
+    ) -> Result<PreparedUpdate> {
+        let Candidate {
+            config,
+            target,
+            base_locks,
+            ..
+        } = *candidate;
         let pair = plan_candidate_lock_pair(CandidateLockPairInput {
             current_flake: base_locks.flake.as_deref(),
-            candidate_flake: &flake_lock,
+            candidate_flake: &ending.flake_lock,
             current_nfu_bytes: base_locks.nfu.as_deref(),
-            old_nfu_lock: &old_nfu_lock,
-            old_overrides: &old_overrides,
+            old_nfu_lock: &ending.old_nfu_lock,
+            old_overrides: &ending.old_overrides,
             selected_overrides: &eval.selected_overrides,
             target_name: &target.name,
             multi_target: config.is_multi_target(),
         })?;
-        let nfu_path = wt.path().join(&config.lock_file);
-        if self.repo.read_file(&nfu_path)?.as_deref() != Some(&pair.new_nfu_bytes) {
-            self.repo.write_file(&nfu_path, &pair.new_nfu_bytes)?;
+
+        // The cached result was checked with an unchanged pair.
+        if reprobed_changes.is_none_or(|changed| changed || pair.nfu_lock_changed) {
+            let nfu_path = wt.path().join(&config.lock_file);
+            if self.repo.read_file(&nfu_path)?.as_deref() != Some(&pair.new_nfu_bytes) {
+                self.repo.write_file(&nfu_path, &pair.new_nfu_bytes)?;
+            }
+            wt.ensure_tracked_in_worktree(&config.lock_file)?;
+            self.nix
+                .dry_run_installables(wt.path(), &[target.build_installable()])
+                .map_err(|err| {
+                    let prefix = if ending.locked {
+                        "could not evaluate the target with existing pins (run nfu update if the input graph changed)"
+                    } else {
+                        "could not evaluate the prepared target"
+                    };
+                    self.map_nix_failure("update", &target.name, prefix, &err)
+                })?;
+        } else if candidate.verbose {
+            self.verbose("Active overrides unchanged; skipping full target dry-run.");
         }
-        wt.ensure_tracked_in_worktree(&config.lock_file)?;
 
-        self.nix.dry_run_installables(wt.path(), &[target.build_installable()]).map_err(|err| {
-            let prefix = if opts.locked {
-                "could not evaluate the target with existing pins (run nfu update if the input graph changed)"
-            } else {
-                "could not evaluate the prepared target"
-            };
-            self.map_nix_failure("update", &target.name, prefix, &err)
-        })?;
-
-        let (source_tree, nix_settings) = match computed_env {
-            Some(env) => env,
+        let (source_tree, nix_settings) = match known_digests {
+            Some(digests) => digests,
             None => (
                 wt.tracked_tree_fingerprint(&config.lock_file)?,
                 self.nix
@@ -416,31 +418,38 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         };
 
         build_prepared_update(
-            &old_flake,
-            &parsed_flake,
-            flake_lock,
-            &old_overrides,
+            &ending.old_flake,
+            candidate.flake_lock,
+            ending.flake_lock,
+            &ending.old_overrides,
             eval,
             pair,
             UpdateCacheFingerprint {
-                flake_lock: flake_digest,
-                override_lock: String::new(),
                 source_tree,
-                configuration: config_digest,
-                target: target.name.clone(),
                 nix_settings,
-                nfu_build,
+                ..ending.cache_key
             },
         )
     }
+}
+
+/// What both paths of `prepare_candidate` finish with, apart from their
+/// evaluation.
+struct Ending {
+    old_flake: FlakeLock,
+    old_nfu_lock: NfuLock,
+    old_overrides: BTreeMap<String, OverrideEntry>,
+    flake_lock: String,
+    locked: bool,
+    cache_key: UpdateCacheFingerprint,
 }
 
 fn build_prepared_update(
     old_flake: &FlakeLock,
     parsed_flake: &FlakeLock,
     flake_lock: String,
-    old_overrides: &std::collections::BTreeMap<String, crate::lockfile::OverrideEntry>,
-    eval: crate::resolution::CandidateEvalResult,
+    old_overrides: &BTreeMap<String, OverrideEntry>,
+    eval: CandidateEvalResult,
     pair: super::promote::CandidateLockPairPlan,
     mut cache_fingerprint: UpdateCacheFingerprint,
 ) -> Result<PreparedUpdate> {
