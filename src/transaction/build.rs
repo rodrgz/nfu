@@ -6,7 +6,9 @@ use crate::history::{
 };
 use crate::lockfile::{FlakeLock, LockedSource, OverrideEntry, OverrideSource};
 use crate::policy::{ManagedPackage, RepoConfig, TargetConfig};
-use crate::resolution::{LockedPackages, resolve_effective_policy, validate_locked_packages};
+use crate::resolution::{
+    LockedPackages, resolve_effective_policy, validate_locked_packages, verify_primary_input_locked,
+};
 use crate::shared::signal::check_interrupted;
 use crate::shared::time::now_utc_iso8601;
 
@@ -77,6 +79,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let policy = resolve_effective_policy(self.nix, cwd, config, target).map_err(|error| {
             self.map_nix_failure("build", name, "failed to read target policy", &error)
         })?;
+        verify_primary_input_locked(target, &policy, &flake_lock).map_err(invalid_pair)?;
 
         let roots = tempfile::Builder::new()
             .prefix("nfu-build-")

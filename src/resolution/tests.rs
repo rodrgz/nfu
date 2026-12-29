@@ -28,6 +28,9 @@ pub(crate) struct TestNix {
     remote: RefCell<VecDeque<bool>>,
     raw_responses: RefCell<BTreeMap<String, VecDeque<Result<String, NixFailure>>>>,
     affected_drvs: Option<HashSet<String>>,
+    recorded_dry_runs: RefCell<Vec<Vec<String>>>,
+    realize_results: RefCell<VecDeque<Result<(), NixFailure>>>,
+    realize_calls: RefCell<Vec<(Vec<String>, bool)>>,
 }
 
 impl FlakeInspectorPort for TestNix {
@@ -129,8 +132,15 @@ impl BuildProbePort for TestNix {
         }
     }
 
-    fn dry_run_installables(&self, _: &Path, _: &[String]) -> Result<DryRunPlan, NixFailure> {
+    fn dry_run_installables(
+        &self,
+        _: &Path,
+        installables: &[String],
+    ) -> Result<DryRunPlan, NixFailure> {
         self.dry_run_calls.set(self.dry_run_calls.get() + 1);
+        self.recorded_dry_runs
+            .borrow_mut()
+            .push(installables.to_vec());
         self.dry_runs
             .borrow_mut()
             .pop_front()
@@ -165,11 +175,17 @@ impl BuildProbePort for TestNix {
     fn realize_packages(
         &self,
         _: &Path,
-        _: &[String],
+        installables: &[String],
         _: &Path,
-        _: bool,
+        binary_only: bool,
         _: bool,
     ) -> Result<(), NixFailure> {
+        self.realize_calls
+            .borrow_mut()
+            .push((installables.to_vec(), binary_only));
+        if let Some(res) = self.realize_results.borrow_mut().pop_front() {
+            return res;
+        }
         panic!("unexpected package realization")
     }
 
@@ -187,7 +203,10 @@ impl BuildProbePort for TestNix {
     }
 
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String> {
-        drvs.to_vec()
+        drvs.iter()
+            .filter(|drv| !drv.contains("trivial"))
+            .cloned()
+            .collect()
     }
 
     fn affected_package_drvs(&self, package_drvs: &[String], _: &[String]) -> HashSet<String> {
@@ -1664,4 +1683,118 @@ fn missing_or_mismatched_provenance_markers_fail_update_and_build() {
     )
     .expect_err("mismatched nfuNarHash must fail build validation");
     assert!(err.summary.contains("nfu.lib.mkOverlay"), "{}", err.summary);
+}
+
+#[test]
+fn update_probes_both_base_attr_and_check_attr_matching_build() {
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![
+        crate::policy::FallbackStep::Primary,
+        crate::policy::FallbackStep::Secondary,
+    ]);
+    let editor = ManagedPackage {
+        attr: "editor".to_string(),
+        check_attr: "check".to_string(),
+        allow_local_build: false,
+        eval_ok: true,
+        drv_path: "/nix/store/22222222222222222222222222222222-check.drv".to_string(),
+        version: "1".to_string(),
+    };
+    let nix = TestNix {
+        packages: Some(vec![editor]),
+        // Batch sees editor needs local build (even though check_attr drv_path is unaffected),
+        // then individual primary probe sees cache_miss, then secondary passes.
+        affected_drvs: Some(HashSet::new()),
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+        ])),
+        ..Default::default()
+    };
+    let res = evaluate_with_config(&nix, &TestHistory::default(), cfg, &mut Vec::new()).unwrap();
+    assert!(matches!(
+        res.selected_overrides["editor"].source,
+        OverrideSource::Input { .. }
+    ));
+    let expected_pair = vec![
+        ".#nixosConfigurations.host.pkgs.editor".to_string(),
+        ".#nixosConfigurations.host.pkgs.check".to_string(),
+    ];
+    let recorded = nix.recorded_dry_runs.borrow();
+    assert_eq!(recorded.len(), 3);
+    assert!(
+        recorded.iter().all(|call| call == &expected_pair),
+        "{recorded:?}"
+    );
+}
+
+#[test]
+fn realize_locked_binary_fetches_substitutes_before_realizing_trivial_drvs() {
+    let cfg = config();
+    let target = cfg.select_target(None).unwrap().clone();
+    let policy = cfg.fallback_policy();
+    let flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
+    let roots = tempfile::tempdir().unwrap();
+
+    let plan_with_trivial = || DryRunPlan {
+        will_be_built: vec!["/nix/store/aaa-trivial.drv".to_string()],
+        will_be_fetched: vec!["/nix/store/bbb-dep".to_string()],
+        output_paths: Some(vec!["/nix/store/ccc-pkg".to_string()]),
+        raw_stderr: String::new(),
+    };
+
+    // 1. Success path: will_be_fetched (binary_only=true) runs strictly before trivial_drvs (binary_only=false).
+    let nix_ok = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([Ok(plan_with_trivial())])),
+        realize_results: RefCell::new(VecDeque::from([Ok(()), Ok(()), Ok(())])),
+        affected_drvs: Some(HashSet::new()),
+        ..Default::default()
+    };
+    validate_locked_packages(
+        &nix_ok,
+        LockedPackages {
+            cwd: Path::new("/worktree"),
+            temporary_roots: roots.path(),
+            target: &target,
+            policy: &policy,
+            flake_lock: &flake_lock,
+            overrides: &BTreeMap::new(),
+            verbose: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        *nix_ok.realize_calls.borrow(),
+        vec![
+            (vec!["/nix/store/bbb-dep".to_string()], true),
+            (vec!["/nix/store/aaa-trivial.drv^*".to_string()], false),
+            (vec!["/nix/store/ccc-pkg".to_string()], true),
+        ]
+    );
+
+    // 2. If substitute fetch fails, trivial_drvs must never be built locally.
+    let nix_fail = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([Ok(plan_with_trivial())])),
+        realize_results: RefCell::new(VecDeque::from([Err(failure(
+            NixFailureKind::EvalOrBuildFailure,
+        ))])),
+        affected_drvs: Some(HashSet::new()),
+        ..Default::default()
+    };
+    let err = validate_locked_packages(
+        &nix_fail,
+        LockedPackages {
+            cwd: Path::new("/worktree"),
+            temporary_roots: roots.path(),
+            target: &target,
+            policy: &policy,
+            flake_lock: &flake_lock,
+            overrides: &BTreeMap::new(),
+            verbose: false,
+        },
+    )
+    .unwrap_err();
+    assert!(err.summary.contains("substitute-only"), "{err}");
+    assert_eq!(nix_fail.realize_calls.borrow().len(), 1);
 }

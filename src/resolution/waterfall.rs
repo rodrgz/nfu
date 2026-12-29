@@ -5,16 +5,14 @@ use crate::history::HistoryReadPort;
 use crate::lockfile::{
     FlakeLock, NfuLock, OverrideEntry, OverrideReason, OverrideSource, RemovalEvidence,
 };
-use crate::policy::{
-    EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, RepoConfig, TargetConfig,
-    TargetType,
-};
+use crate::policy::{EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig};
 use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::check_interrupted;
 
 use super::probe::{
-    ProbeContext, ProbeOutcome, discover_packages, probe_baseline_packages_in_candidate,
-    provenance_marker, resolve_effective_policy, verify_override_provenance,
+    ProbeContext, ProbeOutcome, discover_packages, package_probe_installables,
+    probe_baseline_packages_in_candidate, provenance_marker, resolve_effective_policy,
+    verify_override_provenance, verify_primary_input_locked,
 };
 use super::{
     DryRunPlan, EvalDiag, EvalFailureKind, NixFailure, NixResolutionPort, ReleaseArchivePort,
@@ -65,6 +63,7 @@ pub(crate) struct EvaluationContext<'a> {
 
 struct BatchDryRunSummary {
     probe_all: bool,
+    has_non_trivial: bool,
     affected_drvs: HashSet<String>,
 }
 
@@ -170,7 +169,8 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
     cached_overrides: &BTreeMap<String, OverrideEntry>,
     cached_planned_local_builds: &[String],
 ) -> Result<TargetedReprobeResult, EvalDiag> {
-    verify_primary_input_locked(context, policy)?;
+    verify_primary_input_locked(context.target, policy, context.candidate_flake_lock)
+        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
 
     let mut worktree_lock = context.worktree_lock.clone();
     let mut packages = cached_packages.to_vec();
@@ -199,6 +199,7 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
 
     let batch = BatchDryRunSummary {
         probe_all: true,
+        has_non_trivial: true,
         affected_drvs: HashSet::new(),
     };
     let candidate_primary_rev = context
@@ -308,25 +309,10 @@ fn prepare_candidate_policy(
         )
     })?;
 
-    verify_primary_input_locked(context, &policy)?;
+    verify_primary_input_locked(context.target, &policy, context.candidate_flake_lock)
+        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
 
     Ok(policy)
-}
-
-fn verify_primary_input_locked(
-    context: &EvaluationContext<'_>,
-    policy: &EffectivePolicy,
-) -> Result<(), EvalDiag> {
-    let manages_packages = context.target.target_type != TargetType::FlakeAttr
-        || policy.packages.mode != PackageMode::Explicit
-        || !policy.packages.include.is_empty();
-    if manages_packages {
-        context
-            .candidate_flake_lock
-            .root_input_locked(&policy.inputs.primary)
-            .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
-    }
-    Ok(())
 }
 
 fn log_policy_overview(
@@ -410,11 +396,9 @@ fn run_batch_primary_dry_run(
     let mut batch_installables = Vec::with_capacity(packages.len());
     for pkg in packages {
         if pkg.eval_ok {
-            let inst = context
-                .target
-                .pkg_installable(&pkg.check_attr)
+            let insts = package_probe_installables(context.target, pkg)
                 .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
-            batch_installables.push(inst);
+            batch_installables.extend(insts);
         }
     }
 
@@ -472,12 +456,14 @@ fn run_batch_primary_dry_run(
     if batch_failed_eval {
         return Ok(BatchDryRunSummary {
             probe_all: true,
+            has_non_trivial: true,
             affected_drvs: HashSet::new(),
         });
     }
     if non_trivial_batch.is_empty() {
         return Ok(BatchDryRunSummary {
             probe_all: false,
+            has_non_trivial: false,
             affected_drvs: HashSet::new(),
         });
     }
@@ -490,10 +476,14 @@ fn run_batch_primary_dry_run(
     let affected_drvs = context
         .nix
         .affected_package_drvs(&package_drvs, &non_trivial_batch);
+    let has_split_check_attr = packages
+        .iter()
+        .any(|pkg| pkg.eval_ok && pkg.check_attr != pkg.attr);
     // Fail-safe: a non-empty non-trivial build list must never be silently skipped.
-    if affected_drvs.is_empty() {
+    if affected_drvs.is_empty() && !has_split_check_attr {
         return Ok(BatchDryRunSummary {
             probe_all: true,
+            has_non_trivial: true,
             affected_drvs,
         });
     }
@@ -501,7 +491,10 @@ fn run_batch_primary_dry_run(
         let isolated = packages
             .iter()
             .filter(|pkg| {
-                pkg.eval_ok && (pkg.drv_path.is_empty() || affected_drvs.contains(&pkg.drv_path))
+                pkg.eval_ok
+                    && (pkg.drv_path.is_empty()
+                        || pkg.check_attr != pkg.attr
+                        || affected_drvs.contains(&pkg.drv_path))
             })
             .count();
         context.observer.emit(RunEvent::Verbose(&format!(
@@ -512,6 +505,7 @@ fn run_batch_primary_dry_run(
 
     Ok(BatchDryRunSummary {
         probe_all: false,
+        has_non_trivial: true,
         affected_drvs,
     })
 }
@@ -545,15 +539,15 @@ impl PackageResolver<'_> {
         let context = self.context;
         let policy = self.policy;
         let batch = self.batch;
-        let inst = context
-            .target
-            .pkg_installable(&pkg.check_attr)
+        let installables = package_probe_installables(context.target, pkg)
             .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
 
         let primary_needs_probe = !pkg.eval_ok
             || batch.probe_all
-            || (!batch.affected_drvs.is_empty()
-                && (pkg.drv_path.is_empty() || batch.affected_drvs.contains(&pkg.drv_path)));
+            || (batch.has_non_trivial
+                && (pkg.drv_path.is_empty()
+                    || pkg.check_attr != pkg.attr
+                    || batch.affected_drvs.contains(&pkg.drv_path)));
 
         if !primary_needs_probe {
             if context.verbose {
@@ -571,7 +565,7 @@ impl PackageResolver<'_> {
 
         let primary_outcome = if pkg.eval_ok {
             self.probe.probe_package_candidate(
-                &inst,
+                &installables,
                 pkg,
                 &policy.inputs.primary,
                 &FallbackStep::Primary,
@@ -608,7 +602,7 @@ impl PackageResolver<'_> {
 
         self.probe_fallback_steps(
             pkg,
-            &inst,
+            &installables,
             primary_reason,
             primary_detail,
             failure_log,
@@ -619,7 +613,7 @@ impl PackageResolver<'_> {
     fn probe_fallback_steps(
         &self,
         pkg: &ManagedPackage,
-        inst: &str,
+        installables: &[String],
         primary_reason: OverrideReason,
         primary_detail: String,
         mut failure_log: String,
@@ -665,8 +659,14 @@ impl PackageResolver<'_> {
                 self.write_probe_override(
                     probe_entry.clone().map(|entry| (pkg.attr.clone(), entry)),
                 )?;
-                let outcome =
-                    self.probe_fallback(pkg, inst, step, &label, probe_entry.as_ref(), &mut cache)?;
+                let outcome = self.probe_fallback(
+                    pkg,
+                    installables,
+                    step,
+                    &label,
+                    probe_entry.as_ref(),
+                    &mut cache,
+                )?;
                 match outcome {
                     outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
                         if context.verbose {
@@ -705,7 +705,7 @@ impl PackageResolver<'_> {
     fn probe_fallback(
         &self,
         pkg: &ManagedPackage,
-        inst: &str,
+        installables: &[String],
         step: &FallbackStep,
         label: &str,
         probe_entry: Option<&OverrideEntry>,
@@ -714,7 +714,7 @@ impl PackageResolver<'_> {
         let Some(entry) = probe_entry else {
             return self
                 .probe
-                .probe_package_candidate(inst, pkg, label, step, None);
+                .probe_package_candidate(installables, pkg, label, step, None);
         };
         let marker = provenance_marker(&entry.source)
             .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::LocalModule))?;
@@ -754,17 +754,26 @@ impl PackageResolver<'_> {
                             });
                         }
                     }
-                    return self
-                        .probe
-                        .probe_package_candidate(inst, pkg, label, step, None);
+                    return self.probe.probe_package_candidate(
+                        installables,
+                        pkg,
+                        label,
+                        step,
+                        None,
+                    );
                 }
                 let plan = cache.plans.entry(cache_key).or_insert_with(|| {
                     self.context
                         .nix
-                        .dry_run_installables(self.context.worktree, &[inst.to_owned()])
+                        .dry_run_installables(self.context.worktree, installables)
                 });
-                self.probe
-                    .probe_package_candidate(inst, pkg, label, step, Some(plan.clone()))
+                self.probe.probe_package_candidate(
+                    installables,
+                    pkg,
+                    label,
+                    step,
+                    Some(plan.clone()),
+                )
             }
             Err(e)
                 if !e.aborts_resolution()

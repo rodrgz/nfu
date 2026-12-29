@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::lockfile::{FlakeLock, OverrideEntry, OverrideReason, OverrideSource};
+use crate::lockfile::{FlakeLock, LockfileError, OverrideEntry, OverrideReason, OverrideSource};
 use crate::policy::{
-    CacheUrl, EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, RepoConfig, TargetConfig,
+    CacheUrl, EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, PolicyError, RepoConfig,
+    TargetConfig, TargetType,
 };
 
 use super::{
@@ -29,7 +30,7 @@ pub(super) struct ProbeContext<'a> {
 impl ProbeContext<'_> {
     pub(super) fn probe_package_candidate(
         &self,
-        installable: &str,
+        installables: &[String],
         pkg: &ManagedPackage,
         source_label: &str,
         step: &FallbackStep,
@@ -42,10 +43,8 @@ impl ProbeContext<'_> {
             | FallbackStep::LastKnownGood
             | FallbackStep::Secondary => None,
         };
-        let dry_res = prior_plan.unwrap_or_else(|| {
-            self.nix
-                .dry_run_installables(self.wt_path, &[installable.to_string()])
-        });
+        let dry_res =
+            prior_plan.unwrap_or_else(|| self.nix.dry_run_installables(self.wt_path, installables));
         let plan = match dry_res {
             Ok(p) => p,
             Err(e) if e.aborts_resolution() => {
@@ -84,7 +83,7 @@ impl ProbeContext<'_> {
             &plan.will_be_built
         };
         if required_builds.is_empty() {
-            return self.check_remote_caches(installable, pkg, source_label, cache);
+            return self.check_remote_caches(installables, pkg, source_label, cache);
         }
 
         if must_have_binary(step, pkg) {
@@ -93,7 +92,8 @@ impl ProbeContext<'_> {
                 reason: OverrideReason::CacheMiss,
                 detail: format!("{source_label} requires local build ({drvs})"),
                 log: format!(
-                    "Cache miss for {installable} ({source_label}):\n{}\n",
+                    "Cache miss for {} ({source_label}):\n{}\n",
+                    installables.join(", "),
                     plan.raw_stderr
                 ),
             });
@@ -104,7 +104,7 @@ impl ProbeContext<'_> {
 
     fn check_remote_caches(
         &self,
-        installable: &str,
+        installables: &[String],
         pkg: &ManagedPackage,
         source_label: &str,
         cache: Option<&CacheUrl>,
@@ -114,27 +114,34 @@ impl ProbeContext<'_> {
         };
         let caches = [url.as_str().to_string()];
         let display = url.redacted();
-        match self
-            .nix
-            .missing_remote_path(self.wt_path, installable, &caches)
-        {
-            Ok(None) => Ok(ProbeOutcome::Passed),
-            Ok(Some(missing)) => Ok(ProbeOutcome::Failed {
-                reason: OverrideReason::CacheMiss,
-                detail: format!(
-                    "{source_label} missing transitive closure on remote caches ({display}): {missing}"
-                ),
-                log: format!(
-                    "Remote cache check failed for {installable} ({source_label}) across [{display}]: {missing}\n"
-                ),
-            }),
-            Err(e) => Err(EvalDiag::from_nix(
-                &e,
-                &format!("network error checking remote cache for '{}'", pkg.attr),
-                "inconclusive remote cache query",
-                EvalFailureKind::Other,
-            )),
+        for installable in installables {
+            match self
+                .nix
+                .missing_remote_path(self.wt_path, installable, &caches)
+            {
+                Ok(None) => {}
+                Ok(Some(missing)) => {
+                    return Ok(ProbeOutcome::Failed {
+                        reason: OverrideReason::CacheMiss,
+                        detail: format!(
+                            "{source_label} missing transitive closure on remote caches ({display}): {missing}"
+                        ),
+                        log: format!(
+                            "Remote cache check failed for {installable} ({source_label}) across [{display}]: {missing}\n"
+                        ),
+                    });
+                }
+                Err(e) => {
+                    return Err(EvalDiag::from_nix(
+                        &e,
+                        &format!("network error checking remote cache for '{}'", pkg.attr),
+                        "inconclusive remote cache query",
+                        EvalFailureKind::Other,
+                    ));
+                }
+            }
         }
+        Ok(ProbeOutcome::Passed)
     }
 }
 
@@ -143,6 +150,33 @@ const fn must_have_binary(step: &FallbackStep, pkg: &ManagedPackage) -> bool {
         FallbackStep::Primary => !pkg.allow_local_build,
         FallbackStep::Build => false,
         FallbackStep::Cache(_) | FallbackStep::Secondary | FallbackStep::LastKnownGood => true,
+    }
+}
+
+pub(crate) fn verify_primary_input_locked(
+    target: &TargetConfig,
+    policy: &EffectivePolicy,
+    flake_lock: &FlakeLock,
+) -> std::result::Result<(), LockfileError> {
+    let manages_packages = target.target_type != TargetType::FlakeAttr
+        || policy.packages.mode != PackageMode::Explicit
+        || !policy.packages.include.is_empty();
+    if manages_packages {
+        flake_lock.root_input_locked(&policy.inputs.primary)?;
+    }
+    Ok(())
+}
+
+pub(super) fn package_probe_installables(
+    target: &TargetConfig,
+    pkg: &ManagedPackage,
+) -> std::result::Result<Vec<String>, PolicyError> {
+    let base = target.pkg_installable(&pkg.attr)?;
+    if pkg.check_attr == pkg.attr {
+        Ok(vec![base])
+    } else {
+        let check = target.pkg_installable(&pkg.check_attr)?;
+        Ok(vec![base, check])
     }
 }
 
@@ -282,16 +316,10 @@ pub(crate) fn validate_locked_packages(
                 Err(_) => package.version.clear(),
             }
         }
-        let mut installables = vec![base];
-        if package.check_attr != package.attr {
-            let check = context
-                .target
-                .pkg_installable(&package.check_attr)
-                .map_err(|error| {
-                    NixFailure::validation("assemble locked check installable", error.to_string())
-                })?;
-            installables.push(check);
-        }
+        let installables =
+            package_probe_installables(context.target, package).map_err(|error| {
+                NixFailure::validation("assemble locked package installable", error.to_string())
+            })?;
 
         let root_link = context.temporary_roots.join(format!("package-{index}"));
         if binary_only {
@@ -436,6 +464,20 @@ fn realize_locked_binary(
         return Err(error);
     }
     if !plan.will_be_built.is_empty() {
+        if !plan.will_be_fetched.is_empty() {
+            nix.realize_packages(
+                context.cwd,
+                &plan.will_be_fetched,
+                &context.temporary_roots.join(format!("fetched-{index}")),
+                true,
+                context.verbose,
+            )
+            .map_err(|error| {
+                error.with_context(&format!(
+                    "substitute-only dependency realization failed for {label}"
+                ))
+            })?;
+        }
         let trivial_drvs = plan
             .will_be_built
             .iter()

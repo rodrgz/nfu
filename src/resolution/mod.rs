@@ -14,6 +14,7 @@ use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
 
 pub(crate) use probe::{
     LockedPackages, discover_packages, resolve_effective_policy, validate_locked_packages,
+    verify_primary_input_locked,
 };
 pub(crate) use waterfall::{
     CandidateEvalResult, EvaluationContext, TargetedReprobeResult, evaluate_candidate_in_worktree,

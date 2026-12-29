@@ -401,6 +401,9 @@ struct MockNix<'a> {
     flake_checks: RefCell<VecDeque<NixResult<()>>>,
     builds: RefCell<VecDeque<NixResult<()>>>,
     published_paths: RefCell<Vec<PathBuf>>,
+    discovery_calls: Cell<usize>,
+    check_calls: Cell<usize>,
+    build_calls: Cell<usize>,
 }
 
 fn queue<T, const N: usize>(items: [T; N]) -> RefCell<VecDeque<T>> {
@@ -489,6 +492,7 @@ impl PackageDiscoveryPort for MockNix<'_> {
         _: &TargetConfig,
         config: &PackagesConfig,
     ) -> NixResult<Vec<ManagedPackage>> {
+        self.discovery_calls.set(self.discovery_calls.get() + 1);
         if config.include.is_empty() {
             return Ok(Vec::new());
         }
@@ -547,6 +551,7 @@ impl BuildProbePort for MockNix<'_> {
         _: Option<&[String]>,
         _: bool,
     ) -> NixResult<Vec<BuildOutput>> {
+        self.build_calls.set(self.build_calls.get() + 1);
         self.builds.borrow_mut().pop_front().unwrap_or(Ok(()))?;
         Ok(vec![BuildOutput {
             store_path: "/nix/store/fixture".to_owned(),
@@ -567,6 +572,7 @@ impl BuildProbePort for MockNix<'_> {
     }
 
     fn flake_check(&self, _: &Path, _: bool) -> NixResult<()> {
+        self.check_calls.set(self.check_calls.get() + 1);
         self.flake_checks.borrow_mut().pop_front().unwrap_or(Ok(()))
     }
 
@@ -1415,4 +1421,91 @@ fn preview_and_update_predict_identical_lock_changes() {
             .effective_overrides("host")
             .contains_key("firefox")
     );
+}
+
+#[test]
+fn build_rejects_missing_primary_before_discovery_checks_or_target_build() {
+    for include in ["[]", "[\"firefox\"]"] {
+        let toml = format!(
+            r#"
+version = 1
+lock_file = "nfu.lock"
+[inputs]
+primary = "missing"
+[targets.host]
+type = "nixos"
+attr = "nixosConfigurations.host"
+checks = true
+[packages]
+mode = "explicit"
+include = {include}
+"#
+        );
+        let repo = MemoryWorkspace {
+            files: RefCell::new(BTreeMap::from([
+                ("/base/nfu.toml".to_string(), toml),
+                ("/base/flake.lock".to_string(), FLAKE_LOCK.to_string()),
+                (
+                    "/base/nfu.lock".to_string(),
+                    NfuLock::empty().to_pretty_string().unwrap(),
+                ),
+            ])),
+            snapshot_intact: true,
+            ..Default::default()
+        };
+        let nix = MockNix::default();
+        let mut history = MemoryHistory::default();
+        let diagnostics = MemoryDiagnostics::default();
+        let err = deps(&repo, &nix, &mut history, &diagnostics)
+            .build(&BuildOptions {
+                target: None,
+                out_link: None,
+                verbose: false,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
+        assert_eq!(nix.discovery_calls.get(), 0);
+        assert_eq!(nix.check_calls.get(), 0);
+        assert_eq!(nix.build_calls.get(), 0);
+        assert!(history.records.is_empty());
+    }
+
+    // Explicit flake-attr with include = [] still builds without inputs.primary.
+    let flake_attr_toml = r#"
+version = 1
+lock_file = "nfu.lock"
+[inputs]
+primary = "missing"
+[targets.default]
+type = "flake-attr"
+attr = "packages.x86_64-linux.default"
+checks = false
+[packages]
+mode = "explicit"
+include = []
+"#;
+    let repo_ok = MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([
+            ("/base/nfu.toml".to_string(), flake_attr_toml.to_string()),
+            ("/base/flake.lock".to_string(), FLAKE_LOCK.to_string()),
+            (
+                "/base/nfu.lock".to_string(),
+                NfuLock::empty().to_pretty_string().unwrap(),
+            ),
+        ])),
+        snapshot_intact: true,
+        ..Default::default()
+    };
+    let nix_ok = MockNix::default();
+    let mut history_ok = MemoryHistory::default();
+    let diagnostics_ok = MemoryDiagnostics::default();
+    let report = deps(&repo_ok, &nix_ok, &mut history_ok, &diagnostics_ok)
+        .build(&BuildOptions {
+            target: None,
+            out_link: None,
+            verbose: false,
+        })
+        .unwrap();
+    assert_eq!(report.phase, RunPhase::Validated);
+    assert_eq!(history_ok.records.len(), 1);
 }
