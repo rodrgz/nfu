@@ -118,8 +118,10 @@ in
         description = ''
           How managed packages are selected:
           - "explicit": manage only packages listed in programs.nfu.packages.include.
-          - "auto": automatically discover independent user applications while excluding
-            system libraries, drivers, desktop/WM components, core shells, and coupled toolchains.
+          - "auto": automatically discover independent Home Manager user applications
+            (requires standalone Home Manager or `home-manager.useGlobalPkgs = true`),
+            while excluding system libraries, drivers, desktop/WM components, core shells,
+            and coupled toolchains.
         '';
       };
 

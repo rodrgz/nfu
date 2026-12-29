@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::lockfile::{FlakeLock, LockedSource};
-use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
+use crate::policy::{DiscoveredPackages, ManagedPackage, PackagesConfig, TargetConfig};
 
 pub(crate) use probe::{
     LockedPackages, discover_packages, resolve_effective_policy, validate_locked_packages,
@@ -117,7 +117,7 @@ pub(crate) trait PackageDiscoveryPort {
         target: &TargetConfig,
         primary_input: &str,
         packages: &PackagesConfig,
-    ) -> Result<Vec<ManagedPackage>, NixFailure>;
+    ) -> Result<DiscoveredPackages, NixFailure>;
     fn resolve_explicit_packages(
         &self,
         cwd: &Path,

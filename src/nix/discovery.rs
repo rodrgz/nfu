@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
+use crate::policy::{DiscoveredPackages, ManagedPackage, PackagesConfig, TargetConfig};
 use crate::resolution::{NixFailure, NixFailureKind};
 
 use super::{eval_json, nix_string};
@@ -15,7 +15,7 @@ pub(crate) fn discover_packages_auto_standalone(
     target: &TargetConfig,
     primary_input: &str,
     packages_cfg: &PackagesConfig,
-) -> Result<Vec<ManagedPackage>, NixFailure> {
+) -> Result<DiscoveredPackages, NixFailure> {
     let installable = format!(".#{}", target.attr);
     let include = nix_strings(&packages_cfg.include);
     let exclude = nix_strings(&packages_cfg.exclude);
@@ -30,7 +30,7 @@ let
   specialArgs = target._module.specialArgs or {{}};
   flakeInputs = specialArgs.inputs or {{}};
   primaryInput = if builtins.hasAttr primaryInputName flakeInputs then flakeInputs.${{primaryInputName}} else null;
-in discovery.discoverFromTarget {{
+in discovery.discoverFromTargetReport {{
   inherit target primaryInput;
   mode = "auto";
   include = [ {include} ];
@@ -41,7 +41,7 @@ in discovery.discoverFromTarget {{
         primary = nix_string(primary_input),
     );
     let value = eval_json(cwd, &installable, Some(&apply))?;
-    parse_managed_packages(
+    parse_discovered_packages(
         &value,
         &format!("nix eval {installable} --apply <auto-discovery>"),
     )
@@ -120,6 +120,23 @@ fn policy_map(packages_cfg: &PackagesConfig) -> String {
         );
     }
     out
+}
+
+fn parse_discovered_packages(
+    value: &Value,
+    command: &str,
+) -> Result<DiscoveredPackages, NixFailure> {
+    crate::policy::parse_discovered_packages(value).map_err(|error| {
+        let summary = error.to_string();
+        NixFailure {
+            kind: NixFailureKind::EvalOrBuildFailure,
+            command: command.to_string(),
+            exit_code: Some(0),
+            stdout: value.to_string(),
+            stderr: summary.clone(),
+            summary,
+        }
+    })
 }
 
 fn parse_managed_packages(value: &Value, command: &str) -> Result<Vec<ManagedPackage>, NixFailure> {

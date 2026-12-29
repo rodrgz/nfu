@@ -3,8 +3,8 @@ use std::path::Path;
 
 use crate::lockfile::{FlakeLock, LockfileError, OverrideEntry, OverrideReason, OverrideSource};
 use crate::policy::{
-    CacheUrl, EffectivePolicy, FallbackStep, ManagedPackage, PackageMode, PolicyError, RepoConfig,
-    TargetConfig, TargetType,
+    CacheUrl, DiscoveredPackages, EffectivePolicy, FallbackStep, ManagedPackage, PackageMode,
+    PolicyError, RepoConfig, TargetConfig, TargetType,
 };
 
 use super::{
@@ -208,7 +208,7 @@ pub(crate) fn discover_packages(
     wt_path: &Path,
     target: &TargetConfig,
     policy: &EffectivePolicy,
-) -> std::result::Result<Vec<ManagedPackage>, NixFailure> {
+) -> std::result::Result<DiscoveredPackages, NixFailure> {
     if policy.packages.mode == PackageMode::Auto {
         if target.target_type.supports_module_discovery() {
             nix.discover_packages_auto_standalone(
@@ -228,7 +228,10 @@ pub(crate) fn discover_packages(
             })
         }
     } else {
-        nix.resolve_explicit_packages(wt_path, target, &policy.packages)
+        Ok(DiscoveredPackages {
+            packages: nix.resolve_explicit_packages(wt_path, target, &policy.packages)?,
+            incomplete: false,
+        })
     }
 }
 
@@ -278,7 +281,7 @@ pub(crate) fn validate_locked_packages(
     if !selected.fallback.enable {
         selected.packages.mode = PackageMode::Explicit;
     }
-    let mut packages = discover_packages(nix, context.cwd, context.target, &selected)?;
+    let mut packages = discover_packages(nix, context.cwd, context.target, &selected)?.packages;
     selected.packages.include = context
         .overrides
         .keys()

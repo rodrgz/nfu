@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::lockfile::FlakeLock;
-use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig, TargetType};
+use crate::policy::{DiscoveredPackages, ManagedPackage, PackagesConfig, TargetConfig, TargetType};
 use crate::resolution::{
     BuildOutput, BuildProbePort, DryRunPlan, FlakeInspectorPort, NixFailure, NixFailureKind,
     PackageDiscoveryPort,
@@ -340,7 +340,7 @@ impl PackageDiscoveryPort for NixCliAdapter {
         target: &TargetConfig,
         primary_input: &str,
         packages_cfg: &PackagesConfig,
-    ) -> Result<Vec<ManagedPackage>, NixFailure> {
+    ) -> Result<DiscoveredPackages, NixFailure> {
         discovery::discover_packages_auto_standalone(cwd, target, primary_input, packages_cfg)
     }
 

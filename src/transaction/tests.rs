@@ -482,7 +482,7 @@ impl PackageDiscoveryPort for MockNix<'_> {
         _: &TargetConfig,
         _: &str,
         _: &PackagesConfig,
-    ) -> NixResult<Vec<ManagedPackage>> {
+    ) -> NixResult<crate::policy::DiscoveredPackages> {
         unreachable!()
     }
 

@@ -82,7 +82,7 @@ impl PackageDiscoveryPort for TestNix {
         _: &TargetConfig,
         _: &str,
         _: &PackagesConfig,
-    ) -> Result<Vec<ManagedPackage>, NixFailure> {
+    ) -> Result<DiscoveredPackages, NixFailure> {
         unreachable!()
     }
 
@@ -1219,7 +1219,7 @@ attr = "nixosConfigurations.host"
             _: &TargetConfig,
             _: &str,
             _: &PackagesConfig,
-        ) -> Result<Vec<ManagedPackage>, NixFailure> {
+        ) -> Result<DiscoveredPackages, NixFailure> {
             unreachable!()
         }
         fn resolve_explicit_packages(
@@ -1252,7 +1252,9 @@ attr = "nixosConfigurations.host"
         .unwrap()
         .unwrap();
     let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
-    let pkgs = discover_packages(&nix, Path::new("/wt"), target, &policy).unwrap();
+    let pkgs = discover_packages(&nix, Path::new("/wt"), target, &policy)
+        .unwrap()
+        .packages;
     assert_eq!(*nix.seen_include.borrow(), ["attrMissingForReview"]);
     assert_eq!(pkgs.len(), 1);
     assert_eq!(pkgs[0].attr, "attrMissingForReview");
@@ -1264,7 +1266,9 @@ attr = "nixosConfigurations.host"
         &base,
     )
     .unwrap();
-    let cleared_pkgs = discover_packages(&nix, Path::new("/wt"), target, &cleared_policy).unwrap();
+    let cleared_pkgs = discover_packages(&nix, Path::new("/wt"), target, &cleared_policy)
+        .unwrap()
+        .packages;
     assert!(cleared_pkgs.is_empty());
 }
 
@@ -1797,4 +1801,255 @@ fn realize_locked_binary_fetches_substitutes_before_realizing_trivial_drvs() {
     .unwrap_err();
     assert!(err.summary.contains("substitute-only"), "{err}");
     assert_eq!(nix_fail.realize_calls.borrow().len(), 1);
+}
+
+#[test]
+fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
+    use crate::policy::{FallbackStep::*, PackageMode, TargetType};
+
+    let mut cfg = config();
+    cfg.packages.mode = PackageMode::Auto;
+    cfg.packages.exclude = vec!["excludedPkg".to_string()];
+    cfg.fallback.order = Some(vec![Primary, Secondary]);
+    let target = TargetConfig {
+        name: "home".to_string(),
+        target_type: TargetType::HomeManager,
+        attr: "homeConfigurations.user".to_string(),
+        pkgs_attr: None,
+        checks: false,
+    };
+    cfg.targets.insert(target.name.clone(), target.clone());
+    let policy = cfg.fallback_policy();
+    let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
+
+    struct AutoDiscoveryNix {
+        incomplete: bool,
+        candidate_packages: Vec<ManagedPackage>,
+        broken_attr: Option<String>,
+        override_active: Cell<bool>,
+        dry_runs: RefCell<VecDeque<Result<DryRunPlan, NixFailure>>>,
+    }
+
+    impl FlakeInspectorPort for AutoDiscoveryNix {
+        fn flake_show_json(&self, _: &Path) -> Result<Value, NixFailure> {
+            Ok(Value::Null)
+        }
+        fn flake_attr_names(&self, _: &Path, _: &str) -> Result<Vec<String>, NixFailure> {
+            Ok(Vec::new())
+        }
+        fn flake_update(&self, _: &Path, _: &[String]) -> Result<(), NixFailure> {
+            Ok(())
+        }
+        fn settings_fingerprint(&self, _: &Path) -> Result<String, NixFailure> {
+            Ok(String::new())
+        }
+        fn update_settings_fingerprint(&self, _: &Path) -> Result<String, NixFailure> {
+            Ok(String::new())
+        }
+        fn check_locked_inputs(&self, _: &Path) -> Result<(), NixFailure> {
+            Ok(())
+        }
+    }
+
+    impl PackageDiscoveryPort for AutoDiscoveryNix {
+        fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
+            Ok(())
+        }
+        fn try_eval_module_spec(
+            &self,
+            _: &Path,
+            _: &TargetConfig,
+        ) -> Result<Option<Value>, NixFailure> {
+            Ok(None)
+        }
+        fn discover_packages_auto_standalone(
+            &self,
+            _: &Path,
+            _: &TargetConfig,
+            _: &str,
+            _: &PackagesConfig,
+        ) -> Result<DiscoveredPackages, NixFailure> {
+            Ok(DiscoveredPackages {
+                packages: self.candidate_packages.clone(),
+                incomplete: self.incomplete,
+            })
+        }
+        fn resolve_explicit_packages(
+            &self,
+            _: &Path,
+            _: &TargetConfig,
+            _: &PackagesConfig,
+        ) -> Result<Vec<ManagedPackage>, NixFailure> {
+            unreachable!()
+        }
+    }
+
+    impl BuildProbePort for AutoDiscoveryNix {
+        fn eval_raw(&self, _: &Path, attr: &str) -> Result<String, NixFailure> {
+            if let Some(broken) = &self.broken_attr
+                && !self.override_active.get()
+                && attr.contains(&format!(".{broken}.drvPath"))
+            {
+                return Err(failure(NixFailureKind::EvalOrBuildFailure));
+            }
+            if attr.ends_with(".passthru.nfuInput") {
+                return Ok("nixpkgs-stable".to_string());
+            }
+            if attr.ends_with(".version") {
+                return Ok("2.0".to_string());
+            }
+            Ok(DRV.to_string())
+        }
+        fn dry_run_installables(&self, _: &Path, _: &[String]) -> Result<DryRunPlan, NixFailure> {
+            self.dry_runs
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| Ok(DryRunPlan::default()))
+        }
+        fn missing_remote_path(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &[String],
+        ) -> Result<Option<String>, NixFailure> {
+            Ok(None)
+        }
+        fn build_target(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &Path,
+            _: Option<&[String]>,
+            _: bool,
+        ) -> Result<Vec<BuildOutput>, NixFailure> {
+            panic!("unexpected target build")
+        }
+        fn realize_packages(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: &Path,
+            _: bool,
+            _: bool,
+        ) -> Result<(), NixFailure> {
+            Ok(())
+        }
+        fn publish_output_links(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: &[BuildOutput],
+        ) -> Result<Vec<String>, NixFailure> {
+            unreachable!()
+        }
+        fn flake_check(&self, _: &Path, _: bool) -> Result<(), NixFailure> {
+            unreachable!()
+        }
+        fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String> {
+            drvs.to_vec()
+        }
+        fn affected_package_drvs(
+            &self,
+            package_drvs: &[String],
+            non_trivial_drvs: &[String],
+        ) -> HashSet<String> {
+            let set: HashSet<&String> = non_trivial_drvs.iter().collect();
+            package_drvs
+                .iter()
+                .filter(|d| set.contains(d))
+                .cloned()
+                .collect()
+        }
+    }
+
+    let baseline_pkgs = vec![
+        named_package("healthy", false),
+        named_package("brokenOnPrimary", false),
+        named_package("excludedPkg", false),
+    ];
+
+    // 1. incomplete == true: consults discover_baseline, re-introduces brokenOnPrimary with eval_ok=false
+    //    (resolving via Secondary), while skipping excludedPkg.
+    let nix_incomplete = AutoDiscoveryNix {
+        incomplete: true,
+        candidate_packages: vec![named_package("healthy", false)],
+        broken_attr: Some("brokenOnPrimary".to_string()),
+        override_active: Cell::new(false),
+        dry_runs: RefCell::new(VecDeque::from([
+            Ok(DryRunPlan::default()),
+            Ok(DryRunPlan::default()),
+        ])),
+    };
+    let _ = policy;
+    let baseline_calls = Cell::new(0usize);
+    let eval_incomplete = evaluate_candidate_in_worktree(&EvaluationContext {
+        nix: &nix_incomplete,
+        releases: &TestReleaseArchive::default(),
+        history: &TestHistory::default(),
+        observer: &TestObserver,
+        worktree: Path::new("/worktree"),
+        config: &cfg,
+        target: &target,
+        candidate_flake_lock: &candidate_flake_lock,
+        worktree_lock: NfuLock::empty(),
+        write_lock: &|lock| {
+            nix_incomplete.override_active.set(
+                lock.effective_overrides(&target.name)
+                    .contains_key("brokenOnPrimary"),
+            );
+            Ok(())
+        },
+        discover_baseline: &|_| {
+            baseline_calls.set(baseline_calls.get() + 1);
+            Ok(baseline_pkgs.clone())
+        },
+        verbose: false,
+    })
+    .unwrap();
+    assert_eq!(baseline_calls.get(), 1);
+    assert!(matches!(
+        eval_incomplete
+            .selected_overrides
+            .get("brokenOnPrimary")
+            .map(|entry| &entry.source),
+        Some(OverrideSource::Input { input }) if input == "nixpkgs-stable"
+    ));
+    assert!(
+        !eval_incomplete
+            .packages
+            .iter()
+            .any(|p| p.attr == "excludedPkg")
+    );
+    assert!(
+        eval_incomplete
+            .verified_primary_packages
+            .contains("healthy")
+    );
+
+    // 2. incomplete == false: removed/absent baseline package is NOT re-introduced.
+    let nix_complete = AutoDiscoveryNix {
+        incomplete: false,
+        candidate_packages: vec![named_package("healthy", false)],
+        broken_attr: None,
+        override_active: Cell::new(false),
+        dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
+    };
+    let eval_complete = evaluate_candidate_in_worktree(&EvaluationContext {
+        nix: &nix_complete,
+        releases: &TestReleaseArchive::default(),
+        history: &TestHistory::default(),
+        observer: &TestObserver,
+        worktree: Path::new("/worktree"),
+        config: &cfg,
+        target: &target,
+        candidate_flake_lock: &candidate_flake_lock,
+        worktree_lock: NfuLock::empty(),
+        write_lock: &|_| Ok(()),
+        discover_baseline: &|_| panic!("baseline discovery must not run when complete"),
+        verbose: false,
+    })
+    .unwrap();
+    assert!(eval_complete.selected_overrides.is_empty());
+    assert_eq!(eval_complete.packages.len(), 1);
+    assert_eq!(eval_complete.packages[0].attr, "healthy");
 }

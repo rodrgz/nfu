@@ -20,6 +20,13 @@ pub(crate) struct EffectivePolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct DiscoveredPackages {
+    pub(crate) packages: Vec<ManagedPackage>,
+    pub(crate) incomplete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ManagedPackage {
     pub(crate) attr: String,
     pub(crate) check_attr: String,
@@ -221,6 +228,23 @@ struct RawManagedPackage {
     drv_path: String,
     #[serde(default)]
     version: String,
+}
+
+pub(crate) fn parse_discovered_packages(value: &Value) -> Result<DiscoveredPackages> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawDiscoveryReport {
+        packages: Value,
+        #[serde(default)]
+        incomplete: bool,
+    }
+    let raw = RawDiscoveryReport::deserialize(value).map_err(|err| {
+        PolicyError::Invalid(format!("invalid discovered packages report: {err}"))
+    })?;
+    Ok(DiscoveredPackages {
+        packages: parse_managed_packages(&raw.packages)?,
+        incomplete: raw.incomplete,
+    })
 }
 
 pub(crate) fn parse_managed_packages(value: &Value) -> Result<Vec<ManagedPackage>> {

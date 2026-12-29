@@ -145,55 +145,83 @@ let
   collectFromHomeConfig =
     hmCfg:
     let
-      directPackages =
+      directRes = builtins.tryEval (hmCfg.home.packages or [ ]);
+      directValid = directRes.success && builtins.isList directRes.value;
+      directPackages = if directValid then directRes.value else [ ];
+      programsRes = builtins.tryEval (hmCfg.programs or { });
+      programsValid = programsRes.success && builtins.isAttrs programsRes.value;
+      programs = if programsValid then programsRes.value else { };
+      programResults = map (
+        progName:
         let
-          res = builtins.tryEval (hmCfg.home.packages or [ ]);
+          enabledRes = builtins.tryEval (programs.${progName}.enable or false);
+          pkgRes = builtins.tryEval (programs.${progName}.package or null);
         in
-        if res.success && builtins.isList res.value then res.value else [ ];
-      programs =
-        let
-          res = builtins.tryEval (hmCfg.programs or { });
-        in
-        if res.success && builtins.isAttrs res.value then res.value else { };
-      programPackages = builtins.concatLists (
-        map (
-          progName:
-          let
-            enabledRes = builtins.tryEval (programs.${progName}.enable or false);
-            pkgRes = builtins.tryEval (programs.${progName}.package or null);
-          in
-          if
-            enabledRes.success
-            && enabledRes.value == true
-            && pkgRes.success
-            && builtins.isAttrs pkgRes.value
-            && (pkgRes.value.type or null) == "derivation"
-          then
-            [ pkgRes.value ]
+        if enabledRes.success && enabledRes.value == true then
+          if !pkgRes.success then
+            {
+              packages = [ ];
+              incomplete = true;
+            }
+          else if builtins.isAttrs pkgRes.value && (pkgRes.value.type or null) == "derivation" then
+            {
+              packages = [ pkgRes.value ];
+              incomplete = false;
+            }
           else
-            [ ]
-        ) (builtins.attrNames programs)
-      );
+            {
+              packages = [ ];
+              incomplete = false;
+            }
+        else
+          {
+            packages = [ ];
+            incomplete = false;
+          }
+      ) (builtins.attrNames programs);
+      programPackages = builtins.concatLists (map (r: r.packages) programResults);
+      programIncomplete = builtins.any (r: r.incomplete) programResults;
     in
-    directPackages ++ programPackages;
+    {
+      packages = directPackages ++ programPackages;
+      incomplete = (!directValid) || (!programsValid) || programIncomplete;
+    };
 
   collectCandidatePackages =
     cfg:
     let
-      fromStandaloneHome =
-        if (cfg ? home) && builtins.isAttrs cfg.home then collectFromHomeConfig cfg else [ ];
-      fromEmbeddedHome =
+      standalone =
+        if (cfg ? home) && builtins.isAttrs cfg.home then
+          collectFromHomeConfig cfg
+        else
+          {
+            packages = [ ];
+            incomplete = false;
+          };
+      embedded =
         let
           hmRes = builtins.tryEval (cfg.home-manager.users or { });
         in
         if hmRes.success && builtins.isAttrs hmRes.value then
-          builtins.concatLists (
-            map (user: collectFromHomeConfig hmRes.value.${user}) (builtins.attrNames hmRes.value)
-          )
+          let
+            userResults = map (user: collectFromHomeConfig hmRes.value.${user}) (
+              builtins.attrNames hmRes.value
+            );
+          in
+          {
+            packages = builtins.concatLists (map (r: r.packages) userResults);
+            incomplete = builtins.any (r: r.incomplete) userResults;
+          }
         else
-          [ ];
+          {
+            packages = [ ];
+            incomplete = !hmRes.success;
+          };
     in
-    fromStandaloneHome ++ fromEmbeddedHome;
+    {
+      packages = standalone.packages ++ embedded.packages;
+      incomplete = standalone.incomplete || embedded.incomplete;
+    };
 
   buildPackageEntry =
     {
@@ -227,7 +255,7 @@ let
         if builtins.hasAttr "allowLocalBuild" userPolicy && userPolicy.allowLocalBuild != null then
           userPolicy.allowLocalBuild
         else
-          unfree || (checkAttr != attr);
+          unfree || (discoveredCheckAttr != null && checkAttr == discoveredCheckAttr && checkAttr != attr);
     in
     {
       inherit
@@ -268,7 +296,7 @@ let
   # evaluation object (`target` exposing `config`, `pkgs`, and optionally
   # `extendModules`). Uses strictly structural predicates (no hardcoded
   # package-name denylist); users declare host/session exclusions via `exclude`.
-  discoverFromTarget =
+  discoverFromTargetReport =
     {
       target,
       mode ? "auto",
@@ -281,9 +309,12 @@ let
       targetPkgs = target.pkgs or target.config._module.args.pkgs;
     in
     if mode == "explicit" then
-      discoverExplicit {
-        pkgs = targetPkgs;
-        inherit include policy;
+      {
+        packages = discoverExplicit {
+          pkgs = targetPkgs;
+          inherit include policy;
+        };
+        incomplete = false;
       }
     else
       let
@@ -310,7 +341,8 @@ let
           else
             target;
         taggedCfg = taggedTarget.config;
-        rawCandidates = collectCandidatePackages taggedCfg;
+        candidateReport = collectCandidatePackages taggedCfg;
+        rawCandidates = candidateReport.packages;
         excludeSet = builtins.listToAttrs (
           map (name: {
             inherit name;
@@ -340,37 +372,85 @@ let
             in
             pos != "" && hasPrefix nixpkgsPathStr pos;
 
-        discoveredList = builtins.concatLists (
-          map (
-            pkg:
+        candidateEvaluations = map (
+          pkg:
+          let
+            attrRes = builtins.tryEval (pkg.__nfuAttr or null);
+            checkRes = builtins.tryEval (pkg.__nfuCheckAttr or null);
+          in
+          if !(attrRes.success) then
+            {
+              items = [ ];
+              incomplete = true;
+            }
+          else if attrRes.value == null then
+            {
+              items = [ ];
+              incomplete = false;
+            }
+          else
             let
-              attrRes = builtins.tryEval (pkg.__nfuAttr or null);
-              checkRes = builtins.tryEval (pkg.__nfuCheckAttr or null);
+              attr = attrRes.value;
+              checkAttr = if checkRes.success && checkRes.value != null then checkRes.value else attr;
             in
-            if !(attrRes.success) || attrRes.value == null then
-              [ ]
+            if builtins.hasAttr attr excludeSet then
+              {
+                items = [ ];
+                incomplete = false;
+              }
             else
               let
-                attr = attrRes.value;
-                checkAttr = if checkRes.success && checkRes.value != null then checkRes.value else attr;
+                mainProgTry = builtins.tryEval (pkg.meta.mainProgram or null);
+                posTry = builtins.tryEval (pkg.meta.position or "");
+                drvTry = builtins.tryEval (builtins.unsafeDiscardStringContext (builtins.toString pkg.drvPath));
+                upstreamEvalOk =
+                  if rawPrimaryPkgs == null then
+                    true
+                  else
+                    let
+                      upRes = builtins.tryEval (getAttrPath checkAttr rawPrimaryPkgs);
+                    in
+                    upRes.success
+                    && (
+                      upRes.value == null
+                      || (builtins.tryEval (
+                        builtins.unsafeDiscardStringContext (builtins.toString upRes.value.drvPath)
+                      )).success
+                    );
+                evalIncomplete = !(mainProgTry.success && posTry.success && drvTry.success && upstreamEvalOk);
               in
-              if builtins.hasAttr attr excludeSet then
-                [ ]
+              if evalIncomplete then
+                {
+                  items = [ ];
+                  incomplete = true;
+                }
               else if !(isIndependentApp pkg) then
-                [ ]
+                {
+                  items = [ ];
+                  incomplete = false;
+                }
               else if !(isUpstreamPackage attr checkAttr pkg) then
-                [ ]
+                {
+                  items = [ ];
+                  incomplete = false;
+                }
               else
-                [
-                  {
-                    name = attr;
-                    value = {
-                      inherit attr checkAttr;
-                    };
-                  }
-                ]
-          ) rawCandidates
-        );
+                {
+                  items = [
+                    {
+                      name = attr;
+                      value = {
+                        inherit attr checkAttr;
+                      };
+                    }
+                  ];
+                  incomplete = false;
+                }
+        ) rawCandidates;
+
+        discoveredList = builtins.concatLists (map (entry: entry.items) candidateEvaluations);
+        candidateIncomplete =
+          candidateReport.incomplete || (builtins.any (entry: entry.incomplete) candidateEvaluations);
 
         explicitAdditions = map (attr: {
           name = attr;
@@ -383,23 +463,29 @@ let
         mergedByAttr = builtins.listToAttrs (discoveredList ++ explicitAdditions);
         sortedAttrs = builtins.sort builtins.lessThan (builtins.attrNames mergedByAttr);
       in
-      map (
-        attr:
-        let
-          item = mergedByAttr.${attr};
-        in
-        buildPackageEntry {
-          pkgs = targetPkgs;
-          inherit attr;
-          discoveredCheckAttr = item.checkAttr;
-          policyOverrides = policy;
-        }
-      ) sortedAttrs;
+      {
+        packages = map (
+          attr:
+          let
+            item = mergedByAttr.${attr};
+          in
+          buildPackageEntry {
+            pkgs = targetPkgs;
+            inherit attr;
+            discoveredCheckAttr = item.checkAttr;
+            policyOverrides = policy;
+          }
+        ) sortedAttrs;
+        incomplete = candidateIncomplete;
+      };
+
+  discoverFromTarget = args: (discoverFromTargetReport args).packages;
 in
 {
   inherit
     discoverExplicit
     discoverFromTarget
+    discoverFromTargetReport
     isIndependentApp
     mkTagOverlay
     ;

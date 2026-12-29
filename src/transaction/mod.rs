@@ -536,6 +536,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 Err(_) => policy.clone(),
             };
             discover_packages(self.nix, baseline.path(), candidate.target, &base_policy)
+                .map(|discovered| discovered.packages)
                 .map_err(|err| baseline_discovery_error(&err))
         };
         run(&EvaluationContext {
@@ -642,7 +643,7 @@ fn append_empty_packages_warning(eval: &CandidateEvalResult, notes: &mut Vec<Str
                     .to_string(),
             ),
             PackageMode::Auto => notes.push(
-                "Warning: automatic package discovery found 0 independent user applications for this target."
+                "Warning: automatic package discovery found 0 Home Manager user applications for this target (requires standalone Home Manager or `home-manager.useGlobalPkgs = true`). On NixOS or nix-darwin without Home Manager, set `packages.mode = \"explicit\"` and list packages in `packages.include`."
                     .to_string(),
             ),
         }

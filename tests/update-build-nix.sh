@@ -657,6 +657,231 @@ PY
   echo "build_verifies_input_override_provenance ok"
 }
 
+auto_discovery_preserves_broken_primary_package_override() {
+  local stable_src="$TMP_ROOT/auto-broken-stable"
+  init_git_repo "$stable_src"
+  cat > "$stable_src/default.nix" <<'EOF'
+{ localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
+let
+  content = "stable-pkg";
+  drv = builtins.derivation {
+    name = "hello-auto-stable";
+    inherit system;
+    builder = "builtin:fetchurl";
+    url = "file://${builtins.toFile "hello-auto-stable-src" content}";
+    outputHashMode = "flat";
+    outputHashAlgo = "sha256";
+    outputHash = builtins.hashString "sha256" content;
+    executable = false;
+    unpack = false;
+  };
+  base = {
+    path = ./.;
+    stdenv.hostPlatform.system = system;
+    inherit config;
+    hello = drv // {
+      type = "derivation";
+      version = "9.9.9-stable";
+      meta = {
+        mainProgram = "hello";
+        position = "${./.}/default.nix:17";
+        unfree = false;
+      };
+    };
+    extend = overlay: import ./. { inherit system config; overlays = overlays ++ [ overlay ]; };
+  };
+in
+builtins.foldl' (acc: ov: acc // (ov acc acc)) base overlays
+EOF
+  git -C "$stable_src" add default.nix
+  git -C "$stable_src" commit -q -m "chore: stable channel for broken auto discovery"
+
+  local primary_src="$TMP_ROOT/auto-broken-primary"
+  init_git_repo "$primary_src"
+  cat > "$primary_src/default.nix" <<'EOF'
+{ localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
+let
+  content = "primary-pkg";
+  drv = builtins.derivation {
+    name = "hello-auto-primary";
+    inherit system;
+    builder = "builtin:fetchurl";
+    url = "file://${builtins.toFile "hello-auto-primary-src" content}";
+    outputHashMode = "flat";
+    outputHashAlgo = "sha256";
+    outputHash = builtins.hashString "sha256" content;
+    executable = false;
+    unpack = false;
+  };
+  base = {
+    path = ./.;
+    stdenv.hostPlatform.system = system;
+    inherit config;
+    hello = drv // {
+      type = "derivation";
+      version = "1.0.0-primary";
+      meta = {
+        mainProgram = "hello";
+        position = "${./.}/default.nix:17";
+        unfree = false;
+      };
+    };
+    extend = overlay: import ./. { inherit system config; overlays = overlays ++ [ overlay ]; };
+  };
+in
+builtins.foldl' (acc: ov: acc // (ov acc acc)) base overlays
+EOF
+  git -C "$primary_src" add default.nix
+  git -C "$primary_src" commit -q -m "chore: healthy primary nixpkgs"
+
+  local dir="$TMP_ROOT/auto-broken-repo"
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs = {
+    basePkgs.url = "path:$NIXPKGS_PATH";
+    nixpkgs = {
+      url = "path:$primary_src";
+      flake = false;
+    };
+    stable = {
+      url = "path:$stable_src";
+      flake = false;
+    };
+    nfu = { url = "path:$REPO_ROOT/lib"; flake = false; };
+  };
+
+  outputs = { basePkgs, nixpkgs, nfu, ... }@inputs:
+    let
+      lib = basePkgs.lib;
+      outerPkgs = import nixpkgs {
+        localSystem.system = "$SYSTEM";
+        overlays = [
+          ((import nfu).mkOverlay {
+            inherit inputs;
+            lockFile = ./nfu.lock;
+          })
+        ];
+      };
+      evalHm = lib.evalModules {
+        specialArgs = { inherit inputs; };
+        modules = [
+          (
+            { lib, pkgs, ... }:
+            {
+              options.home = {
+                packages = lib.mkOption {
+                  type = lib.types.listOf lib.types.unspecified;
+                  default = [ ];
+                };
+                activationPackage = lib.mkOption {
+                  type = lib.types.unspecified;
+                  default = pkgs.hello;
+                };
+              };
+              config._module.args.pkgs = outerPkgs;
+              config.home.packages = [ pkgs.hello ];
+            }
+          )
+        ];
+      };
+    in {
+      homeConfigurations.user = evalHm // {
+        pkgs = outerPkgs;
+        activationPackage = evalHm.config.home.activationPackage;
+      };
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<'EOF'
+version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+secondary = "stable"
+
+[targets.user]
+type = "home-manager"
+attr = "homeConfigurations.user"
+checks = false
+
+[fallback]
+enable = true
+order = ["primary", "secondary"]
+
+[packages]
+mode = "auto"
+EOF
+  printf '{\n  "overrides": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
+  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: initial auto-discovery home target"
+
+  # Break hello on primary by throwing during drvPath evaluation, mirroring a broken upstream derivation.
+  cat > "$primary_src/default.nix" <<'EOF'
+{ localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
+let
+  base = {
+    path = ./.;
+    stdenv.hostPlatform.system = system;
+    inherit config;
+    hello = {
+      type = "derivation";
+      drvPath = throw "broken on primary";
+      version = "1.0.0-primary";
+      meta = {
+        mainProgram = "hello";
+        position = "${./.}/default.nix:7";
+        unfree = false;
+      };
+    };
+    extend = overlay: import ./. { inherit system config; overlays = overlays ++ [ overlay ]; };
+  };
+in
+builtins.foldl' (acc: ov: acc // (ov acc acc)) base overlays
+EOF
+  git -C "$primary_src" add default.nix
+  git -C "$primary_src" commit -q -m "chore: break hello on primary"
+
+  # Pre-realize the synthetic stable derivation so build validation can succeed offline.
+  local stable_drv_out
+  stable_drv_out="$(nix build --no-link --print-out-paths --file "$stable_src/default.nix" --argstr system "$SYSTEM" hello)"
+  test -n "$stable_drv_out"
+
+  local update_json
+  update_json="$(cd "$dir" && "$NFU_BIN" update --json)"
+  python3 - "$update_json" "$dir/nfu.lock" <<'PY'
+import json, sys
+upd = json.loads(sys.argv[1])
+assert upd["phase"] == "prepared", upd
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    lock = json.load(fh)
+hello = lock["overrides"]["hello"]
+assert hello["source"] == "input" and hello["input"] == "stable", lock
+assert hello["reason"] == "eval-failure", lock
+PY
+
+  local build_json
+  build_json="$(cd "$dir" && "$NFU_BIN" build --json)"
+  python3 - "$build_json" <<'PY'
+import json, sys
+bld = json.loads(sys.argv[1])
+assert bld["phase"] == "validated", bld
+PY
+
+  # A complete discovery after removing hello must retire the active override.
+  sed -i.bak 's/packages = \[ pkgs.hello \]/packages = [ ]/;s/default = pkgs.hello;/default = (import inputs.stable { }).hello;/' "$dir/flake.nix"
+  (cd "$dir" && "$NFU_BIN" update --locked --json) >/dev/null
+  python3 - "$dir/nfu.lock" <<'PY2'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    assert json.load(fh)["overrides"] == {}
+PY2
+  echo "auto_discovery_preserves_broken_primary_package_override ok"
+}
+
 run_case() {
   local name="$1"
   case "$name" in
@@ -684,6 +909,9 @@ run_case() {
     build_verifies_input_override_provenance)
       build_verifies_input_override_provenance
       ;;
+    auto_discovery_preserves_broken_primary_package_override)
+      auto_discovery_preserves_broken_primary_package_override
+      ;;
     *)
       echo "unknown test case: $name" >&2
       return 2
@@ -704,4 +932,5 @@ else
   workflow_reference_documents_commands
   worktree_matches_nix_with_bracket_filenames
   build_verifies_input_override_provenance
+  auto_discovery_preserves_broken_primary_package_override
 fi

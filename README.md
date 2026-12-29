@@ -29,7 +29,7 @@ Start in a clean Git repository with an existing flake and `flake.lock`. The exa
 nix run github:rodrgz/nfu -- init --target myhost
 ```
 
-Check the target and input names in `nfu.toml`. The default mode discovers applications automatically. To choose packages yourself, use `--mode explicit` during initialization and fill in `packages.include` before updating.
+Check the target and input names in `nfu.toml`. The default mode for system and Home Manager targets (`packages.mode = "auto"`) discovers independent user applications configured via Home Manager (requiring `home-manager.useGlobalPkgs = true` when embedded in NixOS or nix-darwin). On NixOS or nix-darwin hosts without Home Manager, or to choose packages yourself, pass `--mode explicit` during initialization and fill in `packages.include` before updating.
 
 ### 2. Apply the overlay
 

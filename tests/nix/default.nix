@@ -448,6 +448,26 @@ let
             };
           };
         };
+        other = {
+          type = "derivation";
+          drvPath = "/nix/store/22222222222222222222222222222222-other.drv";
+          version = "1.0.0";
+          meta = {
+            mainProgram = "other";
+            position = "/synthetic/nixpkgs/pkgs/by-name/ot/other/package.nix:1";
+            unfree = false;
+          };
+        };
+        brokenApp = {
+          type = "derivation";
+          drvPath = throw "broken";
+          version = "1.0.0";
+          meta = {
+            mainProgram = "broken";
+            position = "/synthetic/nixpkgs/pkgs/by-name/br/broken/package.nix:1";
+            unfree = false;
+          };
+        };
         extend = overlay: base // (overlay base base);
       };
     in
@@ -488,6 +508,44 @@ let
     policy.fhsApp = {
       checkAttr = "fhsApp";
     };
+  };
+  autoFhsManualCheckPolicy = nfuLib.discoverFromTarget {
+    target = syntheticFhsTarget;
+    mode = "auto";
+    policy.fhsApp = {
+      checkAttr = "other";
+    };
+  };
+  syntheticBrokenReport = nfuLib.discoverFromTargetReport {
+    target =
+      (lib.evalModules {
+        modules = [
+          (
+            { pkgs, ... }:
+            {
+              options.home.packages = lib.mkOption {
+                type = lib.types.listOf lib.types.unspecified;
+                default = [ ];
+              };
+              config = {
+                _module.args.pkgs = syntheticFhsPkgs;
+                home.packages = [
+                  pkgs.other
+                  pkgs.brokenApp
+                ];
+              };
+            }
+          )
+        ];
+      })
+      // {
+        pkgs = syntheticFhsPkgs;
+      };
+    mode = "auto";
+  };
+  syntheticHealthyReport = nfuLib.discoverFromTargetReport {
+    target = syntheticFhsTarget;
+    mode = "auto";
   };
   goldenValidDir = ../fixtures/lock-v1/valid;
   goldenInvalidDir = ../fixtures/lock-v1/invalid;
@@ -832,6 +890,23 @@ in
         && (builtins.head autoFhsOverridePolicy).allowLocalBuild == false
         && (builtins.head autoFhsOverridePolicy).drvPath == syntheticFhsPkgs.fhsApp.drvPath;
       message = "discoverFromTarget auto mode must allow policy.checkAttr to override discovered .fhs checkAttr";
+    }
+    {
+      condition =
+        builtins.length autoFhsManualCheckPolicy == 1
+        && (builtins.head autoFhsManualCheckPolicy).checkAttr == "other"
+        && (builtins.head autoFhsManualCheckPolicy).allowLocalBuild == false;
+      message = "discoverFromTarget must keep allowLocalBuild=false when policy.checkAttr manually overrides checkAttr";
+    }
+    {
+      condition =
+        syntheticBrokenReport.incomplete == true
+        && builtins.length syntheticBrokenReport.packages == 1
+        && (builtins.head syntheticBrokenReport.packages).attr == "other"
+        && syntheticHealthyReport.incomplete == false
+        && builtins.length syntheticHealthyReport.packages == 1
+        && (builtins.head syntheticHealthyReport.packages).attr == "fhsApp";
+      message = "discoverFromTargetReport must mark incomplete=true when a home.packages candidate throws and incomplete=false when healthy";
     }
   ];
 

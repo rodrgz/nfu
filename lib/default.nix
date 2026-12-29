@@ -18,6 +18,7 @@ in
   inherit (discovery)
     discoverExplicit
     discoverFromTarget
+    discoverFromTargetReport
     isIndependentApp
     mkTagOverlay
     ;

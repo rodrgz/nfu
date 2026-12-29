@@ -345,7 +345,51 @@ fn discover_with_baseline_fallback(
     policy: &EffectivePolicy,
 ) -> Result<Vec<ManagedPackage>, EvalDiag> {
     match discover_packages(context.nix, context.worktree, context.target, policy) {
-        Ok(pkgs) => Ok(pkgs),
+        Ok(discovered) if !discovered.incomplete => Ok(discovered.packages),
+        Ok(mut discovered) => {
+            let base_pkgs = match (context.discover_baseline)(policy) {
+                Ok(pkgs) => pkgs,
+                Err(diag)
+                    if matches!(
+                        diag.kind,
+                        EvalFailureKind::Network | EvalFailureKind::Interrupted
+                    ) =>
+                {
+                    return Err(diag);
+                }
+                Err(_) => return Ok(discovered.packages),
+            };
+            let exclude: HashSet<&str> =
+                policy.packages.exclude.iter().map(String::as_str).collect();
+            let seen: HashSet<String> = discovered
+                .packages
+                .iter()
+                .map(|pkg| pkg.attr.clone())
+                .collect();
+            let missing: Vec<ManagedPackage> = base_pkgs
+                .into_iter()
+                .filter(|pkg| !seen.contains(&pkg.attr) && !exclude.contains(pkg.attr.as_str()))
+                .collect();
+            if !missing.is_empty() {
+                let probed = probe_baseline_packages_in_candidate(
+                    context.nix,
+                    context.worktree,
+                    context.target,
+                    &missing,
+                )
+                .map_err(|e| {
+                    EvalDiag::from_nix(
+                        &e,
+                        "network error probing baseline packages",
+                        "",
+                        EvalFailureKind::LocalModule,
+                    )
+                })?;
+                discovered.packages.extend(probed);
+                discovered.packages.sort_by(|a, b| a.attr.cmp(&b.attr));
+            }
+            Ok(discovered.packages)
+        }
         Err(e) if e.aborts_resolution() => Err(EvalDiag::from_nix(
             &e,
             "network error during package discovery",
