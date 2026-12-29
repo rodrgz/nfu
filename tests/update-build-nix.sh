@@ -458,6 +458,67 @@ PY
   echo "workflow_reference_documents_commands ok"
 }
 
+worktree_matches_nix_with_bracket_filenames() {
+  local dir="$TMP_ROOT/bracket-pathspecs"
+  init_git_repo "$dir"
+  printf '"host1"\n' > "$dir/host1.nix"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs.url = "path:$NIXPKGS_PATH";
+
+  outputs = { nixpkgs, ... }:
+    let
+      pkgs = import nixpkgs { system = "$SYSTEM"; };
+      hasBracket = builtins.pathExists (./. + "/host[1].nix");
+    in {
+      packages."$SYSTEM".default = pkgs.writeText "nfu-bracket-\${if hasBracket then "present" else "absent"}" "ok";
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+
+[targets.default]
+type = "flake-attr"
+attr = "packages.$SYSTEM.default"
+checks = false
+
+[fallback]
+enable = false
+
+[packages]
+mode = "explicit"
+include = []
+EOF
+  printf '{\n  "overrides": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
+  git -C "$dir" add flake.nix host1.nix nfu.toml nfu.lock
+  (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: initial bracket fixture"
+
+  # Stage a new file whose name acts as a glob matching host1.nix.
+  printf '"bracket"\n' > "$dir/host[1].nix"
+  git -C "$dir" --literal-pathspecs add "host[1].nix"
+
+  local direct_out
+  direct_out="$(cd "$dir" && nix eval --raw --no-update-lock-file ".#packages.$SYSTEM.default.outPath")"
+  local build_json
+  build_json="$(cd "$dir" && "$NFU_BIN" build --json)"
+  python3 - "$direct_out" "$build_json" <<'PY'
+import json, sys
+direct_out = sys.argv[1]
+report = json.loads(sys.argv[2])
+assert "present" in direct_out, direct_out
+assert report["outPaths"] == [direct_out], (direct_out, report)
+PY
+
+  echo "worktree_matches_nix_with_bracket_filenames ok"
+}
+
 run_case() {
   local name="$1"
   case "$name" in
@@ -479,6 +540,9 @@ run_case() {
     workflow_reference_documents_commands)
       workflow_reference_documents_commands
       ;;
+    worktree_matches_nix_with_bracket_filenames)
+      worktree_matches_nix_with_bracket_filenames
+      ;;
     *)
       echo "unknown test case: $name" >&2
       return 2
@@ -497,4 +561,5 @@ else
   output_links_follow_nix_naming
   standalone_example_workflow
   workflow_reference_documents_commands
+  worktree_matches_nix_with_bracket_filenames
 fi

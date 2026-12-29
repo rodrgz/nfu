@@ -191,8 +191,21 @@ impl GitWorkspacePort for GitCliAdapter {
         if !self.has_commits()? {
             return Ok(false);
         }
-        let cached_args: &[&str] = &["diff", "--cached", "--quiet", "--", relative_path];
-        let worktree_args: &[&str] = &["diff", "--quiet", "--", relative_path];
+        let cached_args: &[&str] = &[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--quiet",
+            "--",
+            relative_path,
+        ];
+        let worktree_args: &[&str] = &[
+            "--literal-pathspecs",
+            "diff",
+            "--quiet",
+            "--",
+            relative_path,
+        ];
         let mut dirty = false;
         for args in [cached_args, worktree_args] {
             let output = self.run_git(args)?;
@@ -274,8 +287,8 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 
     fn last_commit_touching(&self, paths: &[&str]) -> Result<Option<String>, GitError> {
-        let mut args = Vec::with_capacity(5 + paths.len());
-        args.extend(["log", "-n", "1", "--format=%H", "--"]);
+        let mut args = Vec::with_capacity(6 + paths.len());
+        args.extend(["--literal-pathspecs", "log", "-n", "1", "--format=%H", "--"]);
         args.extend_from_slice(paths);
         let output = self.run_git_checked(&args)?;
         let sha = output.trim();
@@ -701,5 +714,99 @@ mod tests {
             .show_file_at("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "tracked.nix")
             .expect_err("bad revision must error");
         assert!(matches!(err, GitError::CommandFailed { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn overlay_local_tracked_changes_treats_bracket_filenames_literally() {
+        let (dir, adapter) = init_git_repo();
+        let root = dir.path();
+
+        fs::write(root.join("README.md"), "base\n").unwrap();
+        run_git_checked(root, &["add", "README.md"]).unwrap();
+        run_git_checked(root, &["commit", "-m", "add README.md"]).unwrap();
+
+        // Add RE[AB]DME.md (matches README.md as a Git pathspec glob).
+        fs::write(root.join("RE[AB]DME.md"), "bracket\n").unwrap();
+        run_git_checked(root, &["--literal-pathspecs", "add", "RE[AB]DME.md"]).unwrap();
+
+        let head = adapter.head_sha().unwrap();
+        let changes = adapter.dirty_tracked_files().unwrap();
+        let wt = adapter.create_worktree(&head).unwrap();
+        adapter
+            .overlay_local_tracked_changes(&wt, &changes)
+            .unwrap();
+
+        assert!(
+            run_git_checked(
+                wt.path(),
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--error-unmatch",
+                    "--",
+                    "RE[AB]DME.md"
+                ],
+            )
+            .is_ok(),
+            "RE[AB]DME.md must be tracked in the isolated worktree"
+        );
+        assert!(
+            run_git_checked(
+                wt.path(),
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--error-unmatch",
+                    "--",
+                    "README.md"
+                ],
+            )
+            .is_ok()
+        );
+
+        // Commit RE[AB]DME.md, then stage `git rm --cached RE[AB]DME.md` and verify README.md stays tracked.
+        run_git_checked(root, &["commit", "-m", "add RE[AB]DME.md"]).unwrap();
+        run_git_checked(
+            root,
+            &["--literal-pathspecs", "rm", "--cached", "RE[AB]DME.md"],
+        )
+        .unwrap();
+        let head2 = adapter.head_sha().unwrap();
+        let changes2 = adapter.dirty_tracked_files().unwrap();
+        let wt2 = adapter.create_worktree(&head2).unwrap();
+        adapter
+            .overlay_local_tracked_changes(&wt2, &changes2)
+            .unwrap();
+
+        assert!(
+            run_git(
+                wt2.path(),
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--error-unmatch",
+                    "--",
+                    "RE[AB]DME.md"
+                ],
+            )
+            .unwrap()
+            .status
+            .code()
+                != Some(0)
+        );
+        assert!(
+            run_git_checked(
+                wt2.path(),
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--error-unmatch",
+                    "--",
+                    "README.md"
+                ],
+            )
+            .is_ok(),
+            "README.md must remain tracked when removing RE[AB]DME.md"
+        );
     }
 }

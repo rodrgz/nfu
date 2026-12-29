@@ -63,7 +63,14 @@ impl WorktreeGuard {
                     })?;
                     super::run_git_checked(
                         &self.path,
-                        &["rm", "--cached", "--ignore-unmatch", "--", relative_str],
+                        &[
+                            "--literal-pathspecs",
+                            "rm",
+                            "--cached",
+                            "--ignore-unmatch",
+                            "--",
+                            relative_str,
+                        ],
                     )?;
                 }
                 TrackedFileChange::MirrorFromWorktree(relative) => {
@@ -134,10 +141,19 @@ impl WorktreeHandle for WorktreeGuard {
     fn ensure_tracked_in_worktree(&self, relative_path: &str) -> Result<(), GitError> {
         let output = super::run_git(
             &self.path,
-            &["ls-files", "--error-unmatch", "--", relative_path],
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                relative_path,
+            ],
         )?;
         if !output.status.success() {
-            super::run_git_checked(&self.path, &["add", "--", relative_path])?;
+            super::run_git_checked(
+                &self.path,
+                &["--literal-pathspecs", "add", "--", relative_path],
+            )?;
         }
         Ok(())
     }
