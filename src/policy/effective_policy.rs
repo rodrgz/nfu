@@ -37,7 +37,7 @@ pub(crate) struct ManagedPackage {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawNixInputs {
     primary: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present_option")]
@@ -53,8 +53,12 @@ struct RawNixFallback {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawNixSpec {
+    #[serde(rename = "version")]
+    _version: u64,
+    #[serde(rename = "enable")]
+    _enable: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_option")]
     build_command: Option<Option<RawBuildCommand>>,
     #[serde(default)]
@@ -106,7 +110,10 @@ impl EffectivePolicy {
         }
         if let Some(secondary) = parsed.inputs.secondary {
             explicit.push("inputs.secondary");
-            inputs.secondary = secondary.filter(|value| !value.is_empty());
+            inputs.secondary = secondary
+                .map(super::repo_config::parse_secondary)
+                .transpose()?
+                .flatten();
         }
 
         let mut fallback = base.fallback.clone();
@@ -125,11 +132,16 @@ impl EffectivePolicy {
             fallback.enable = enable;
             explicit.push("enable");
         }
+        let enable_conflict =
+            base.explicit.contains(&"enable") && base.fallback.enable != fallback.enable;
         fallback.enable &= base.fallback.enable;
 
         let mut packages = base.packages.clone();
         parsed.packages.apply_to(&mut packages, &mut explicit);
         let mut diagnostics = base.diagnostics(&explicit, &inputs, &fallback);
+        if enable_conflict {
+            diagnostics.push("conflicting fallback.enable; applying the explicit opt-out".into());
+        }
         if explicit.contains(&"order")
             && base.fallback.order.is_some()
             && base.fallback.order != fallback.order
@@ -202,14 +214,6 @@ impl RepoConfig {
             "fallback.enable={} ({enable_source})",
             fallback.enable
         ));
-        if self.fallback.enable != fallback.enable
-            && module.contains(&"enable")
-            && self.explicit.contains(&"enable")
-        {
-            messages.push(format!(
-                "conflicting fallback.enable; applying {enable_source}"
-            ));
-        }
         messages.push(format!("fallback.order from {}", origin("order")));
         messages
     }
@@ -427,12 +431,48 @@ attr = "nixosConfigurations.host"
         });
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
         assert!(!policy.fallback.enable);
+        assert!(
+            policy
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("conflicting fallback.enable"))
+        );
         assert_eq!(policy.fallback_steps(), [Primary]);
 
         base.fallback.enable = true;
+        let disabled = serde_json::json!({"version":1, "fallback":{"enable":false}});
+        let policy = EffectivePolicy::from_nix_spec(&disabled, &base).unwrap();
+        assert!(
+            policy
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("conflicting fallback.enable"))
+        );
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
         assert!(policy.fallback.enable);
         assert_eq!(policy.fallback_steps(), [Primary, LastKnownGood, Secondary]);
+    }
+
+    #[test]
+    fn rejects_blank_attributes_and_unknown_module_settings() {
+        let host = "[targets.host]\ntype = \"nixos\"\nattr = \"nixosConfigurations.host\"";
+        let base = RepoConfig::parse_toml(host).unwrap();
+        for invalid in [
+            host.replace("nixosConfigurations.host", " "),
+            format!("{host}\npkgs_attr = \"\""),
+            format!("[inputs]\nsecondary = \"  \"\n{host}"),
+        ] {
+            assert!(RepoConfig::parse_toml(&invalid).is_err());
+        }
+        let enabled = serde_json::json!({"version":1,"enable":true});
+        EffectivePolicy::from_nix_spec(&enabled, &base).unwrap();
+        for spec in [
+            serde_json::json!({"version": 1, "buildComand": "nom"}),
+            serde_json::json!({"version": 1, "inputs": {"primay": "test"}}),
+            serde_json::json!({"version": 1, "inputs": {"secondary": " "}}),
+        ] {
+            assert!(EffectivePolicy::from_nix_spec(&spec, &base).is_err());
+        }
     }
 
     #[test]

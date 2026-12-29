@@ -393,6 +393,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     fn load_flake_lock(&self, path: &Path) -> Result<FlakeLock> {
         self.read_required(path)?
             .parse::<FlakeLock>()
+            .and_then(|lock| {
+                lock.validate_graph()?;
+                Ok(lock)
+            })
             .map_err(|source| TransactionError::LockfileFile {
                 path: path.to_path_buf(),
                 source,

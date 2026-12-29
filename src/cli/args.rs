@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anstyle::{AnsiColor, Style};
 use clap::builder::styling::Styles;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -70,13 +72,13 @@ pub(super) enum Commands {
     )]
     Init {
         /// Select or name the target
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = parse_name)]
         target: Option<String>,
         /// Initialize a standalone target from this flake output attribute
-        #[arg(long, value_name = "ATTR", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        #[arg(long, value_name = "ATTR", value_parser = parse_name)]
         attr: Option<String>,
         /// Package attribute set for a standalone target
-        #[arg(long, value_name = "ATTR", requires = "attr", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        #[arg(long, value_name = "ATTR", requires = "attr", value_parser = parse_name)]
         pkgs_attr: Option<String>,
         /// Package discovery mode (explicit starts with an empty include list)
         #[arg(long, value_enum)]
@@ -97,10 +99,10 @@ pub(super) enum Commands {
     )]
     Update {
         /// Target name from nfu.toml
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = parse_name)]
         target: Option<String>,
         /// Update only the named input (repeatable; omit to update all)
-        #[arg(long = "input", value_name = "NAME")]
+        #[arg(long = "input", value_name = "NAME", value_parser = parse_input)]
         inputs: Vec<String>,
         /// Reevaluate fallbacks without refreshing flake inputs
         #[arg(long, conflicts_with = "inputs")]
@@ -118,7 +120,7 @@ pub(super) enum Commands {
     )]
     Build {
         /// Target name from nfu.toml
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = parse_name)]
         target: Option<String>,
         /// Link the realized outputs from this path (relative to the checkout root)
         #[arg(long, value_name = "PATH")]
@@ -130,7 +132,7 @@ pub(super) enum Commands {
     /// Show lock-pair validation, overrides, and failure diagnostics
     Status {
         /// Target name from nfu.toml
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = parse_name)]
         target: Option<String>,
         /// Emit machine-readable JSON on stdout
         #[arg(long)]
@@ -156,7 +158,7 @@ pub(super) struct RollbackModeArgs {
     #[arg(long)]
     all: bool,
     /// Restore a single flake input (or 'all')
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", value_parser = parse_input)]
     input: Option<String>,
 }
 
@@ -173,4 +175,17 @@ impl RollbackModeArgs {
         }
     }
 }
-use std::path::PathBuf;
+
+fn parse_name(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("name cannot be blank".into());
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_input(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.starts_with('-') {
+        return Err("invalid input name: expected a non-blank name not starting with '-'".into());
+    }
+    Ok(value.to_owned())
+}

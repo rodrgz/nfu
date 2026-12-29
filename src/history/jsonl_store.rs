@@ -275,6 +275,7 @@ impl JsonlHistoryStore {
             });
         }
         if let Err(sync_err) = sync_fn(&state.file) {
+            *self.index.get_mut() = None;
             return Err(HistoryCommitError::Sync(FsError::new(
                 "fsync",
                 &state.path,
@@ -591,7 +592,10 @@ mod tests {
         let valid_line =
             serde_json::to_string(&record(PackageSource::Primary, "hello")).expect("serialize");
 
+        let mut unknown = record(PackageSource::Primary, "hello");
+        unknown.schema_version = 2;
         for (content, expected_line) in [
+            (serde_json::to_string(&unknown).unwrap(), "line 1"),
             (format!("{valid_line}\n{{not-json\n"), "line 2"),
             (
                 r#"{"schemaVersion":1,"target":"host"}"#.to_string(),
@@ -723,6 +727,7 @@ mod tests {
         );
 
         // Simulate fsync failure -> HistoryCommitError::Sync returned and record stays on disk.
+        drop(store.load_index().unwrap());
         let prep_sync = store.prepare_append().unwrap();
         let err_sync = store
             .commit_append_with(
@@ -733,6 +738,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err_sync, HistoryCommitError::Sync(_)));
+        assert!(store.index.borrow().is_none());
     }
 
     #[test]

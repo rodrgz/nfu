@@ -206,6 +206,18 @@ impl RawPackages {
     }
 }
 
+pub(super) fn parse_secondary(value: String) -> Result<Option<String>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.trim().is_empty() {
+        return Err(PolicyError::Invalid(
+            "inputs.secondary cannot contain only whitespace".into(),
+        ));
+    }
+    Ok(Some(value))
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -314,11 +326,7 @@ impl RepoConfig {
         }
         if let Some(secondary) = parsed.inputs.secondary {
             explicit.push("inputs.secondary");
-            inputs.secondary = if secondary.is_empty() {
-                None
-            } else {
-                Some(secondary)
-            };
+            inputs.secondary = parse_secondary(secondary)?;
         }
 
         let mut fallback = FallbackConfig::default();
@@ -334,10 +342,20 @@ impl RepoConfig {
         })?;
         let mut targets = BTreeMap::new();
         for (name, target) in raw_targets {
-            if name.is_empty() {
+            if name.trim().is_empty() {
                 return Err(PolicyError::Invalid(
                     "nfu.toml: target names cannot be empty".into(),
                 ));
+            }
+            if target.attr.trim().is_empty()
+                || target
+                    .pkgs_attr
+                    .as_ref()
+                    .is_some_and(|attr| attr.trim().is_empty())
+            {
+                return Err(PolicyError::Invalid(format!(
+                    "nfu.toml: targets.{name} attr and pkgs_attr must be non-blank when set"
+                )));
             }
             targets.insert(
                 name.clone(),

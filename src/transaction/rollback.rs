@@ -77,7 +77,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             changed_paths.push("flake.lock".to_string());
         }
         if outcome.nfu_written {
-            changed_paths.push(config.lock_file.clone());
+            changed_paths.push(config.lock_file);
         }
 
         if changed_paths.is_empty() {

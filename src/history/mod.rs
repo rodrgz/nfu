@@ -165,6 +165,7 @@ fn deserialize_blake3_digest<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ApprovedBuildRecord {
+    #[serde(deserialize_with = "deserialize_schema_version")]
     pub(crate) schema_version: u32,
     pub(crate) validated_at: String,
     pub(crate) target: String,
@@ -184,6 +185,18 @@ pub(crate) struct ApprovedBuildRecord {
 pub(crate) struct LastKnownGood {
     pub(crate) locked: LockedSource,
     pub(crate) approved_commit: Option<String>,
+}
+
+fn deserialize_schema_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    let version = <u32 as serde::Deserialize>::deserialize(deserializer)?;
+    if version != 1 {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported history schemaVersion {version}"
+        )));
+    }
+    Ok(version)
 }
 
 impl ApprovedBuildRecord {

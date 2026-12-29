@@ -1754,15 +1754,28 @@ fn cyclic_follows_in_flake_lock_fails_cleanly_without_worktree_leak() {
 #[test]
 fn preview_and_update_reject_flag_like_and_nonexistent_inputs() {
     let h = TestHarness::new("input-validation");
+    for arg in ["", "   "] {
+        let out = h.run_nfu(&[
+            "init",
+            "--force",
+            "--attr",
+            "packages.host",
+            "--target",
+            arg,
+        ]);
+        assert_eq!(out.status.code(), Some(2));
+    }
+    assert!(nix_calls(&h).is_empty());
     h.set_state("check-update-inputs", "1");
 
     for args in [
         vec!["update", "--dry-run", "--input=--version"],
         vec!["update", "--dry-run", "--input", ""],
         vec!["update", "--input=--help"],
+        vec!["update", "--input", "   "],
     ] {
         let out = h.run_nfu(&args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("invalid input name"),
             "{}",
