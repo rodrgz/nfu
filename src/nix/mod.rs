@@ -611,9 +611,24 @@ fn line_matches_network_error(line: &str) -> bool {
 
 fn has_nix_network_diagnostic(stderr: &str, stdout: &str, exit_zero: bool) -> bool {
     if exit_zero {
-        return stderr.lines().map(str::trim).any(|line| {
-            (starts_with_ascii_ci(line, "warning:") || starts_with_ascii_ci(line, "error:"))
+        let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
+        let is_head = |line: &str| {
+            starts_with_ascii_ci(line, "warning:") || starts_with_ascii_ci(line, "error:")
+        };
+        return lines.iter().enumerate().any(|(index, line)| {
+            // A message Nix retried is not a failure. The retry note ends the
+            // message, which can span lines up to the next warning or error.
+            is_head(line)
                 && line_matches_network_error(line)
+                && !std::iter::once(*line)
+                    .chain(
+                        lines
+                            .iter()
+                            .skip(index + 1)
+                            .copied()
+                            .take_while(|next| !is_head(next)),
+                    )
+                    .any(|part| part.contains("; retrying in "))
         });
     }
     let stderr_matches = stderr
@@ -926,6 +941,16 @@ mod tests {
                 Err(NixFailureKind::NetworkInconclusive),
                 "{stderr}"
             );
+        }
+    }
+
+    #[test]
+    fn ignores_downloads_that_real_nix_retried_and_recovered() {
+        for stderr in [
+            nix_output!("retry-recovered-single-line"),
+            nix_output!("retry-recovered-multi-line"),
+        ] {
+            assert_eq!(classify(0, stderr), Ok(()), "{stderr}");
         }
     }
 

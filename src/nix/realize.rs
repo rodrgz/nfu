@@ -16,11 +16,13 @@ pub(super) fn build_target(
     let output_link = path_arg(temporary_out_link)?;
     let (bin, args) = target_invocation(build_command, installable, output_link, verbose);
     let output = run_process(cwd, &bin, &args, verbose)?;
+    // The binary policy was checked before. Whether the pair builds is the
+    // exit status, whatever the caches complained about.
     check_command_output(
         || format_command(&bin, &args),
         &output,
         None,
-        NetworkCheckMode::AlsoWarnOnSuccess,
+        NetworkCheckMode::OnFailureOnly,
     )?;
     read_output_links(temporary_out_link)
 }

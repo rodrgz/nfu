@@ -1458,6 +1458,171 @@ PY
   echo "release_cache_requires_local_substitution_and_remote_closure ok"
 )
 
+retried_downloads_pass_and_failed_caches_abort() (
+  local root="$TMP_ROOT/flaky-cache"
+  local source="$root/primary" dir="$root/repo"
+  mkdir -p "$source" "$root/cache"
+  local settings="require-sigs = false
+experimental-features = nix-command flakes
+extra-substituters =
+download-attempts = 2
+narinfo-cache-positive-ttl = 0
+narinfo-cache-negative-ttl = 0"
+  export XDG_CACHE_HOME="$root/xdg-setup"
+  export NIX_CONFIG="$settings
+store = local?root=$root/store
+substituters ="
+
+  cat > "$source/default.nix" <<EOF
+{ localSystem ? { }, system ? (localSystem.system or "$SYSTEM"), config ? { }, overlays ? [ ] }:
+let
+  content = "$(basename "$TMP_ROOT")-flaky";
+  base = {
+    path = ./.;
+    stdenv.hostPlatform.system = system;
+    inherit config;
+    hello = builtins.derivation {
+      name = "hello-flaky";
+      inherit system;
+      builder = "builtin:fetchurl";
+      url = "file://\${builtins.toFile "hello-flaky-src" content}";
+      outputHashMode = "flat";
+      outputHashAlgo = "sha256";
+      outputHash = builtins.hashString "sha256" content;
+      executable = false;
+      unpack = false;
+    } // {
+      version = "1.0";
+    };
+    extend = overlay: import ./. { inherit system config; overlays = overlays ++ [ overlay ]; };
+  };
+in builtins.foldl' (acc: overlay: acc // (overlay acc acc)) base overlays
+EOF
+  local out
+  out="$(nix build --no-link --print-out-paths --file "$source/default.nix" --argstr system "$SYSTEM" hello)"
+  nix copy --to "file://$root/cache" "$out"
+  nix store delete "$out"
+
+  local server_pid=""
+  cleanup_flaky_server() {
+    if [ -n "$server_pid" ]; then
+      kill "$server_pid" 2>/dev/null || true
+      wait "$server_pid" 2>/dev/null || true
+    fi
+  }
+  trap cleanup_flaky_server EXIT
+
+  # Every other request for a path gets a 503, and every request does once
+  # the "down" file exists.
+  python3 - "$root" <<'PY' &
+import collections, functools, http.server, os, sys
+
+root = sys.argv[1]
+seen = collections.Counter()
+
+class Flaky(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        seen[self.path] += 1
+        if os.path.exists(os.path.join(root, "down")) or seen[self.path] % 2 == 1:
+            with open(os.path.join(root, "http.log"), "a", encoding="utf-8") as log:
+                log.write(f"503 {self.path}\n")
+            self.send_error(503)
+            return
+        super().do_GET()
+
+    def log_message(self, *args):
+        pass
+
+handler = functools.partial(Flaky, directory=os.path.join(root, "cache"))
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+with open(os.path.join(root, "port.tmp"), "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+os.rename(os.path.join(root, "port.tmp"), os.path.join(root, "port"))
+server.serve_forever()
+PY
+  server_pid=$!
+  local waited=0
+  while [ ! -s "$root/port" ]; do
+    sleep 0.05
+    waited=$((waited + 1))
+    if [ "$waited" -ge 100 ]; then
+      echo "flaky cache server failed to start" >&2
+      return 1
+    fi
+  done
+  settings="$settings
+substituters = http://127.0.0.1:$(cat "$root/port")"
+
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs = { url = "path:$source"; flake = false; };
+  outputs = { nixpkgs, ... }:
+    let pkgs = import nixpkgs { localSystem.system = "$SYSTEM"; };
+    in {
+      nixosConfigurations.host = {
+        inherit pkgs;
+        config.system.build.toplevel = pkgs.hello;
+      };
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+
+[targets.host]
+type = "nixos"
+attr = "nixosConfigurations.host"
+checks = false
+
+[fallback]
+enable = true
+order = ["primary"]
+
+[packages]
+mode = "explicit"
+include = ["hello"]
+EOF
+  printf '{\n  "overrides": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
+  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  (cd "$dir" && nix flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: flaky cache fixture"
+
+  # A download that Nix retried and recovered is not a failure.
+  export NIX_CONFIG="$settings
+store = local?root=$root/store"
+  (cd "$dir" && XDG_CACHE_HOME="$root/xdg-update" "$NFU_BIN" update) >/dev/null
+  (cd "$dir" && XDG_CACHE_HOME="$root/xdg-build" "$NFU_BIN" build --json) >/dev/null
+  grep -q '^503 /.*narinfo' "$root/http.log"
+  grep -q '^503 /nar/' "$root/http.log"
+  test -s "$dir/.git/nfu/history.jsonl"
+
+  # A cache that never answers leaves Nix exiting 0, and nfu must stop.
+  touch "$root/down"
+  export NIX_CONFIG="$settings
+store = local?root=$root/store-down"
+  cp "$dir/flake.lock" "$root/flake.lock.before"
+  cp "$dir/nfu.lock" "$root/nfu.lock.before"
+  local rc=0
+  (cd "$dir" && XDG_CACHE_HOME="$root/xdg-down" "$NFU_BIN" update --locked) >"$root/down.out" 2>&1 || rc=$?
+  if [ "$rc" -ne 1 ] ||
+    ! grep -q '^Classification: NetworkInconclusive' "$dir/.git/nfu/last-failure.log" ||
+    ! grep -q '^Exit code: Some(0)' "$dir/.git/nfu/last-failure.log"; then
+    echo "expected an inconclusive cache after exit 0, got exit $rc" >&2
+    cat "$root/down.out" "$dir/.git/nfu/last-failure.log" >&2
+    return 1
+  fi
+  cmp "$dir/flake.lock" "$root/flake.lock.before"
+  cmp "$dir/nfu.lock" "$root/nfu.lock.before"
+
+  echo "retried_downloads_pass_and_failed_caches_abort ok"
+)
+
 run_case() {
   local name="$1"
   case "$name" in
@@ -1491,6 +1656,9 @@ run_case() {
     auto_discovery_requires_package_coverage)
       auto_discovery_requires_package_coverage
       ;;
+    retried_downloads_pass_and_failed_caches_abort)
+      retried_downloads_pass_and_failed_caches_abort
+      ;;
     path_last_known_good)
       auto_discovery_preserves_broken_primary_package_override last_known_good
       ;;
@@ -1521,4 +1689,5 @@ else
   run_case auto_discovery_requires_package_coverage
   run_case release_cache_requires_local_substitution_and_remote_closure
   run_case path_last_known_good
+  run_case retried_downloads_pass_and_failed_caches_abort
 fi

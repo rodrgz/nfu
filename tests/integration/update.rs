@@ -3,8 +3,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use super::harness::{
-    TestHarness, archive_fixture, failure, history_path, json_success, make_flake_lock, nix_calls,
-    removal_reason, rewrite_config, success, verify_concurrent_base_changes, write_stable_override,
+    TestHarness, archive_fixture, failure, history_path, history_records, json_success,
+    make_flake_lock, nix_calls, removal_reason, rewrite_config, success,
+    verify_concurrent_base_changes, write_stable_override,
 };
 
 #[test]
@@ -281,6 +282,27 @@ fn machine_failures_abort_instead_of_choosing_a_fallback() {
         assert!(stderr.contains(expected), "{stderr}");
         assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks, "{script}");
     }
+}
+
+#[test]
+fn recovered_downloads_do_not_stop_update_or_build() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/nix-output/retry-recovered-multi-line.stderr"
+    );
+    let h = TestHarness::new("recovered-download");
+    h.set_next_flake_lock("rev-R", "sha256-hash-R=", "other-R");
+    // Only the warning: the fake nix prints its own build plan.
+    h.set_state(
+        "primary-dry-run",
+        &format!("sed '/will be built:$/,$d' '{fixture}' >&2\n"),
+    );
+
+    success(h.run_nfu(&["update"]));
+    success(h.run_nfu(&["build"]));
+
+    assert!(h.read_flake_lock().contains("rev-R"));
+    assert_eq!(history_records(&h).len(), 1);
 }
 
 #[test]

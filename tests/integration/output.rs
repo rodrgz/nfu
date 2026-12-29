@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, json_success, nix_calls, rewrite_config,
-    success, target_realizations,
+    FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, history_records, json_success, nix_calls,
+    rewrite_config, success, target_realizations,
 };
 
 #[test]
@@ -423,16 +423,17 @@ fn output_drain_preserves_tail_and_leaves_a_live_build_unlimited() {
 #[test]
 fn verbose_build_classifies_warnings_and_errors_identically_on_pipe_and_pty() {
     for (label, script, expected_class, expected_snippet) in [
+        // A target build that exits 0 succeeded, whatever it warned about.
         (
             "warning-exit-0",
-            "echo 'warning: unable to download from simulated cache' >&2\nexit 0\n",
-            "Classification: NetworkInconclusive",
+            "echo 'warning: unable to download from simulated cache' >&2\nexec nix build \"$@\"\n",
+            None,
             "warning: unable to download from simulated cache",
         ),
         (
             "error-exit-1",
             "echo 'error: builder failed' >&2\nexit 1\n",
-            "Classification: EvalOrBuildFailure",
+            Some("Classification: EvalOrBuildFailure"),
             "error: builder failed",
         ),
     ] {
@@ -459,28 +460,32 @@ fn verbose_build_classifies_warnings_and_errors_identically_on_pipe_and_pty() {
             "chore: configure custom build command and active override",
         ]);
 
+        let exit_code = i32::from(expected_class.is_some());
+        let log_path = h.repo_dir.join(".git/nfu/last-failure.log");
+        let check_outcome = |mode: &str| {
+            assert_eq!(h.read_nfu_lock(), locked_override, "{mode} {label} lock");
+            if let Some(class) = expected_class {
+                let log = fs::read_to_string(&log_path).unwrap();
+                assert!(log.contains(class), "{mode} {label}: {log}");
+                assert!(log.contains(expected_snippet), "{mode} {label}: {log}");
+                fs::remove_file(&log_path).unwrap();
+            } else {
+                assert!(!log_path.exists(), "{mode} {label}");
+            }
+        };
+
         // 1. Pipe execution
         let pipe_out = h.run_nfu(&["build", "-v"]);
-        assert_eq!(pipe_out.status.code(), Some(1), "pipe {label}");
-        assert_eq!(h.read_nfu_lock(), locked_override, "pipe {label} lock");
-        let pipe_log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
-        assert!(
-            pipe_log.contains(expected_class),
-            "pipe {label}: {pipe_log}"
-        );
-        assert!(
-            pipe_log.contains(expected_snippet),
-            "pipe {label}: {pipe_log}"
-        );
+        assert_eq!(pipe_out.status.code(), Some(exit_code), "pipe {label}");
+        check_outcome("pipe");
 
         // 2. Interactive PTY execution (`stderr.is_terminal() == true`)
-        fs::remove_file(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
         let (pty_status, pty_bytes) = run_in_pty(h.nfu_command(&["build", "-v"]));
-        assert_eq!(pty_status.code(), Some(1), "pty {label}");
-        assert_eq!(h.read_nfu_lock(), locked_override, "pty {label} lock");
-        let pty_log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
-        assert!(pty_log.contains(expected_class), "pty {label}: {pty_log}");
-        assert!(pty_log.contains(expected_snippet), "pty {label}: {pty_log}");
+        assert_eq!(pty_status.code(), Some(exit_code), "pty {label}");
+        check_outcome("pty");
+        if expected_class.is_none() {
+            assert_eq!(history_records(&h).len(), 2, "one receipt per build");
+        }
         let pty_text = String::from_utf8_lossy(&pty_bytes);
         assert!(
             pty_text.contains(expected_snippet),

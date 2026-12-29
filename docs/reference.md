@@ -126,7 +126,8 @@ local build. Preparation defers those builds to `nfu build`.
 inputs and verifies that the target uses the selected overrides. It enforces
 binary-only selections again and builds explicitly managed packages even
 if the target doesn't depend on them. It then runs `nix flake check` unless
-`checks = false` and builds the target.
+`checks = false` and builds the target. The exit status of that build decides
+whether it succeeded, whatever it warned about on the way.
 
 A build uses the exact pair on disk. It never refreshes inputs, searches the
 release archive, or selects a different fallback. If it fails, the locks stay
@@ -332,6 +333,9 @@ about the package stops preparation instead: a command that can't start or is
 killed by a signal, or a failed dry run on `primary` for a package that Nix
 evaluates, as happens when the daemon is unreachable or the disk is full. Fix
 the machine and run the command again.
+
+A network or cache error that Nix reports also stops preparation, even if Nix
+exits successfully. A download that Nix retried and recovered doesn't count.
 
 | Step | What `nfu` tries |
 | --- | --- |
