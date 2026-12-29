@@ -530,8 +530,10 @@ PY
 }
 
 build_verifies_input_override_provenance() {
+  # Not a Git repository: a path: input hashes .git too, and Git tools can write
+  # there long after a commit.
   local stable_src="$TMP_ROOT/stable-src"
-  init_git_repo "$stable_src"
+  mkdir -p "$stable_src"
   cat > "$stable_src/default.nix" <<EOF
 { localSystem ? { }, system ? (localSystem.system or "$SYSTEM"), config ? {} }:
 let
@@ -554,9 +556,6 @@ in {
   };
 }
 EOF
-  git -C "$stable_src" add default.nix
-  git -C "$stable_src" commit -q -m "chore: fake stable nixpkgs"
-
   local dir="$TMP_ROOT/input-provenance"
   init_git_repo "$dir"
   cat > "$dir/flake.nix" <<EOF
@@ -680,8 +679,10 @@ PY
 
 auto_discovery_preserves_broken_primary_package_override() {
   local fallback="$1"
+  # Sources used as path: inputs are plain directories: their hash covers .git,
+  # where Git tools can write long after a commit.
   local stable_src="$TMP_ROOT/$fallback-auto-broken-stable"
-  init_git_repo "$stable_src"
+  mkdir -p "$stable_src"
   cat > "$stable_src/default.nix" <<'EOF'
 { localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
 let
@@ -715,11 +716,8 @@ let
 in
 builtins.foldl' (acc: ov: acc // (ov acc acc)) base overlays
 EOF
-  git -C "$stable_src" add default.nix
-  git -C "$stable_src" commit -q -m "chore: stable channel for broken auto discovery"
-
   local primary_src="$TMP_ROOT/$fallback-auto-broken-primary"
-  init_git_repo "$primary_src"
+  mkdir -p "$primary_src"
   cat > "$primary_src/default.nix" <<'EOF'
 { localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
 let
@@ -753,12 +751,13 @@ let
 in
 builtins.foldl' (acc: ov: acc // (ov acc acc)) base overlays
 EOF
-  git -C "$primary_src" add default.nix
-  git -C "$primary_src" commit -q -m "chore: healthy primary nixpkgs"
-
-  local primary_url="git+file://$primary_src"
-  if [ "$fallback" = last_known_good ]; then
-    primary_url="path:$primary_src"
+  local primary_url="path:$primary_src"
+  if [ "$fallback" != last_known_good ]; then
+    primary_url="git+file://$primary_src"
+    git -C "$primary_src" init -q -b main
+    git -C "$primary_src" add default.nix
+    git -C "$primary_src" -c user.name="Test User" -c user.email="test@example.com" \
+      commit -q -m "chore: healthy primary nixpkgs"
   fi
 
   local dir="$TMP_ROOT/$fallback-auto-broken-repo"
@@ -853,7 +852,7 @@ EOF
     (cd "$dir" && "$NFU_BIN" build --json) >/dev/null
     # Keep the approved path immutable while refreshing to a different tree.
     primary_src="$TMP_ROOT/broken-replacement"
-    init_git_repo "$primary_src"
+    mkdir -p "$primary_src"
     sed -i.bak "s|path:$TMP_ROOT/$fallback-auto-broken-primary|path:$primary_src|" "$dir/flake.nix"
   fi
 
@@ -880,8 +879,11 @@ let
 in
 builtins.foldl' (acc: ov: acc // (ov acc acc)) base overlays
 EOF
-  git -C "$primary_src" add default.nix
-  git -C "$primary_src" commit -q -m "chore: break hello on primary"
+  if [ "$fallback" != last_known_good ]; then
+    git -C "$primary_src" add default.nix
+    git -C "$primary_src" -c user.name="Test User" -c user.email="test@example.com" \
+      commit -q -m "chore: break hello on primary"
+  fi
 
   # Pre-realize the synthetic stable derivation so build validation can succeed offline.
   local stable_drv_out
