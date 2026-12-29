@@ -138,6 +138,7 @@ pub(crate) fn run_command_with_mode(
         })?,
         owns_pid: true,
     };
+    signal::set_active_group(child.child.id());
     let cancel = CancelReaders(Arc::new(AtomicBool::new(false)));
     let tee = mode == OutputMode::Tee;
     let stdout_reader = spawn_reader(
@@ -395,6 +396,7 @@ impl SupervisedChild {
 
     fn reap(mut self) -> io::Result<ExitStatus> {
         self.owns_pid = false;
+        signal::clear_active_group();
         self.child.wait()
     }
 }
@@ -402,6 +404,7 @@ impl SupervisedChild {
 impl Drop for SupervisedChild {
     fn drop(&mut self) {
         if !self.owns_pid || self.exited().is_err() {
+            signal::clear_active_group();
             return;
         }
         if let Ok(pid) = libc::pid_t::try_from(self.child.id())
@@ -413,6 +416,7 @@ impl Drop for SupervisedChild {
                 let _ = libc::kill(-pid, libc::SIGKILL);
             }
         }
+        signal::clear_active_group();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

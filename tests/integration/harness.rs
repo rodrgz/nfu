@@ -193,6 +193,14 @@ case "$sub" in
           fi
           read -r answer < /dev/tty
         fi
+        if [ -f "$STATE_DIR/block-update-tree" ]; then
+          # Block with a descendant, to see that the whole group is killed.
+          printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
+          sleep 60 &
+          printf '%s\n' "$!" > "$STATE_DIR/descendant.tmp"
+          mv "$STATE_DIR/descendant.tmp" "$STATE_DIR/descendant"
+          wait
+        fi
         if [ "$(read_flag block-update)" = "1" ]; then
           printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
           exec sleep 60
@@ -244,6 +252,10 @@ case "$sub" in
     ;;
   eval)
     all_args="$*"
+    if echo "$all_args" | grep -q 'inputs\.self\.submodules'; then
+      if grep -q 'self\.submodules = true' flake.nix; then echo true; else echo false; fi
+      exit 0
+    fi
     if echo "$all_args" | grep -q '\.passthru\.nfuInput'; then
       if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
       lock_file="nfu.lock"

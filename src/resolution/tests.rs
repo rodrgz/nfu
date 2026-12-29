@@ -44,6 +44,10 @@ impl FlakeInspectorPort for TestNix {
         Ok(Vec::new())
     }
 
+    fn flake_uses_submodules(&self, _: &Path) -> Result<bool, NixFailure> {
+        unreachable!("resolution never reads flake.nix")
+    }
+
     fn flake_update(&self, _: &Path, _: &[String]) -> Result<(), NixFailure> {
         Ok(())
     }
@@ -1865,6 +1869,10 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
         fn flake_attr_names(&self, _: &Path, _: &str) -> Result<Vec<String>, NixFailure> {
             Ok(Vec::new())
         }
+        fn flake_uses_submodules(&self, _: &Path) -> Result<bool, NixFailure> {
+            unreachable!("resolution never reads flake.nix")
+        }
+
         fn flake_update(&self, _: &Path, _: &[String]) -> Result<(), NixFailure> {
             Ok(())
         }

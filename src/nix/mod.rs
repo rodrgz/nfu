@@ -261,6 +261,29 @@ impl FlakeInspectorPort for NixCliAdapter {
         Ok(())
     }
 
+    fn flake_uses_submodules(&self, cwd: &Path) -> Result<bool, NixFailure> {
+        // Read the file itself: evaluating the flake would already fail in a
+        // worktree without the submodules.
+        let args = [
+            "eval",
+            "--json",
+            "--file",
+            "./flake.nix",
+            "--apply",
+            "flake: flake.inputs.self.submodules or false",
+        ];
+        let output = run_process(cwd, "nix", &args, false)?;
+        let (stdout, _) = check_command_output(
+            || format_command("nix", &args),
+            &output,
+            None,
+            NetworkCheckMode::OnFailureOnly,
+        )?;
+        serde_json::from_str(&stdout).map_err(|error| {
+            parse_failure(&format_command("nix", &args), stdout, error.to_string())
+        })
+    }
+
     fn settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure> {
         Self::settings_fingerprint_with_options(cwd, false)
     }

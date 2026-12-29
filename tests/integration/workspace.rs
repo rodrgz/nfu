@@ -1,17 +1,39 @@
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::harness::{
     TestHarness, failure, json_success, reject_non_regular_files, rewrite_config, success,
 };
+#[cfg(target_os = "linux")]
+use super::output::{process_is_running, wait_until};
+
+/// Waits until the fake nix blocks, and returns the worktree it runs in.
+fn blocked_worktree(h: &TestHarness, child: &mut Child) -> PathBuf {
+    let marker = h.state_dir.join("active-worktree");
+    let start = Instant::now();
+    loop {
+        if let Ok(path) = fs::read_to_string(&marker)
+            && !path.trim().is_empty()
+        {
+            return PathBuf::from(path.trim());
+        }
+        if start.elapsed() > Duration::from_secs(10) || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("isolated worktree was not created");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 
 #[test]
-fn sigint_and_sigterm_cleanup_the_isolated_worktree() {
-    for signal in ["-INT", "-TERM"] {
+fn signals_cleanup_the_isolated_worktree() {
+    for signal in ["-INT", "-TERM", "-HUP"] {
         let h = TestHarness::new("interrupt");
         h.set_state("block-update", "1");
         let mut child = h
@@ -20,24 +42,7 @@ fn sigint_and_sigterm_cleanup_the_isolated_worktree() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let marker = h.state_dir.join("active-worktree");
-        let start = Instant::now();
-        let worktree = loop {
-            if let Ok(path) = fs::read_to_string(&marker)
-                && !path.trim().is_empty()
-            {
-                break PathBuf::from(path.trim());
-            }
-            if start.elapsed() > Duration::from_secs(10) || child.try_wait().unwrap().is_some() {
-                let _ = child.kill();
-                let output = child.wait_with_output().unwrap();
-                panic!(
-                    "isolated worktree was not created: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
+        let worktree = blocked_worktree(&h, &mut child);
         assert!(
             Command::new("kill")
                 .args([signal, &child.id().to_string()])
@@ -68,6 +73,235 @@ fn sigint_and_sigterm_cleanup_the_isolated_worktree() {
                 .contains("nfu-worktree-")
         );
     }
+}
+
+#[test]
+fn a_hangup_ignored_at_startup_stays_ignored() {
+    let h = TestHarness::new("nohup");
+    h.set_state("pause-update", "1");
+    let mut command = h.nfu_command(&["update", "--dry-run", "--json"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // As `nohup` does.
+    // SAFETY: signal is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    blocked_worktree(&h, &mut child);
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Give a handler, if one were installed, time to unwind the run.
+    thread::sleep(Duration::from_millis(200));
+    h.set_state("resume-update", "1");
+    success(child.wait_with_output().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_signal_kills_the_running_command_and_the_next_run_cleans_up() {
+    let h = TestHarness::new("second-signal");
+    h.set_state("block-update-tree", "1");
+    let mut child = h
+        .nfu_command(&["update", "--dry-run", "--json"])
+        .env("TMPDIR", &h.root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let worktree = blocked_worktree(&h, &mut child);
+    let marker = h.state_dir.join("descendant");
+    wait_until("the command's descendant", || marker.is_file());
+    let descendant: u32 = fs::read_to_string(marker).unwrap().trim().parse().unwrap();
+
+    // Leave both signals pending on the main thread while nfu is stopped, so
+    // that it gets them together. It takes SIGHUP, the lower number, last.
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    let mut status = 0;
+    // SAFETY: the calls target only our own child, and status is writable.
+    unsafe {
+        assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+        assert_eq!(libc::waitpid(pid, &raw mut status, libc::WUNTRACED), pid);
+        for signal in [libc::SIGHUP, libc::SIGTERM] {
+            assert_eq!(libc::syscall(libc::SYS_tgkill, pid, pid, signal), 0);
+        }
+        assert_eq!(libc::kill(pid, libc::SIGCONT), 0);
+    }
+    let exit = child.wait().unwrap();
+    let start = Instant::now();
+    while process_is_running(descendant) && start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let survived = process_is_running(descendant);
+    if survived {
+        let _ = Command::new("kill")
+            .args(["-KILL", &descendant.to_string()])
+            .status();
+    }
+    assert!(!survived, "the running command outlived nfu");
+    assert_eq!(exit.code(), Some(129));
+
+    // The second signal skipped cleanup.
+    assert!(worktree.is_dir(), "{}", worktree.display());
+    h.clear_state("block-update-tree");
+    success(
+        h.nfu_command(&["update"])
+            .env("TMPDIR", &h.root)
+            .output()
+            .unwrap(),
+    );
+    assert!(!worktree.parent().unwrap().exists());
+    assert!(
+        !h.git(&["worktree", "list", "--porcelain"])
+            .contains("nfu-worktree-")
+    );
+}
+
+#[test]
+fn only_abandoned_nfu_worktrees_are_removed() {
+    let h = TestHarness::new("abandoned");
+    let add = |name: &str| {
+        let path = h.root.join(name);
+        h.git(&["worktree", "add", "--detach", path.to_str().unwrap()]);
+        path
+    };
+    let deleted = add("nfu-worktree-deleted/wt");
+    let locked = add("nfu-worktree-locked/wt");
+    h.git(&["worktree", "lock", locked.to_str().unwrap()]);
+    fs::remove_dir_all(deleted.parent().unwrap()).unwrap();
+    let kept = [
+        add("mine"),
+        add("nfu-worktree-other/checkout"),
+        add("elsewhere/wt"),
+    ];
+    let missing = add("unplugged");
+    fs::remove_dir_all(&missing).unwrap();
+
+    success(h.run_nfu(&["update"]));
+
+    let list = h.git(&["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("nfu-worktree-deleted"), "{list}");
+    assert!(!list.contains("nfu-worktree-locked"), "{list}");
+    assert!(!locked.parent().unwrap().exists());
+    for path in kept {
+        assert!(path.is_dir(), "{}", path.display());
+        assert!(list.contains(path.to_str().unwrap()), "{list}");
+    }
+    // No global prune: the user's own missing worktree stays registered.
+    assert!(list.contains("unplugged"), "{list}");
+}
+
+#[test]
+fn git_hooks_do_not_run_in_the_temporary_worktree() {
+    let h = TestHarness::new("hooks");
+    let hooks = h.repo_dir.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    let marker = h.state_dir.join("hook-ran");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    success(h.run_nfu(&["update"]));
+
+    assert!(!marker.exists());
+}
+
+/// Commits a `secret` submodule to the harness repository.
+fn add_submodule(h: &TestHarness) -> PathBuf {
+    let origin = h.root.join("secret-origin");
+    fs::create_dir(&origin).unwrap();
+    fs::write(origin.join("value.nix"), "1\n").unwrap();
+    let origin_path = origin.to_str().unwrap();
+    h.git(&["-C", origin_path, "init", "-b", "main"]);
+    h.git(&["-C", origin_path, "add", "value.nix"]);
+    h.git(&[
+        "-C",
+        origin_path,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-m",
+        "secret",
+    ]);
+    h.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        origin_path,
+        "secret",
+    ]);
+    h.git(&["commit", "-am", "test: add a submodule"]);
+    h.repo_dir.join("secret")
+}
+
+#[test]
+fn changed_submodules_are_skipped_when_the_flake_ignores_them() {
+    for change in ["edited", "committed", "deleted", "removed"] {
+        let h = TestHarness::new(&format!("submodule-{change}"));
+        let secret = add_submodule(&h);
+        match change {
+            "edited" => fs::write(secret.join("value.nix"), "2\n").unwrap(),
+            "committed" => {
+                h.git(&[
+                    "-C",
+                    "secret",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "advance",
+                ]);
+                h.git(&["add", "secret"]);
+            }
+            "deleted" => fs::remove_dir_all(&secret).unwrap(),
+            "removed" => {
+                h.git(&["rm", "-f", "secret"]);
+            }
+            _ => unreachable!(),
+        }
+        let out = h.run_nfu(&["update"]);
+        assert!(
+            out.status.success(),
+            "{change}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_flake_that_reads_submodules_is_refused() {
+    let h = TestHarness::new("submodule-refused");
+    add_submodule(&h);
+    fs::write(
+        h.repo_dir.join("flake.nix"),
+        "{ inputs.self.submodules = true; outputs = _: {}; }\n",
+    )
+    .unwrap();
+    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+
+    let stderr = failure(h.run_nfu(&["update"]), 1);
+
+    assert!(stderr.contains("inputs.self.submodules"), "{stderr}");
+    assert!(stderr.contains("does not support"), "{stderr}");
+    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
 }
 
 #[test]

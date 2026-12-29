@@ -346,6 +346,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
         let dirty_files = self.repo.dirty_tracked_files()?;
         self.repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
+        self.refuse_submodule_flake(wt.path())?;
         workspace::check_worktree_file_paths(&wt, lock_file)?;
         for (relative, content) in [("flake.lock", &locks.flake), (lock_file, &locks.nfu)] {
             let path = wt.path().join(relative);
@@ -362,6 +363,27 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             }
         }
         Ok(wt)
+    }
+
+    /// Temporary worktrees do not check out submodules, so a flake that reads
+    /// them would be evaluated against empty directories.
+    fn refuse_submodule_flake(&self, worktree: &Path) -> Result<()> {
+        if !self.repo.has_submodules()? {
+            return Ok(());
+        }
+        match self.nix.flake_uses_submodules(worktree) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(TransactionError::Failure(
+                "flake.nix sets inputs.self.submodules = true, which nfu does not support: its temporary worktree does not check out submodules".to_owned(),
+            )),
+            Err(error) if error.kind == NixFailureKind::Interrupted => {
+                Err(TransactionError::Interrupted)
+            }
+            Err(error) => Err(TransactionError::Failure(format!(
+                "cannot read inputs.self.submodules from flake.nix: {}",
+                error.summary
+            ))),
+        }
     }
 
     fn load_config(&self) -> Result<RepoConfig> {

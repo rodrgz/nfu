@@ -41,6 +41,7 @@ impl WorktreeGuard {
         repository_root: &Path,
         changes: &[TrackedFileChange],
     ) -> Result<(), GitError> {
+        let submodules = super::gitlinks(repository_root)?;
         for change in changes {
             match change {
                 TrackedFileChange::RemoveFromIndex(relative) => {
@@ -49,7 +50,15 @@ impl WorktreeGuard {
                         GitError::Message("expected a relative tracked path".into())
                     })?;
                     fs_atomic::check_directory_path(&self.path, parent)?;
-                    match fs::remove_file(&destination) {
+                    // A removed submodule leaves its empty directory behind.
+                    let removed = if fs::symlink_metadata(&destination)
+                        .is_ok_and(|metadata| metadata.is_dir())
+                    {
+                        fs::remove_dir(&destination)
+                    } else {
+                        fs::remove_file(&destination)
+                    };
+                    match removed {
                         Ok(()) => (),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                         Err(e) => {
@@ -74,6 +83,11 @@ impl WorktreeGuard {
                     )?;
                 }
                 TrackedFileChange::MirrorFromWorktree(relative) => {
+                    // Nix leaves submodules out of the source unless the flake
+                    // asks for them, and nfu refuses such flakes.
+                    if submodules.contains(relative) {
+                        continue;
+                    }
                     let source = repository_root.join(relative);
                     let destination = self.path.join(relative);
                     let parent = relative.parent().ok_or_else(|| {
@@ -310,6 +324,37 @@ fn hash_git_object(cwd: &Path, path: &OsStr, no_filters: bool) -> Result<Vec<u8>
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
         remove(&self.repo_root, &self.path);
+    }
+}
+
+/// Removes the worktrees that earlier runs left registered, for example after
+/// `SIGKILL`. Only call while holding the run lock, when no run can own one.
+pub(super) fn remove_abandoned(repo_root: &Path) {
+    // Best effort: a failure here must not stop the run.
+    let Ok(list) = super::run_git_checked(repo_root, &["worktree", "list", "--porcelain", "-z"])
+    else {
+        return;
+    };
+    for path in list
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+    {
+        let worktree = Path::new(path);
+        let Some(parent) = worktree.parent() else {
+            continue;
+        };
+        let temporary = parent
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("nfu-worktree-"));
+        if !temporary || worktree.file_name() != Some(OsStr::new("wt")) {
+            continue;
+        }
+        // Forced twice: a run killed during `worktree add` leaves a lock.
+        let args = ["worktree", "remove", "--force", "--force", path];
+        if super::run_git_checked(repo_root, &args).is_ok() {
+            let _ = fs::remove_dir_all(parent);
+        }
     }
 }
 

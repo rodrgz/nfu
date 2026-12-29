@@ -103,6 +103,7 @@ pub(crate) trait GitWorkspacePort {
     fn acquire_run_lock(&self) -> Result<Self::RunLock>;
     fn head_sha(&self) -> Result<String>;
     fn has_commits(&self) -> Result<bool>;
+    fn has_submodules(&self) -> Result<bool>;
     fn is_file_dirty(&self, path: &str) -> Result<bool>;
     fn dirty_tracked_files(&self) -> Result<Vec<TrackedFileChange>>;
     fn capture_snapshot(&self, lock_file: &str) -> Result<Self::Snapshot>;

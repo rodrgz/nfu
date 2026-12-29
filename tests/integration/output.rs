@@ -227,7 +227,7 @@ fn pty_configuration_failure_closes_both_descriptors() {
     }
 }
 
-fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
+pub(super) fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ready() {
         assert!(
@@ -239,7 +239,7 @@ fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
 }
 
 #[cfg(target_os = "linux")]
-fn process_is_running(pid: u32) -> bool {
+pub(super) fn process_is_running(pid: u32) -> bool {
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => !matches!(stat.rsplit_once(") ").unwrap().1.as_bytes()[0], b'Z' | b'X'),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -248,7 +248,7 @@ fn process_is_running(pid: u32) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process_is_running(pid: u32) -> bool {
+pub(super) fn process_is_running(pid: u32) -> bool {
     let result = Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()

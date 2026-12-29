@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -317,8 +317,16 @@ impl GitWorkspacePort for GitCliAdapter {
             .map_err(|error| FsError::new("create temporary worktree directory", ".", error))?;
         let worktree_path = temporary.path().join("wt");
         let path_string = worktree_path.to_string_lossy();
-        let result =
-            self.run_git_checked(&["worktree", "add", "--detach", &path_string, commit_ref]);
+        // The user's hooks are for their checkout, not for this throwaway copy.
+        let result = self.run_git_checked(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            &path_string,
+            commit_ref,
+        ]);
         if let Err(error) = result {
             worktree::remove(&self.root, &worktree_path);
             return Err(error);
@@ -331,7 +339,14 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 
     fn acquire_run_lock(&self) -> Result<RunLock, GitError> {
-        Ok(RunLock::acquire(&self.git_common_dir)?)
+        let lock = RunLock::acquire(&self.git_common_dir)?;
+        // Every run that owns a worktree holds this lock.
+        worktree::remove_abandoned(&self.root);
+        Ok(lock)
+    }
+
+    fn has_submodules(&self) -> Result<bool, GitError> {
+        Ok(!gitlinks(&self.root)?.is_empty())
     }
 
     fn capture_snapshot(&self, lock_file: &str) -> Result<BaseSnapshot, GitError> {
@@ -421,6 +436,24 @@ fn parse_name_status_z(stdout: &[u8]) -> Result<Vec<(Vec<u8>, PathBuf)>, GitErro
         ));
     }
     Ok(entries)
+}
+
+/// Paths that the index records as submodules.
+fn gitlinks(repository: &Path) -> Result<HashSet<PathBuf>, GitError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let args = ["ls-files", "-z", "--stage"];
+    let output = run_git(repository, &args)?;
+    if !output.status.success() {
+        return Err(command_failed(&args, &output));
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| record.starts_with(b"160000 "))
+        .filter_map(|record| record.split(|byte| *byte == b'\t').nth(1))
+        .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+        .collect())
 }
 
 pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<CommandOutput, GitError> {

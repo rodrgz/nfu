@@ -556,6 +556,16 @@ tracked edits and staged files, including new files added with `git add`.
 Stage any new source files your flake needs. The CLI leaves your index and
 branch untouched. It never commits changes or activates a system.
 
+Git hooks don't run in a temporary worktree, and submodules aren't checked out
+there. Nix leaves submodules out of a flake's source by default, so `nfu`
+works with such repositories and skips uncommitted submodule changes. It
+refuses a flake that sets `inputs.self.submodules = true`.
+
+Ctrl-C, `SIGTERM`, and `SIGHUP` stop the running command and remove the
+temporary worktree. `SIGHUP` stays ignored if it already is, as under `nohup`.
+A second signal kills the running command and exits at once with status 129,
+130, or 143. The next run removes any worktree left behind in this repository.
+
 Before writing, `nfu` rechecks `HEAD` and both locks for concurrent edits.
 It writes each file separately. If the second write fails, it tries to
 restore the first file and reports any recovery failure. Check both files

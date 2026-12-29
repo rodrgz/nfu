@@ -102,6 +102,8 @@ pub(crate) trait FlakeInspectorPort {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure>;
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure>;
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure>;
+    /// Whether `flake.nix` sets `inputs.self.submodules`.
+    fn flake_uses_submodules(&self, cwd: &Path) -> Result<bool, NixFailure>;
     fn settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure>;
     fn update_settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure>;
     fn check_locked_inputs(&self, cwd: &Path) -> Result<(), NixFailure>;

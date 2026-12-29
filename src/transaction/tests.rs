@@ -202,6 +202,10 @@ impl GitWorkspacePort for MemoryWorkspace {
         Ok(true)
     }
 
+    fn has_submodules(&self) -> GitResult<bool> {
+        Ok(false)
+    }
+
     fn dirty_tracked_files(&self) -> GitResult<Vec<TrackedFileChange>> {
         Ok(self
             .dirty_files
@@ -459,6 +463,10 @@ impl FlakeInspectorPort for MockNix<'_> {
 
     fn flake_attr_names(&self, _: &Path, _: &str) -> NixResult<Vec<String>> {
         Ok(Vec::new())
+    }
+
+    fn flake_uses_submodules(&self, _: &Path) -> NixResult<bool> {
+        Ok(false)
     }
 
     fn flake_update(&self, cwd: &Path, _: &[String]) -> NixResult<()> {
