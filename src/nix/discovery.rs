@@ -10,6 +10,12 @@ use crate::resolution::{NixFailure, NixFailureKind};
 use super::{eval_json, nix_string};
 
 pub(crate) const DISCOVERY_NIX: &str = include_str!("../../lib/discovery.nix");
+/// The argument of `DISCOVERY_NIX`.
+pub(crate) const CHANNEL_PKGS_NIX: &str = include_str!("../../lib/channel-pkgs.nix");
+
+fn discovery_expression() -> String {
+    format!("(\n{DISCOVERY_NIX}\n) (\n{CHANNEL_PKGS_NIX}\n)")
+}
 
 pub(crate) fn discover_packages_auto_standalone(
     cwd: &Path,
@@ -24,9 +30,7 @@ pub(crate) fn discover_packages_auto_standalone(
     let apply = format!(
         r#"target:
 let
-  discovery = (
-{discovery}
-  );
+  discovery = {discovery};
   primaryInputName = {primary};
   specialArgs = target._module.specialArgs or {{}};
   flakeInputs = specialArgs.inputs or {{}};
@@ -38,7 +42,7 @@ in discovery.discoverFromTargetReport {{
   exclude = [ {exclude} ];
   policy = {{ {policy} }};
 }}"#,
-        discovery = DISCOVERY_NIX,
+        discovery = discovery_expression(),
         primary = nix_string(primary_input),
     );
     let value = eval_json(cwd, &installable, Some(&apply))?;
@@ -76,16 +80,14 @@ pub(crate) fn resolve_explicit_packages(
     let apply = format!(
         r"pkgs:
 let
-  discovery = (
-{discovery}
-  );
+  discovery = {discovery};
 in discovery.discoverExplicit {{
   inherit pkgs;
   include = [ {include} ];
   policy = {{ {policy} }};
   discoveredChecks = {{ {checks} }};
 }}",
-        discovery = DISCOVERY_NIX,
+        discovery = discovery_expression(),
         include = nix_strings(&packages_cfg.include),
         policy = policy_map(packages_cfg),
     );

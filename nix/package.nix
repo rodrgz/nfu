@@ -24,6 +24,7 @@ rustPlatform.buildRustPackage {
       || rel == "src"
       || lib.hasPrefix "src/" rel
       || rel == "lib"
+      || rel == "lib/channel-pkgs.nix"
       || rel == "lib/discovery.nix"
       || rel == "tests"
       || lib.hasPrefix "tests/integration" rel

@@ -453,6 +453,12 @@ leaf and preserve its siblings. The overlay rejects overlapping paths like
 `kdePackages` and `kdePackages.kate`, and paths under an excluded parent in
 the overlay's `exclude` list.
 
+A fallback package comes from another `nixpkgs`, imported with the settings you
+set in `nixpkgs.config`, such as `allowUnfree` or `cudaSupport`. It keeps that
+revision's own defaults, so a setting you wrote with the same value as the
+default of your primary `nixpkgs` isn't passed on. Your overlays don't apply
+to it.
+
 For multiple hosts, add a `[targets.NAME]` table and a matching overlay for
 each host. **The first multi-target update clears old global overrides.**
 Prepare every target before building any of them. A later edit to either

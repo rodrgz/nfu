@@ -1,18 +1,6 @@
 let
   lockLib = import ./lock.nix { };
-
-  mkChannelPkgs =
-    src: system: prevConfig:
-    import src {
-      localSystem.system = system;
-      config = {
-        allowUnfree = prevConfig.allowUnfree or false;
-        permittedInsecurePackages = prevConfig.permittedInsecurePackages or [ ];
-      }
-      // (
-        if prevConfig ? allowUnfreePredicate then { inherit (prevConfig) allowUnfreePredicate; } else { }
-      );
-    };
+  inherit (import ./channel-pkgs.nix) mkChannelPkgs userConfig;
 
   hasPrefix =
     prefix: str:
@@ -86,7 +74,8 @@ let
       _final: prev:
       let
         system = prev.stdenv.hostPlatform.system;
-        prevConfig = prev.config or { };
+        # Shared by every fallback source, so that it is computed once.
+        channelConfig = userConfig prev;
 
         # Collect distinct input names referenced by "input" overrides.
         inputNames = builtins.attrNames (
@@ -118,7 +107,7 @@ let
               if !(builtins.hasAttr inputName inputs) then
                 throw "nfu: flake input '${inputName}' referenced by nfu.lock was not passed to nfu.lib.mkOverlay"
               else
-                mkChannelPkgs inputs.${inputName} system prevConfig;
+                mkChannelPkgs inputs.${inputName} system channelConfig;
           }) inputNames
         );
 
@@ -135,7 +124,7 @@ let
                 [
                   {
                     name = entry.locked.narHash;
-                    value = mkChannelPkgs (fetchTree entry.locked) system prevConfig;
+                    value = mkChannelPkgs (fetchTree entry.locked) system channelConfig;
                   }
                 ]
               else

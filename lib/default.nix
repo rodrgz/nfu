@@ -1,7 +1,7 @@
 let
   lock = import ./lock.nix { };
   overlays = import ./overlays.nix;
-  discovery = import ./discovery.nix;
+  discovery = import ./discovery.nix (import ./channel-pkgs.nix);
 in
 {
   inherit (lock)

@@ -63,8 +63,8 @@ Keep `panic = "unwind"`: guards remove the worktree and release the run lock.
   `lib/lock.nix`. They must accept and reject the same input, which the
   fixtures in `tests/fixtures/lock-v1` check for both.
 - `lib/discovery.nix` is embedded in the binary, so it can't import other
-  files. Its `mkChannelPkgs` is a deliberate copy of the one in
-  `lib/overlays.nix`; change both.
+  files. It takes `lib/channel-pkgs.nix`, which says how a fallback `nixpkgs`
+  is imported, as an argument; `lib/overlays.nix` imports the same file.
 - Nix sees only files that Git tracks. A new file outside `src/` that the code
   or its tests read also belongs in the source filter in `nix/package.nix`.
 - `README.md` is the crate's documentation, so an untagged code fence becomes

@@ -208,6 +208,61 @@ let
       basePrev
       basePrev;
 
+  # A user setting that changes how btop is built.
+  cudaConfig = {
+    allowUnfree = true;
+    cudaSupport = true;
+  };
+  cudaPkgs = import nixpkgs {
+    localSystem.system = system;
+    config = cudaConfig;
+  };
+  # The same nixpkgs as the fallback, so only the forwarded settings can differ.
+  cudaFallback = import nixpkgs {
+    localSystem.system = system;
+    config = cudaConfig;
+    overlays = [
+      (nfuLib.mkOverlay {
+        inputs.nixpkgs-stable = nixpkgs.outPath;
+        lockFile = {
+          version = 1;
+          overrides.btop = stableLock.overrides.qutebrowser;
+        };
+      })
+    ];
+  };
+
+  # A nixpkgs whose one option has a default that differs between revisions.
+  fakeRevision =
+    default:
+    pkgs.writeTextDir "default.nix" ''
+      { localSystem, config ? { }, overlays ? [ ] }:
+      {
+        path = ./.;
+        stdenv.hostPlatform.system = localSystem.system;
+        config = { buildByDefault = ${lib.boolToString default}; } // config;
+        hello = {
+          type = "derivation";
+          name = "hello";
+          seenConfig = config;
+        };
+      }
+    '';
+  primaryRevision = import (fakeRevision true) {
+    localSystem.system = system;
+    config.userSetting = "kept";
+  };
+  revisionApplied =
+    (nfuLib.mkOverlay {
+      inputs.nixpkgs-stable = fakeRevision false;
+      lockFile = {
+        version = 1;
+        overrides.hello = stableLock.overrides.qutebrowser;
+      };
+    })
+      primaryRevision
+      primaryRevision;
+
   moduleLockFile = builtins.toFile "nfu-module-test.lock" (builtins.toJSON multiTargetLock);
 
   evalSystemModuleWith =
@@ -354,6 +409,29 @@ let
         };
       }
     ];
+  };
+
+  cudaDiscovered = nfuLib.discoverFromTarget {
+    target =
+      (lib.evalModules {
+        modules = [
+          (
+            { lib, pkgs, ... }:
+            {
+              options.home.packages = lib.mkOption {
+                type = lib.types.listOf lib.types.package;
+                default = [ ];
+              };
+              config.home.packages = [ pkgs.btop ];
+            }
+          )
+          { _module.args.pkgs = cudaPkgs; }
+        ];
+      })
+      // {
+        pkgs = cudaPkgs;
+      };
+    primaryInput = nixpkgs.outPath;
   };
 
   explicitDiscovered = nfuLib.discoverExplicit {
@@ -819,6 +897,16 @@ in
     }
     {
       condition =
+        cudaFallback.btop.passthru.nfuInput == "nixpkgs-stable"
+        && cudaFallback.btop.drvPath == cudaPkgs.btop.drvPath;
+      message = "a fallback must be built with the user's nixpkgs settings";
+    }
+    {
+      condition = revisionApplied.hello.seenConfig == { userSetting = "kept"; };
+      message = "a fallback must receive the user's settings but not the primary's defaults";
+    }
+    {
+      condition =
         releaseApplied.qutebrowser.name == "qutebrowser-lkg-aaaa"
         && releaseApplied.qutebrowser.passthru.nfuRevision == lkgLock.overrides.qutebrowser.locked.rev
         && releaseApplied.qutebrowser.passthru.nfuNarHash == lkgLock.overrides.qutebrowser.locked.narHash;
@@ -993,6 +1081,10 @@ in
     {
       condition = (builtins.head brokenBaseDiscovered).evalOk == false;
       message = "evalOk must be false when the package fails to evaluate, whatever its check attribute does";
+    }
+    {
+      condition = map (package: package.attr) cudaDiscovered == [ "btop" ];
+      message = "auto discovery must list a package that the user's nixpkgs settings change";
     }
     {
       condition =

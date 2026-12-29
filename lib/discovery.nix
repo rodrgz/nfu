@@ -1,19 +1,7 @@
+# Keep discovery self-contained: this file is embedded inline in the Rust
+# binary, where relative imports are unavailable. `channel` is channel-pkgs.nix.
+channel:
 let
-  # Keep discovery self-contained: this file is embedded inline in the Rust
-  # binary, where relative imports are unavailable.
-  mkChannelPkgs =
-    src: system: prevConfig:
-    import src {
-      localSystem.system = system;
-      config = {
-        allowUnfree = prevConfig.allowUnfree or false;
-        permittedInsecurePackages = prevConfig.permittedInsecurePackages or [ ];
-      }
-      // (
-        if prevConfig ? allowUnfreePredicate then { inherit (prevConfig) allowUnfreePredicate; } else { }
-      );
-    };
-
   # Nixpkgs fixed-point / package-set API attributes (not installable packages).
   nixpkgsInternalAttrs = [
     "appendOverlays"
@@ -386,8 +374,8 @@ let
           }) exclude
         );
         nixpkgsPath = builtins.tryEval (toString (targetPkgs.path or ""));
-        rawPrimaryPkgs = mkChannelPkgs primaryInput targetPkgs.stdenv.hostPlatform.system (
-          targetPkgs.config or { }
+        rawPrimaryPkgs = channel.mkChannelPkgs primaryInput targetPkgs.stdenv.hostPlatform.system (
+          channel.userConfig targetPkgs
         );
 
         evaluateCandidate =

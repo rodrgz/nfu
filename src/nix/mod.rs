@@ -314,6 +314,7 @@ impl PackageDiscoveryPort for NixCliAdapter {
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(b"\0");
         hash.update(discovery::DISCOVERY_NIX.as_bytes());
+        hash.update(discovery::CHANNEL_PKGS_NIX.as_bytes());
         hash.finalize().to_hex().to_string()
     }
 
