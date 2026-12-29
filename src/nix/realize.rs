@@ -14,7 +14,7 @@ pub(super) fn build_target(
     verbose: bool,
 ) -> Result<Vec<BuildOutput>, NixFailure> {
     let output_link = path_arg(temporary_out_link)?;
-    let (bin, args) = target_invocation(build_command, installable, output_link, verbose)?;
+    let (bin, args) = target_invocation(build_command, installable, output_link, verbose);
     let output = run_process(cwd, &bin, &args, verbose)?;
     check_command_output(
         || format_command(&bin, &args),
@@ -209,13 +209,13 @@ fn target_invocation(
     installable: &str,
     output_link: &str,
     verbose: bool,
-) -> Result<(String, Vec<String>), NixFailure> {
+) -> (String, Vec<String>) {
     let standard_args = ["--no-update-lock-file", "--out-link", output_link];
     let Some((bin, template)) = build_command
         .and_then(<[String]>::split_first)
         .filter(|_| verbose)
     else {
-        return Ok((
+        return (
             "nix".to_owned(),
             ["build"]
                 .into_iter()
@@ -223,7 +223,7 @@ fn target_invocation(
                 .chain([installable])
                 .map(str::to_owned)
                 .collect(),
-        ));
+        );
     };
     let mut args = Vec::new();
     let mut arguments = template.iter();
@@ -240,24 +240,13 @@ fn target_invocation(
                 if !replaced {
                     args.push(installable.to_owned());
                 }
-                return Ok((bin.clone(), args));
+                return (bin.clone(), args);
             }
             "--no-link" | "--no-update-lock-file" => (),
             "--out-link" | "-o" => {
                 let _ = arguments.next();
             }
-            arg if arg.starts_with("--out-link=") => (),
-            "--update-input"
-            | "--override-input"
-            | "--override-flake"
-            | "--recreate-lock-file"
-            | "--reference-lock-file"
-            | "--output-lock-file" => {
-                return Err(NixFailure::validation(
-                    "configure target build",
-                    format!("build_command cannot change locked inputs using '{arg}'"),
-                ));
-            }
+            arg if arg.starts_with("--out-link=") || arg.starts_with("-o") => (),
             _ => {
                 replaced |= arg.contains("{target}");
                 args.push(arg.replace("{target}", installable));
@@ -268,5 +257,31 @@ fn target_invocation(
     if !replaced {
         args.push(installable.to_owned());
     }
-    Ok((bin.clone(), args))
+    (bin.clone(), args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_invocation;
+
+    #[test]
+    fn target_build_controls_all_output_link_forms() {
+        for verbose in [false, true] {
+            let command = [
+                "nom",
+                "-ofoo",
+                "-o",
+                "bar",
+                "--out-link=baz",
+                "--out-link",
+                "qux",
+            ]
+            .map(String::from);
+            let (_, args) = target_invocation(Some(&command), ".#host", "result", verbose);
+            assert!(args.ends_with(
+                &["--no-update-lock-file", "--out-link", "result", ".#host"].map(String::from)
+            ));
+            assert_eq!(args.len(), if verbose { 4 } else { 5 });
+        }
+    }
 }

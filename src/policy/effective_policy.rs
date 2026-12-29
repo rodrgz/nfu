@@ -436,6 +436,39 @@ attr = "nixosConfigurations.host"
     }
 
     #[test]
+    fn locked_input_flags_fail_during_policy_parsing() {
+        let raw = "[targets.host]\ntype = \"nixos\"\nattr = \"nixosConfigurations.host\"";
+        let base = RepoConfig::parse_toml(raw).unwrap();
+        for flag in [
+            "--update-input",
+            "--override-input",
+            "--override-flake",
+            "--recreate-lock-file",
+            "--reference-lock-file",
+            "--output-lock-file",
+            "--write-lock-file",
+            "--commit-lock-file",
+        ] {
+            for arg in [flag.to_string(), format!("{flag}=value")] {
+                let toml = format!("build_command = [\"nom\", \"{arg}\"]\n{raw}");
+                assert!(
+                    RepoConfig::parse_toml(&toml)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(flag)
+                );
+                let spec = serde_json::json!({"version": 1, "buildCommand": ["nom", arg]});
+                assert!(
+                    EffectivePolicy::from_nix_spec(&spec, &base)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(flag)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn nix_spec_overrides_null_secondary_and_build_command() {
         let base = RepoConfig::parse_toml(
             r#"

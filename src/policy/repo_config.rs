@@ -119,6 +119,24 @@ impl RawBuildCommand {
                         "{field_name} list must contain a non-empty executable"
                     )));
                 }
+                for arg in argv.iter().skip(1).take_while(|arg| *arg != "--") {
+                    let flag = arg.split('=').next().unwrap_or_default();
+                    if matches!(
+                        flag,
+                        "--update-input"
+                            | "--override-input"
+                            | "--override-flake"
+                            | "--recreate-lock-file"
+                            | "--reference-lock-file"
+                            | "--output-lock-file"
+                            | "--write-lock-file"
+                            | "--commit-lock-file"
+                    ) {
+                        return Err(PolicyError::Invalid(format!(
+                            "{field_name} cannot change locked inputs using '{arg}'"
+                        )));
+                    }
+                }
                 Ok(Some(argv))
             }
         }
