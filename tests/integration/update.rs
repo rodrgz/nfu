@@ -1,0 +1,771 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+
+use super::harness::{
+    TestHarness, archive_fixture, failure, history_path, json_success, make_flake_lock, nix_calls,
+    removal_reason, rewrite_config, success, verify_concurrent_base_changes, write_stable_override,
+};
+
+#[test]
+fn custom_inputs_can_swap_roles_without_reusing_the_previous_primary_history() {
+    let h = TestHarness::new("custom-inputs");
+    let path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&path)
+        .unwrap()
+        .replace("primary = \"nixpkgs\"", "primary = \"rolling\"")
+        .replace("secondary = \"nixpkgs-stable\"", "secondary = \"release\"")
+        .replace(
+            "[fallback]\nenable = true",
+            "[fallback]\nenable = true\norder = [\"primary\", \"secondary\", \"last_known_good\"]",
+        );
+    fs::write(&path, &config).unwrap();
+    h.git(&["commit", "-am", "test: configure custom inputs"]);
+    for rev in ["A", "B", "C"] {
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&make_flake_lock(rev, "sha256-custom=", rev)).unwrap();
+        let inputs = &mut lock["nodes"]["root"]["inputs"];
+        let map = inputs.as_object_mut().unwrap();
+        let rolling = map.remove("nixpkgs").unwrap();
+        let release = map.remove("nixpkgs-stable").unwrap();
+        map.insert("rolling".into(), rolling);
+        map.insert("release".into(), release);
+        h.set_state(
+            "next-flake.lock",
+            &serde_json::to_string_pretty(&lock).unwrap(),
+        );
+        if rev != "A" {
+            h.set_state(&format!("rule-{rev}:primary"), "cache-miss");
+        }
+        if rev == "C" {
+            fs::write(
+                &path,
+                config
+                    .replace(r#"primary = "rolling""#, r#"primary = "release""#)
+                    .replace(r#"secondary = "release""#, r#"secondary = "rolling""#)
+                    .replace(
+                        r#"order = ["primary", "secondary", "last_known_good"]"#,
+                        r#"order = ["primary", "last_known_good", "secondary"]"#,
+                    ),
+            )
+            .unwrap();
+            h.git(&["commit", "-am", "test: swap inputs"]);
+        }
+        let out = h.run_nfu(&["update"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if rev != "C" {
+            success(h.run_nfu(&["build", "--json"]));
+        }
+        let lock: serde_json::Value = serde_json::from_str(&h.read_nfu_lock()).unwrap();
+        if rev == "B" {
+            assert_eq!(lock["overrides"]["qutebrowser"]["input"], "release");
+        } else if rev == "C" {
+            assert_eq!(lock["overrides"]["qutebrowser"]["input"], "rolling");
+        }
+    }
+}
+
+#[test]
+fn update_locked_reselects_without_refresh() {
+    let h = TestHarness::new("unchanged-lock");
+    let head_before = h.git(&["rev-parse", "HEAD"]);
+    h.set_next_flake_lock("rev-B", "sha256-hash-B=", "other-B");
+    h.set_state("rule-rev-B:primary", "cache-miss");
+    let out1 = h.run_nfu(&["update"]);
+    assert!(out1.status.success());
+    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+
+    let before = h.read_flake_lock();
+    h.clear_state("nix-calls");
+    h.clear_state("rule-rev-B:primary");
+    let out2 = h.run_nfu(&["update", "--locked"]);
+    assert!(
+        out2.status.success(),
+        "update with unchanged lock failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]), head_before);
+    assert_eq!(h.read_flake_lock(), before);
+    assert!(
+        !nix_calls(&h)
+            .iter()
+            .any(|call| call.starts_with("flake update"))
+    );
+}
+
+#[test]
+fn update_locked_handles_external_lock_and_preserves_working_tree_on_failure() {
+    let h = TestHarness::new("retry");
+    let head_before = h.git(&["rev-parse", "HEAD"]);
+    // Simulate external `nix flake update` that broke both primary and stable.
+    fs::write(
+        h.repo_dir.join("flake.lock"),
+        make_flake_lock("rev-broken", "sha256-broken=", "other-broken"),
+    )
+    .unwrap();
+    fs::write(h.repo_dir.join("notes.txt"), "local-work\n").unwrap();
+    h.set_state("rule-rev-broken:primary", "cache-miss");
+    h.set_state("rule-rev-broken:stable", "cache-miss");
+    h.set_state("rule-rev-broken:lkg:rev-init", "cache-miss");
+
+    let out = h.run_nfu(&["update", "--locked"]);
+    assert!(
+        !out.status.success(),
+        "retry should fail when all origins fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("qutebrowser"), "{stderr}");
+    // Edited lock and local files remain completely intact, diagnostic saved, no refs created.
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-broken\""));
+    assert_eq!(
+        fs::read_to_string(h.repo_dir.join("notes.txt")).unwrap(),
+        "local-work\n"
+    );
+    assert!(h.repo_dir.join(".git/nfu/last-failure.log").exists());
+    assert!(!h.has_any_nfu_ref());
+
+    // Now stable starts working for rev-broken -> retry writes stable override without committing.
+    h.clear_state("rule-rev-broken:stable");
+    let out2 = h.run_nfu(&["update", "--locked"]);
+    assert!(
+        out2.status.success(),
+        "retry should succeed once stable works: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(h.read_nfu_lock().contains("\"input\": \"nixpkgs-stable\""));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]), head_before);
+    assert!(!history_path(&h).exists());
+    assert!(!h.repo_dir.join(".git/nfu/last-failure.log").exists());
+}
+
+#[test]
+fn network_error_and_local_module_error_abort_without_fallback() {
+    let h = TestHarness::new("errors");
+    h.set_next_flake_lock("rev-N", "sha256-hash-N=", "other-N");
+
+    // 1. Network warning on exit 0 must abort as inconclusive, never switching to stable.
+    h.set_state("network-error", "1");
+    let out_net = h.run_nfu(&["update"]);
+    assert!(!out_net.status.success());
+    let err_net = String::from_utf8_lossy(&out_net.stderr);
+    assert!(err_net.to_ascii_lowercase().contains("network"));
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    h.clear_state("network-error");
+
+    // 2. Local module syntax error must abort immediately without blaming any package.
+    h.set_state("fail-local-module", "1");
+    let out_mod = h.run_nfu(&["update"]);
+    assert!(!out_mod.status.success());
+    let err_mod = String::from_utf8_lossy(&out_mod.stderr);
+    assert!(err_mod.to_ascii_lowercase().contains("local module"));
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
+}
+
+#[test]
+fn update_mirrors_uncommitted_tracked_edits_and_newly_staged_files() {
+    let h = TestHarness::new("update-working-tree");
+    let head_before = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    // Create and commit a tracked package list without fclones.
+    fs::write(h.repo_dir.join("packages.txt"), "qutebrowser\n").unwrap();
+    h.git(&["add", "packages.txt"]);
+    h.git(&["commit", "-m", "chore: track packages list"]);
+    let head_after_base = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    assert_ne!(head_before, head_after_base);
+
+    // 1. Modify tracked nfu.toml (switch to auto) and packages.txt (add fclones) WITHOUT committing.
+    let toml_path = h.repo_dir.join("nfu.toml");
+    let toml = fs::read_to_string(&toml_path).unwrap();
+    fs::write(
+        &toml_path,
+        toml.replace(
+            "mode = \"explicit\"\ninclude = [\"qutebrowser\"]",
+            "mode = \"auto\"\nexclude = []",
+        ),
+    )
+    .unwrap();
+    fs::write(h.repo_dir.join("packages.txt"), "qutebrowser\nfclones\n").unwrap();
+
+    // 2. Stage a brand-new file (`git add staged-module.nix`) — index is dirty!
+    fs::write(h.repo_dir.join("staged-module.nix"), "staged-content").unwrap();
+    h.git(&["add", "staged-module.nix"]);
+    h.set_state("inspect-staged", "1");
+
+    // 3. Make fclones cache-miss on candidate rev-W so nfu must discover it and pin fallback.
+    h.set_next_flake_lock("rev-W", "sha256-hash-W=", "other-W");
+    h.set_state("rule-rev-W:fclones:primary", "cache-miss");
+
+    let out = h.run_nfu(&["update", "--json"]);
+    assert!(
+        out.status.success(),
+        "update with uncommitted/staged edits failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid update JSON");
+    assert_eq!(report["phase"], "prepared");
+    assert!(report.get("committedSha").is_none());
+    assert!(report.get("validatedRefUpdated").is_none());
+    assert!(
+        report["activeOverrides"]["fclones"].is_object(),
+        "expected fclones discovered from uncommitted edit, got: {report}"
+    );
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-W\""));
+    assert!(h.read_nfu_lock().contains("\"fclones\""));
+    // Preparation preserves HEAD, the staged file and the absent ledger.
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head_after_base);
+    assert!(!h.has_any_nfu_ref());
+    assert!(!history_path(&h).exists());
+    assert!(
+        h.git(&["diff", "--cached", "--name-only"])
+            .contains("staged-module.nix")
+    );
+}
+
+#[test]
+fn sequential_input_updates_before_commit_preserve_previous_edits() {
+    let h = TestHarness::new("sequential-inputs");
+    let head_before = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    h.set_state("partial-update", "1");
+
+    let out1 = h.run_nfu(&["update", "--input", "nixpkgs"]);
+    assert!(
+        out1.status.success(),
+        "first input update failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let lock1 = h.read_flake_lock();
+    assert!(lock1.contains("\"rev\": \"rev-1\""));
+    assert!(lock1.contains("\"rev\": \"other-init\""));
+
+    // Second update runs immediately while flake.lock is already modified locally.
+    let out2 = h.run_nfu(&["update", "--input", "other"]);
+    assert!(
+        out2.status.success(),
+        "second input update failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let lock2 = h.read_flake_lock();
+    assert!(lock2.contains("\"rev\": \"rev-1\""));
+    assert!(lock2.contains("\"rev\": \"other-2\""));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head_before);
+    assert!(!h.has_any_nfu_ref());
+}
+
+#[test]
+fn update_reports_pending_build_validation() {
+    let h = TestHarness::new("plan-local-build-stable");
+    let config_path = h.repo_dir.join("nfu.toml");
+    let mut config = fs::read_to_string(&config_path).unwrap();
+    config = config.replace("qutebrowser", "firefox");
+    config.push_str("\n[packages.policy.firefox]\nallow_local_build = true\n");
+    fs::write(&config_path, config).unwrap();
+    h.git(&["add", "nfu.toml"]);
+    h.git(&["commit", "-m", "chore: allow local build for firefox"]);
+
+    // 1. Primary cache miss with allow_local_build = true plans local build on primary with notice.
+    h.set_next_flake_lock("rev-LB", "sha256-hash-LB=", "other-LB");
+    h.set_state("rule-rev-LB:primary", "cache-miss");
+
+    let out = h.run_nfu(&["update", "--dry-run", "--json"]);
+    assert!(
+        out.status.success(),
+        "update --dry-run --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid preview JSON");
+    assert!(
+        report["activeOverrides"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+    );
+    assert_eq!(report["plannedLocalBuilds"], serde_json::json!(["firefox"]));
+    write_stable_override(&h, "firefox");
+    let pending = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(
+        pending["plannedLocalBuilds"],
+        serde_json::json!(["firefox"])
+    );
+    let why = removal_reason(&pending, "firefox");
+    assert!(
+        why.to_lowercase().contains("pending build validation"),
+        "{why}"
+    );
+
+    write_stable_override(&h, "firefox");
+    h.clear_state("rule-rev-LB:primary");
+    let recovered = json_success(h.run_nfu(&["update", "--locked", "--json"]));
+    assert_eq!(recovered["plannedLocalBuilds"], serde_json::json!([]));
+    let why = removal_reason(&recovered, "firefox");
+    assert!(why.to_lowercase().contains("probe"), "{why}");
+
+    // 2. Secondary cache miss rejects local build even when allow_local_build = true.
+    h.set_state("rule-rev-LB:primary", "eval-fail");
+    h.set_state("rule-rev-LB:stable", "cache-miss");
+    let out_sec = h.run_nfu(&["update", "--dry-run", "--json"]);
+    assert!(!out_sec.status.success());
+    let stderr = String::from_utf8_lossy(&out_sec.stderr);
+    assert!(stderr.contains("requires local build"), "{stderr}");
+}
+
+#[test]
+fn successful_update_clears_stale_failure_diagnostic_and_rollback_recovers_deleted_flake_lock() {
+    let h = TestHarness::new("diag-and-deleted-lock");
+
+    // Seed a stale diagnostic log via a failed update.
+    h.set_state("fail-local-module", "1");
+    let failed = h.run_nfu(&["update", "--dry-run"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(h.repo_dir.join(".git/nfu/last-failure.log").exists());
+
+    // Subsequent successful update must clear last-failure.log.
+    h.clear_state("fail-local-module");
+    h.set_next_flake_lock("rev-OK", "sha256-hash-OK=", "other-OK");
+    let ok = h.run_nfu(&["update"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(!h.repo_dir.join(".git/nfu/last-failure.log").exists());
+
+    // Deleting tracked flake.lock can be recovered with `nfu rollback`.
+    h.git(&["commit", "-am", "chore: commit updated locks"]);
+    let expected = h.read_flake_lock();
+    fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
+    let rb = h.run_nfu(&["rollback"]);
+    assert!(
+        rb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    assert_eq!(h.read_flake_lock(), expected);
+}
+
+#[test]
+fn update_locked_rejects_missing_secondary_input_without_mutating_locks() {
+    let h = TestHarness::new("missing-secondary");
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("secondary = \"nixpkgs-stable\"", "secondary = \"absent\"");
+    fs::write(&config_path, config).unwrap();
+    h.set_state("rule-rev-init:primary", "cache-miss");
+
+    let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
+    let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
+    let out = h.run_nfu(&["update", "--locked", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("absent"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
+    assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
+    assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
+}
+
+#[test]
+fn update_locked_validates_secondary_base_drv_path_even_with_separate_check_attr() {
+    let h = TestHarness::new("secondary-drvpath");
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("include = [\"qutebrowser\"]", "include = [\"editor\"]");
+    fs::write(
+        &config_path,
+        format!("{config}\n[packages.policy.editor]\ncheck_attr = \"check\"\n"),
+    )
+    .unwrap();
+    h.set_state("rule-check-primary", "cache-miss");
+    h.set_state("fail-secondary-editor-drv", "1");
+
+    // 1. Secondary fails {base}.drvPath evaluation even though `check` succeeds -> exit 1, locks untouched.
+    let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
+    let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
+    let out_fail = h.run_nfu(&["update", "--locked", "--json"]);
+    assert_eq!(out_fail.status.code(), Some(1));
+    assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
+    assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
+    assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
+
+    // 2. Secondary exposes valid {base}.drvPath without `version` -> succeeds with version = "".
+    h.clear_state("fail-secondary-editor-drv");
+    h.set_state("fail-editor-version", "1");
+    let out_ok = h.run_nfu(&["update", "--locked", "--json"]);
+    assert!(
+        out_ok.status.success(),
+        "locked update failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert_eq!(report["phase"], "prepared");
+    assert_eq!(
+        report["activeOverrides"]["editor"]["input"],
+        "nixpkgs-stable"
+    );
+    h.clear_state("rule-check-primary");
+    success(h.run_nfu(&["build", "--json"]));
+    let history_raw = fs::read_to_string(h.repo_dir.join(".git/nfu/history.jsonl")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(history_raw.trim()).unwrap();
+    assert_eq!(record["packages"]["editor"]["source"], "input");
+    assert!(record["packages"]["editor"]["locked"].is_object());
+    assert!(record["packages"]["editor"].get("version").is_none());
+}
+
+#[test]
+fn update_locked_reports_accurate_removed_override_reasons() {
+    let h = TestHarness::new("removed-override-reasons");
+    let cfg_path = h.repo_dir.join("nfu.toml");
+    let orig_cfg = fs::read_to_string(&cfg_path).unwrap();
+    let seeded_lock = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"source\": \"input\",\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\"\n    }\n  },\n  \"version\": 1\n}\n";
+
+    // 1. fallback.enable = false -> "override removed (fallback disabled)"
+    fs::write(h.repo_dir.join("nfu.lock"), seeded_lock).unwrap();
+    fs::write(
+        &cfg_path,
+        orig_cfg.replace("[fallback]\nenable = true", "[fallback]\nenable = false"),
+    )
+    .unwrap();
+    let out_disabled = h.run_nfu(&["update", "--locked", "--json"]);
+    assert!(
+        out_disabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_disabled.stderr)
+    );
+    let json_disabled: serde_json::Value = serde_json::from_slice(&out_disabled.stdout).unwrap();
+    assert_eq!(json_disabled["transitions"][0]["kind"], "removed");
+    assert_eq!(json_disabled["transitions"][0]["to"], "primary");
+    assert_eq!(
+        json_disabled["transitions"][0]["reason"],
+        "override removed (fallback disabled)"
+    );
+
+    // 2. Removed from packages.include -> "override removed (not in managed package list)"
+    fs::write(h.repo_dir.join("nfu.lock"), seeded_lock).unwrap();
+    fs::write(
+        &cfg_path,
+        orig_cfg.replace("include = [\"qutebrowser\"]", "include = []"),
+    )
+    .unwrap();
+    let out_unmanaged = h.run_nfu(&["update", "--locked", "--json"]);
+    assert!(
+        out_unmanaged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_unmanaged.stderr)
+    );
+    let json_unmanaged: serde_json::Value = serde_json::from_slice(&out_unmanaged.stdout).unwrap();
+    assert_eq!(json_unmanaged["transitions"][0]["kind"], "removed");
+    assert_eq!(json_unmanaged["transitions"][0]["to"], "primary");
+    assert_eq!(
+        json_unmanaged["transitions"][0]["reason"],
+        "override removed (not in managed package list)"
+    );
+
+    // 3. Managed package passes the primary cache probe.
+    fs::write(h.repo_dir.join("nfu.lock"), seeded_lock).unwrap();
+    fs::write(&cfg_path, &orig_cfg).unwrap();
+    let out_recovered = h.run_nfu(&["update", "--locked", "--json"]);
+    assert!(
+        out_recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_recovered.stderr)
+    );
+    let json_recovered: serde_json::Value = serde_json::from_slice(&out_recovered.stdout).unwrap();
+    assert_eq!(json_recovered["transitions"][0]["kind"], "removed");
+    assert_eq!(json_recovered["transitions"][0]["to"], "primary");
+    assert!(
+        removal_reason(&json_recovered, "qutebrowser")
+            .to_lowercase()
+            .contains("probe")
+    );
+}
+
+#[test]
+fn update_prepares_selected_input_without_realizing() {
+    let h = TestHarness::new("prepare-selected-input");
+    let mut lock: serde_json::Value = serde_json::from_str(&h.read_flake_lock()).unwrap();
+    let inputs = lock["nodes"]["root"]["inputs"].as_object_mut().unwrap();
+    let primary = inputs.remove("nixpkgs").unwrap();
+    inputs.insert("dep".into(), primary);
+    fs::write(
+        h.repo_dir.join("flake.lock"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+    rewrite_config(&h, |cfg| {
+        cfg.replace("primary = \"nixpkgs\"", "primary = \"dep\"")
+    });
+    h.git(&["commit", "-am", "test: set input aliases"]);
+    h.set_state("partial-update", "1");
+    h.set_state("check-update-inputs", "1");
+
+    let report = json_success(h.run_nfu(&["update", "--input", "dep", "--json"]));
+    assert_eq!(report["phase"], "prepared");
+    let prepared: serde_json::Value = serde_json::from_str(&h.read_flake_lock()).unwrap();
+    assert_eq!(prepared["nodes"]["nixpkgs_3"]["locked"]["rev"], "rev-1");
+    assert_eq!(prepared["nodes"]["root"]["inputs"]["dep"], "nixpkgs_3");
+    assert_eq!(
+        prepared["nodes"]["root"]["inputs"]["other"],
+        lock["nodes"]["root"]["inputs"]["other"]
+    );
+    assert_eq!(prepared["nodes"]["other"], lock["nodes"]["other"]);
+    assert_eq!(
+        prepared["nodes"]["child_other"],
+        lock["nodes"]["child_other"]
+    );
+    let calls = nix_calls(&h);
+    assert!(
+        calls.iter().any(|call| call == "flake update -- dep"),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("build ") && !call.contains("--dry-run"))
+            .count(),
+        0,
+        "preparation must not realize packages or the target: {calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("flake check"))
+            .count(),
+        0,
+        "preparation must not run flake checks: {calls:?}"
+    );
+    assert!(
+        calls.iter().all(|call| !call.starts_with("flake check")
+            && (!call.starts_with("build ") || call.contains("--dry-run"))),
+        "{calls:?}"
+    );
+    assert!(!history_path(&h).exists());
+}
+
+#[test]
+fn update_prepares_stable_override_in_configured_lock() {
+    let h = TestHarness::new("prepare-stable-scoped");
+    let relocated = h.repo_dir.join("locks/nfu.lock");
+    fs::create_dir_all(relocated.parent().unwrap()).unwrap();
+    let existing = serde_json::json!({
+        "version": 1,
+        "overrides": {},
+        "targets": {"laptop": {"overrides": {"foo": {
+            "source": "input", "input": "nixpkgs-stable", "reason": "cache-miss"
+        }}}},
+    });
+    fs::write(&relocated, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+    let default_lock = h.read_nfu_lock();
+    rewrite_config(&h, |cfg| {
+        cfg.replace("lock_file = \"nfu.lock\"", "lock_file = \"locks/nfu.lock\"")
+            .replace("qutebrowser", "firefox")
+            + "\n[targets.laptop]\ntype = \"nixos\"\nattr = \"nixosConfigurations.laptop\"\n"
+    });
+    h.git(&["add", "nfu.toml", "locks/nfu.lock"]);
+    h.set_next_flake_lock("rev-firefox", "sha256-firefox=", "other-init");
+    h.set_state("rule-rev-firefox:primary", "cache-miss");
+
+    let report = json_success(h.run_nfu(&["update", "--target", "host", "--json"]));
+    let lock: serde_json::Value = serde_json::from_slice(&fs::read(&relocated).unwrap()).unwrap();
+    let firefox = &lock["targets"]["host"]["overrides"]["firefox"];
+    assert_eq!(firefox["source"], "input");
+    assert_eq!(firefox["input"], "nixpkgs-stable");
+    assert_eq!(report["activeOverrides"]["firefox"], *firefox);
+    assert_eq!(lock["targets"]["laptop"], existing["targets"]["laptop"]);
+    assert_eq!(lock["overrides"], serde_json::json!({}));
+    assert_eq!(h.read_nfu_lock(), default_lock);
+}
+
+#[test]
+fn update_preserves_history_bytes() {
+    let h = TestHarness::new("prepare-history");
+    success(h.run_nfu(&["update"]));
+    assert!(!history_path(&h).exists());
+
+    success(h.run_nfu(&["build"]));
+    let old = fs::read_to_string(history_path(&h)).unwrap();
+    let original = old.trim_end_matches('\n').as_bytes();
+    fs::write(history_path(&h), original).unwrap();
+    h.set_next_flake_lock("rev-history", "sha256-history=", "other-history");
+    success(h.run_nfu(&["update"]));
+    assert!(h.read_flake_lock().contains("rev-history"));
+    assert_eq!(fs::read(history_path(&h)).unwrap(), original);
+}
+
+#[test]
+fn update_rejects_concurrent_base_changes() {
+    verify_concurrent_base_changes("update", "pause-update");
+}
+
+#[test]
+fn update_locked_validates_arguments_and_base() {
+    let h = TestHarness::new("update-locked-arguments");
+    let git = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let git = success(git);
+    let git_wrapper = h.bin_dir.join("git");
+    fs::write(
+        &git_wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1,$2\" = 'worktree,add' ]; then touch '{}/opened-worktree'; fi\nexec '{}' \"$@\"\n",
+            h.state_dir.display(),
+            git.trim()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(git_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    failure(
+        h.run_nfu(&["update", "--locked", "--input", "dep", "--json"]),
+        2,
+    );
+    assert!(!h.state_dir.join("opened-worktree").exists());
+    assert!(nix_calls(&h).is_empty());
+
+    fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
+    let nfu_lock = h.read_nfu_lock();
+    let missing = failure(h.run_nfu(&["update", "--locked", "--json"]), 1);
+    assert!(
+        missing.contains("flake.lock") && missing.contains("nfu update"),
+        "{missing}"
+    );
+    assert!(!h.repo_dir.join("flake.lock").exists());
+    assert_eq!(h.read_nfu_lock(), nfu_lock);
+}
+
+#[test]
+fn update_explains_missing_secondary_and_continues() {
+    for (setting, expected) in [
+        ("", "not configured"),
+        ("secondary = \"missing-stable\"\n", "missing-stable"),
+    ] {
+        let h = TestHarness::new("secondary-not-available");
+        rewrite_config(&h, |cfg| {
+            cfg.replace("secondary = \"nixpkgs-stable\"\n", setting)
+                .replace(
+                    "enable = true",
+                    "enable = true\norder = [\"primary\", \"secondary\", \"build\"]",
+                )
+        });
+        h.set_state("rule-rev-init:primary", "cache-miss");
+        let out = h.run_nfu(&["update", "--locked", "-v"]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let stdout = success(out);
+        assert!(
+            stderr.contains("secondary") && stderr.contains(expected),
+            "{stderr}"
+        );
+        assert!(stderr.contains("resolved via build"), "{stderr}");
+        assert!(stdout.contains("qutebrowser"), "{stdout}");
+    }
+}
+
+#[test]
+fn update_explains_secondary_cache_miss() {
+    let h = TestHarness::new("secondary-cache-miss");
+    rewrite_config(&h, |cfg| cfg.replace("qutebrowser", "firefox"));
+    h.set_next_flake_lock("rev-secondary", "sha256-secondary=", "other-secondary");
+    h.set_state("rule-rev-secondary:primary", "cache-miss");
+    h.set_state("rule-rev-secondary:stable", "cache-miss");
+    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+    let miss = failure(h.run_nfu(&["update", "--json"]), 1);
+    assert!(
+        miss.contains("nixpkgs-stable")
+            && (miss.contains("cache miss") || miss.contains("requires local build")),
+        "{miss}"
+    );
+    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+
+    h.clear_state("rule-rev-secondary:stable");
+    h.set_state("secondary-network-error", "1");
+    let network = failure(h.run_nfu(&["update", "--json"]), 1);
+    assert!(
+        network.contains("network") && network.contains("nixpkgs-stable"),
+        "{network}"
+    );
+    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+}
+
+#[test]
+fn update_summarizes_fallbacks_and_keeps_verbose_and_json_details() {
+    let h = archive_fixture();
+    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+
+    let preview = success(h.run_nfu(&["update", "--dry-run"]));
+    assert!(
+        preview.contains(
+            "[opened] qutebrowser  primary -> release (cccccccccccc)  primary: cache miss"
+        ),
+        "{preview}"
+    );
+    assert!(!preview.contains("requires local build"), "{preview}");
+    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+
+    let prepared = success(h.run_nfu(&["update"]));
+    assert!(
+        prepared.contains(
+            "[opened] qutebrowser  primary -> release (cccccccccccc)  primary: cache miss"
+        ),
+        "{prepared}"
+    );
+    assert!(!prepared.contains("requires local build"), "{prepared}");
+
+    let locked = success(h.run_nfu(&["update", "--locked"]));
+    assert!(
+        locked.contains("[kept] qutebrowser  release (cccccccccccc)  primary: cache miss"),
+        "{locked}"
+    );
+    assert!(!locked.contains("requires local build"), "{locked}");
+
+    let verbose = success(h.run_nfu(&["-v", "update", "--locked"]));
+    let json = json_success(h.run_nfu(&["update", "--locked", "--json"]));
+    let verbose_json = json_success(h.run_nfu(&["update", "--locked", "-v", "--json"]));
+    assert_eq!(json, verbose_json);
+    let detail = json["transitions"][0]["reason"].as_str().unwrap();
+    assert!(
+        detail.contains("requires local build") && detail.contains("; "),
+        "{detail}"
+    );
+    assert!(
+        verbose.contains(&format!("    detail: {detail}\n")),
+        "{verbose}"
+    );
+}
+
+#[test]
+fn update_after_build_does_not_invalidate_nfu_lock_with_history_counts() {
+    let h = TestHarness::new("no-self-invalidation-loop");
+    h.set_state("rule-rev-init:primary", "cache-miss");
+
+    // 1. First update opens secondary because there is no prior primary history.
+    let first = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(first["transitions"][0]["kind"], "opened");
+    let lock_after_first = h.read_nfu_lock();
+    assert!(
+        !lock_after_first.contains("history record(s)"),
+        "volatile history counts must not be written to nfu.lock: {lock_after_first}"
+    );
+
+    // 2. Build records a secondary receipt in history.jsonl; status becomes validated.
+    json_success(h.run_nfu(&["build", "--json"]));
+    let status_before = json_success(h.run_nfu(&["status", "--json"]));
+    assert_eq!(status_before["lockPairStatus"], "validated");
+
+    // 3. Re-running update without upstream changes must keep nfu.lock byte-identical and status validated.
+    let second = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(second["flakeLockChanged"], false);
+    assert_eq!(second["nfuLockChanged"], false);
+    assert_eq!(h.read_nfu_lock(), lock_after_first);
+
+    let status_after = json_success(h.run_nfu(&["status", "--json"]));
+    assert_eq!(status_after["lockPairStatus"], "validated");
+}

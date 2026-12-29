@@ -1,0 +1,553 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use super::harness::{
+    TestHarness, json_success, make_flake_lock, nix_calls, rewrite_config, success,
+};
+
+#[test]
+fn rollback_input_restores_shared_pins_and_discards_preview_offline() {
+    let h = TestHarness::new("rollback-shared");
+    rewrite_config(&h, |cfg| {
+        cfg + "\n[targets.other]\ntype = \"nixos\"\nattr = \"nixosConfigurations.other\"\n"
+    });
+    let pin = include_str!("../fixtures/lock-v1/valid/release-target.json");
+    fs::write(h.repo_dir.join("nfu.lock"), pin).unwrap();
+    h.git(&["commit", "-am", "test: pin release"]);
+    fs::write(
+        h.repo_dir.join("nfu.lock"),
+        r#"{"version":1,"overrides":{}}"#,
+    )
+    .unwrap();
+    fs::write(
+        h.repo_dir.join("flake.lock"),
+        make_flake_lock("rev-init", "sha256-init=", "other-new"),
+    )
+    .unwrap();
+    let preview = h.repo_dir.join(".git/nfu/preview.json");
+    fs::create_dir_all(preview.parent().unwrap()).unwrap();
+    fs::write(&preview, "expired").unwrap();
+    success(h.run_nfu(&["rollback", "--input", "other"]));
+    assert_eq!(h.read_nfu_lock(), pin);
+    assert!(!preview.exists());
+    assert!(nix_calls(&h).is_empty());
+}
+
+#[test]
+fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
+    let h = TestHarness::new("rollback");
+    let head0 = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    // Seed initial primary approval so subsequent update can resolve last-known-good.
+    success(h.run_nfu(&["build"]));
+
+    // 1. Update writes locks to working tree (no commit) and records history.
+    h.set_next_flake_lock("rev-NC", "sha256-hash-NC=", "other-NC");
+    h.set_state("rule-rev-NC:primary", "cache-miss");
+    let out_u1 = h.run_nfu(&["update"]);
+    assert!(
+        out_u1.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&out_u1.stderr)
+    );
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head0);
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
+    assert!(h.read_nfu_lock().contains("last-known-good"));
+    // Rollback uncommitted changes restores both files together from HEAD.
+    let out_rb_u = h.run_nfu(&["rollback", "--all"]);
+    assert!(out_rb_u.status.success());
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head0);
+
+    // 2. User commits locks with any message (even mixed with other files) ->
+    // A last-known-good pin requires restoring nfu.lock even for an unrelated TOML input.
+    let out_u2 = h.run_nfu(&["update"]);
+    assert!(out_u2.status.success());
+    fs::write(h.repo_dir.join("notes.txt"), "mixed commit\n").unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "feat: custom user commit with locks"]);
+    let head1 = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    let out_rb_one = h.run_nfu(&["rollback", "--input", "other"]);
+    assert!(
+        out_rb_one.status.success(),
+        "rollback --input other failed: {}",
+        String::from_utf8_lossy(&out_rb_one.stderr)
+    );
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head1);
+    let lock_after_one = h.read_flake_lock();
+    assert!(lock_after_one.contains("\"rev\": \"rev-NC\""));
+    assert!(lock_after_one.contains("\"rev\": \"other-init\""));
+    assert!(lock_after_one.contains("\"rev\": \"child-other-init\""));
+    assert!(!h.read_nfu_lock().contains("last-known-good"));
+    h.git(&["commit", "-am", "chore: keep partial rollback"]);
+
+    // 3. After another lock update + a later unrelated commit, rollback --all finds the last
+    // lock-modifying commit and restores both locks to its parent in the working tree.
+    h.set_next_flake_lock("rev-R2", "sha256-hash-R2=", "other-R2");
+    let out_r2 = h.run_nfu(&["update"]);
+    assert!(out_r2.status.success());
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+    h.git(&["commit", "-am", "chore: bump to rev-R2"]);
+    fs::write(h.repo_dir.join("notes.txt"), "later unrelated edit\n").unwrap();
+    h.git(&["commit", "-am", "docs: unrelated commit after lock update"]);
+    let head3 = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    let out_rb_all = h.run_nfu(&["rollback", "--all", "--json"]);
+    assert!(
+        out_rb_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_rb_all.stderr)
+    );
+    let rb_json: serde_json::Value = serde_json::from_slice(&out_rb_all.stdout).unwrap();
+    assert_eq!(rb_json["mode"], "previous-lock");
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head3);
+    assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
+    assert!(!h.read_nfu_lock().contains("last-known-good"));
+    assert!(!h.has_any_nfu_ref());
+}
+
+#[test]
+fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let h = TestHarness::new("rollback-restore");
+    let locks_dir = h.repo_dir.join("locks");
+    let locks_file = locks_dir.join("nfu.lock");
+    fs::create_dir_all(&locks_dir).unwrap();
+    fs::write(
+        &locks_file,
+        "{\n  \"overrides\": {},\n  \"version\": 1\n}\n",
+    )
+    .unwrap();
+    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        config.replace("lock_file = \"nfu.lock\"", "lock_file = \"locks/nfu.lock\""),
+    )
+    .unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "chore: move nfu lock under locks/"]);
+
+    // Seed initial primary approval so update can fall back to last-known-good.
+    success(h.run_nfu(&["build"]));
+
+    h.set_next_flake_lock("rev-RB", "sha256-hash-RB=", "other-RB");
+    h.set_state("rule-rev-RB:primary", "cache-miss");
+    let out_upd = h.run_nfu(&["update"]);
+    assert!(
+        out_upd.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&out_upd.stderr)
+    );
+
+    let pre_flake = h.read_flake_lock();
+    let pre_nfu = fs::read_to_string(&locks_file).unwrap();
+    let pre_head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    assert!(pre_flake.contains("\"rev\": \"rev-RB\""));
+    assert!(pre_nfu.contains("last-known-good"));
+
+    let _restore_guard = RestoreDirMode(locks_dir.clone());
+    fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out_rb = h.run_nfu(&["rollback", "--all"]);
+    assert!(
+        !out_rb.status.success(),
+        "rollback --all should fail when locks/ is read-only"
+    );
+
+    assert_eq!(h.read_flake_lock(), pre_flake);
+    assert_eq!(fs::read_to_string(&locks_file).unwrap(), pre_nfu);
+    assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), pre_head);
+    assert!(!h.has_any_nfu_ref());
+}
+
+#[test]
+fn rollback_input_resolves_node_key_collision_preserving_sibling_inputs() {
+    let h = TestHarness::new("rollback-collision");
+    let baseline = r#"{
+  "nodes": {
+    "common": {
+      "locked": {
+        "narHash": "sha256-common-old=",
+        "owner": "example",
+        "repo": "common",
+        "rev": "common-old",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "narHash": "sha256-nixpkgs=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "nixpkgs-rev",
+        "type": "github"
+      }
+    },
+    "nixpkgs-stable": {
+      "locked": {
+        "narHash": "sha256-stable=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "stable-rev",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-stable": "nixpkgs-stable",
+        "z": "common"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+    let current = r#"{
+  "nodes": {
+    "a": {
+      "inputs": {
+        "common": "common"
+      },
+      "locked": {
+        "narHash": "sha256-a=",
+        "owner": "example",
+        "repo": "a",
+        "rev": "a-rev",
+        "type": "github"
+      }
+    },
+    "common": {
+      "locked": {
+        "narHash": "sha256-common-distinct=",
+        "owner": "example",
+        "repo": "common",
+        "rev": "common-distinct",
+        "type": "github"
+      }
+    },
+    "common_2": {
+      "locked": {
+        "narHash": "sha256-common-new=",
+        "owner": "example",
+        "repo": "common",
+        "rev": "common-new",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "narHash": "sha256-nixpkgs=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "nixpkgs-rev",
+        "type": "github"
+      }
+    },
+    "nixpkgs-stable": {
+      "locked": {
+        "narHash": "sha256-stable=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "stable-rev",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "a": "a",
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-stable": "nixpkgs-stable",
+        "z": "common_2"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+    fs::write(h.repo_dir.join("flake.lock"), baseline).unwrap();
+    h.git(&["commit", "-am", "chore: baseline lock with z -> common"]);
+    fs::write(h.repo_dir.join("flake.lock"), current).unwrap();
+    h.git(&[
+        "commit",
+        "-am",
+        "chore: add a -> common and update z -> common_2",
+    ]);
+
+    let out = h.run_nfu(&["rollback", "--input", "z", "--json"]);
+    assert!(
+        out.status.success(),
+        "rollback --input z failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&h.read_flake_lock()).unwrap();
+    assert_eq!(parsed["nodes"]["root"]["inputs"]["a"], "a");
+    assert_eq!(parsed["nodes"]["a"]["inputs"]["common"], "common");
+    assert_eq!(
+        parsed["nodes"]["common"]["locked"]["rev"],
+        "common-distinct"
+    );
+    let z_node = parsed["nodes"]["root"]["inputs"]["z"].as_str().unwrap();
+    assert_ne!(z_node, "common");
+    assert_eq!(parsed["nodes"][z_node]["locked"]["rev"], "common-old");
+}
+
+#[test]
+fn rollback_input_aborts_on_broken_follows_leaving_locks_unchanged() {
+    let h = TestHarness::new("rollback-broken-follows");
+    let baseline = r#"{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "narHash": "sha256-nixpkgs=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "nixpkgs-rev",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "z": "z"
+      }
+    },
+    "z": {
+      "inputs": {
+        "broken": ["removed_root"]
+      },
+      "locked": {
+        "narHash": "sha256-z-old=",
+        "owner": "example",
+        "repo": "z",
+        "rev": "z-old",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+    let current = r#"{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "narHash": "sha256-nixpkgs=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "nixpkgs-rev",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "z": "z"
+      }
+    },
+    "z": {
+      "locked": {
+        "narHash": "sha256-z-new=",
+        "owner": "example",
+        "repo": "z",
+        "rev": "z-new",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+    fs::write(h.repo_dir.join("flake.lock"), baseline).unwrap();
+    h.git(&["commit", "-am", "chore: baseline with follows"]);
+    fs::write(h.repo_dir.join("flake.lock"), current).unwrap();
+    h.git(&["commit", "-am", "chore: current without broken follows"]);
+
+    let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
+    let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
+    let out = h.run_nfu(&["rollback", "--input", "z", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("broken follows"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
+    assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
+}
+
+#[test]
+fn rollback_handles_mm_index_state_without_modifying_index() {
+    let h = TestHarness::new("rollback-mm");
+    let rev1 = make_flake_lock("rev-1", "sha256-1=", "other-1");
+    let rev2 = make_flake_lock("rev-2", "sha256-2=", "other-2");
+    let rev3 = make_flake_lock("rev-3", "sha256-3=", "other-3");
+
+    fs::write(h.repo_dir.join("flake.lock"), &rev1).unwrap();
+    h.git(&["commit", "-am", "chore: lock rev 1"]);
+    fs::write(h.repo_dir.join("flake.lock"), &rev2).unwrap();
+    h.git(&["commit", "-am", "chore: lock rev 2"]);
+
+    // Enter MM state: HEAD = rev2, index = rev3, disk = rev2.
+    fs::write(h.repo_dir.join("flake.lock"), &rev3).unwrap();
+    h.git(&["add", "flake.lock"]);
+    fs::write(h.repo_dir.join("flake.lock"), &rev2).unwrap();
+    assert!(
+        h.git(&["status", "--short", "flake.lock"])
+            .starts_with("MM ")
+    );
+
+    // 1. MM alone: selects HEAD (rev2), keeps disk at rev2 and index at rev3, returns noop.
+    let out_noop = h.run_nfu(&["rollback", "--json"]);
+    assert!(
+        out_noop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_noop.stderr)
+    );
+    let report_noop: serde_json::Value = serde_json::from_slice(&out_noop.stdout).unwrap();
+    assert_eq!(report_noop["mode"], "noop");
+    assert_eq!(h.read_flake_lock(), rev2);
+    assert_eq!(h.git(&["show", ":flake.lock"]), rev3);
+
+    // 2. MM on flake.lock + unstaged edit on nfu.lock -> restores nfu.lock to HEAD, keeps index at rev3.
+    let head_nfu = h.read_nfu_lock();
+    fs::write(
+        h.repo_dir.join("nfu.lock"),
+        "{\"overrides\":{},\"version\":1}\n",
+    )
+    .unwrap();
+    let out_uncommitted = h.run_nfu(&["rollback", "--json"]);
+    assert!(out_uncommitted.status.success());
+    let report_uncommitted: serde_json::Value =
+        serde_json::from_slice(&out_uncommitted.stdout).unwrap();
+    assert_eq!(report_uncommitted["mode"], "uncommitted");
+    assert_eq!(h.read_nfu_lock(), head_nfu);
+    assert_eq!(h.read_flake_lock(), rev2);
+    assert_eq!(h.git(&["show", ":flake.lock"]), rev3);
+
+    // 3. Clean HEAD == index == disk -> previous-lock (rev1).
+    h.git(&["checkout", "HEAD", "--", "flake.lock"]);
+    assert!(h.git(&["status", "--short"]).trim().is_empty());
+    let out_prev = h.run_nfu(&["rollback", "--json"]);
+    assert!(out_prev.status.success());
+    let report_prev: serde_json::Value = serde_json::from_slice(&out_prev.stdout).unwrap();
+    assert_eq!(report_prev["mode"], "previous-lock");
+    assert_eq!(h.read_flake_lock(), rev1);
+}
+
+#[test]
+fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let h = TestHarness::new("rollback-absent-flake-lock");
+    let locks_dir = h.repo_dir.join("locks");
+    let locks_file = locks_dir.join("nfu.lock");
+    fs::create_dir_all(&locks_dir).unwrap();
+    fs::write(
+        &locks_file,
+        "{\n  \"overrides\": {},\n  \"version\": 1\n}\n",
+    )
+    .unwrap();
+    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
+    let config_path = h.repo_dir.join("nfu.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        config.replace("lock_file = \"nfu.lock\"", "lock_file = \"locks/nfu.lock\""),
+    )
+    .unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "chore: move nfu lock under locks/"]);
+
+    // Delete flake.lock and dirty locks/nfu.lock while locks/ is read-only -> rollback --all
+    // recreates flake.lock, fails writing locks/nfu.lock, and must unlink recreated flake.lock!
+    fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
+    fs::write(
+        &locks_file,
+        "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n",
+    )
+    .unwrap();
+    let _restore_guard = RestoreDirMode(locks_dir.clone());
+    fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = h.run_nfu(&["rollback", "--all"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        !h.repo_dir.join("flake.lock").exists(),
+        "recreated flake.lock must be removed when second write fails"
+    );
+}
+
+#[test]
+fn rollback_preserves_locks_when_git_show_fails_and_handles_historically_missing_nfu_lock() {
+    let h = TestHarness::new("rollback-git-show-error");
+    let committed_nfu = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
+    fs::write(h.repo_dir.join("nfu.lock"), committed_nfu).unwrap();
+    h.git(&["add", "nfu.lock"]);
+    h.git(&["commit", "-m", "chore: commit override"]);
+
+    let dirty_flake = make_flake_lock("rev-dirty", "sha256-dirty=", "other-dirty");
+    let dirty_nfu = "{\n  \"overrides\": {\n    \"hello\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
+    fs::write(h.repo_dir.join("flake.lock"), &dirty_flake).unwrap();
+    fs::write(h.repo_dir.join("nfu.lock"), dirty_nfu).unwrap();
+
+    // Inject exit 128 only on `git show HEAD:nfu.lock`.
+    let git_wrapper = h.bin_dir.join("git");
+    fs::write(
+        &git_wrapper,
+        "#!/bin/sh\nif [ \"${1:-}\" = show ] && [ \"${2:-}\" = HEAD:nfu.lock ]; then\n  echo \"fatal: simulated git show failure\" >&2\n  exit 128\nfi\nPATH=\"${PATH#*:}\"\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let failed = h.run_nfu(&["rollback", "--all", "--json"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(h.read_flake_lock(), dirty_flake);
+    assert_eq!(h.read_nfu_lock(), dirty_nfu);
+
+    // Without the injected failure, rollback restores the committed override.
+    fs::remove_file(&git_wrapper).unwrap();
+    let recovered = json_success(h.run_nfu(&["rollback", "--all", "--json"]));
+    assert_eq!(recovered["mode"], "uncommitted");
+    assert_eq!(h.read_nfu_lock(), committed_nfu);
+
+    // Rolling back to a commit that genuinely pre-dated nfu.lock writes an empty lock.
+    let h_missing = TestHarness::new("rollback-missing-nfu-lock");
+    h_missing.git(&["rm", "nfu.lock"]);
+    h_missing.git(&["commit", "-m", "chore: pre-nfu commit without nfu.lock"]);
+    fs::write(
+        h_missing.repo_dir.join("flake.lock"),
+        make_flake_lock("rev-after", "sha256-after=", "other-after"),
+    )
+    .unwrap();
+    fs::write(h_missing.repo_dir.join("nfu.lock"), committed_nfu).unwrap();
+    h_missing.git(&["add", "flake.lock", "nfu.lock"]);
+    h_missing.git(&["commit", "-m", "chore: add nfu.lock"]);
+
+    let rb_missing = json_success(h_missing.run_nfu(&["rollback", "--all", "--json"]));
+    assert_eq!(rb_missing["mode"], "previous-lock");
+    assert_eq!(
+        h_missing.read_nfu_lock(),
+        "{\n  \"overrides\": {},\n  \"version\": 1\n}\n"
+    );
+}

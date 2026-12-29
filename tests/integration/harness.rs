@@ -1,0 +1,904 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(super) struct TestHarness {
+    pub(super) root: PathBuf,
+    pub(super) repo_dir: PathBuf,
+    pub(super) bin_dir: PathBuf,
+    pub(super) state_dir: PathBuf,
+}
+
+impl TestHarness {
+    pub(super) fn new(name: &str) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let safe_name: String = name
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let root = std::env::temp_dir().join(format!(
+            "nfu-inttest-{}-{}-{}",
+            safe_name,
+            std::process::id(),
+            id
+        ));
+        if root.exists() {
+            let _ = fs::remove_dir_all(&root);
+        }
+        let repo_dir = root.join("repo");
+        let bin_dir = root.join("fake-bin");
+        let state_dir = root.join("fake-state");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let harness = Self {
+            root,
+            repo_dir,
+            bin_dir,
+            state_dir,
+        };
+        harness.install_fake_nix();
+        harness.init_git_repo();
+        harness
+    }
+
+    fn init_git_repo(&self) {
+        self.git(&["init", "-b", "main"]);
+        self.git(&["config", "user.name", "Test User"]);
+        self.git(&["config", "user.email", "test@example.com"]);
+        fs::write(self.repo_dir.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        fs::write(
+            self.repo_dir.join("flake.lock"),
+            make_flake_lock("rev-init", "sha256-init=", "other-init"),
+        )
+        .unwrap();
+        fs::write(
+            self.repo_dir.join("nfu.lock"),
+            "{\n  \"overrides\": {},\n  \"version\": 1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            self.repo_dir.join("nfu.toml"),
+            r#"version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+secondary = "nixpkgs-stable"
+
+[targets.host]
+type = "nixos"
+attr = "nixosConfigurations.host"
+checks = true
+
+[fallback]
+enable = true
+
+[packages]
+mode = "explicit"
+include = ["qutebrowser"]
+"#,
+        )
+        .unwrap();
+        self.git(&["add", "flake.nix", "flake.lock", "nfu.lock", "nfu.toml"]);
+        self.git(&["commit", "-m", "chore: initial fixture"]);
+    }
+
+    fn install_fake_nix(&self) {
+        // Pure POSIX shell + standard utilities fake `nix` controlled by files in `state_dir`.
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+STATE_DIR="{state_dir}"
+
+# Read current repo's nixpkgs rev and qutebrowser override from $PWD
+cur_rev() {{
+  grep -A6 '"nixpkgs_3"' flake.lock 2>/dev/null | sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' | head -n 1 || true
+}}
+
+qb_override_source() {{
+  lock_file="nfu.lock"
+  if [ -f nfu.toml ]; then
+    cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
+    if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
+  fi
+  if [ ! -f "$lock_file" ]; then echo "primary"; return; fi
+  if grep -q '^  "targets": {{$' "$lock_file"; then
+    lock_content=$(sed -n '/^  "overrides": {{$/,/^  }},$/p; /^    "host": {{/,/^    }}/p' "$lock_file")
+  else
+    lock_content=$(cat "$lock_file")
+  fi
+  if printf '%s\n' "$lock_content" | grep -q '"source": "input"'; then
+    echo "stable"
+  elif printf '%s\n' "$lock_content" | grep -q '"source": "release"'; then
+    printf '%s\n' "$lock_content" | sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' | head -n 1
+  elif printf '%s\n' "$lock_content" | grep -q '"source": "last-known-good"'; then
+    rev=$(printf '%s\n' "$lock_content" | sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' | head -n 1)
+    echo "lkg:$rev"
+  else
+    echo "primary"
+  fi
+}}
+
+read_flag() {{
+  if [ -f "$STATE_DIR/$1" ]; then cat "$STATE_DIR/$1"; else echo "${{2:-}}"; fi
+}}
+
+sub="${{1:-}}"
+shift || true
+
+if [ "$sub" = "--version" ]; then
+  echo "nix (Nix) 2.36.1"
+  exit 0
+fi
+printf '%s %s\n' "$sub" "$*" >> "$STATE_DIR/nix-calls"
+
+case "$sub" in
+  flake)
+    sub2="${{1:-}}"
+    shift || true
+    case "$sub2" in
+      show)
+        if [ -f "$STATE_DIR/show-error" ]; then exit 1; fi
+        if [ -f "$STATE_DIR/show-opaque-home" ]; then
+          printf '{{"nixosConfigurations":{{"host":{{"type":"nixos-configuration"}}}},"homeConfigurations":{{"type":"unknown"}}}}\n'
+          exit 0
+        fi
+        printf '{{"nixosConfigurations":{{"host":{{}}}},"homeConfigurations":{{"home":{{}}}}}}\n'
+        exit 0
+        ;;
+      update)
+        if [ -f "$STATE_DIR/check-update-inputs" ] && [ "$#" -gt 0 ]; then
+          if [ "$1" != "--" ]; then
+            echo "fake nix: expected -- separator before inputs" >&2
+            exit 99
+          fi
+          for inp in "$@"; do
+            if [ "$inp" = "nonexistent-foo" ]; then
+              echo "warning: 'nonexistent-foo' does not match any input of this flake" >&2
+              exit 0
+            fi
+          done
+        fi
+        if [ -f "$STATE_DIR/inspect-overlay" ]; then
+          name=' configuração
+.nix '
+          [ ! -L "$name" ] && [ "$(cat "$name")" = after ] || exit 41
+          [ ! -e deleted ] && [ ! -L deleted ] || exit 42
+          [ -L changed ] && [ "$(readlink changed)" = missing ] || exit 43
+        fi
+        if [ -f "$STATE_DIR/inspect-staged" ]; then
+          git ls-files --error-unmatch -- staged-module.nix >/dev/null 2>&1 || exit 44
+          [ "$(cat staged-module.nix)" = "staged-content" ] || exit 45
+        fi
+        if [ "$(read_flag block-update)" = "1" ]; then
+          printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
+          exec sleep 60
+        fi
+        if [ -f "$STATE_DIR/pause-update" ]; then
+          printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
+          while [ ! -f "$STATE_DIR/resume-update" ]; do sleep 0.02; done
+        fi
+        if [ -f "$STATE_DIR/partial-update" ] && [ "$#" -gt 0 ]; then
+          shift # --
+          for inp in "$@"; do
+            if [ "$inp" = "nixpkgs" ] || [ "$inp" = "dep" ]; then
+              sed -i 's/"rev": "rev-init"/"rev": "rev-1"/g; s/"narHash": "sha256-init="/"narHash": "sha256-1="/g' flake.lock
+            elif [ "$inp" = "other" ]; then
+              sed -i 's/"rev": "other-init"/"rev": "other-2"/g; s/"narHash": "sha256-other-init="/"narHash": "sha256-other-2="/g' flake.lock
+            fi
+          done
+          exit 0
+        fi
+        next_lock="$STATE_DIR/next-flake.lock"
+        if [ -f "$next_lock" ]; then
+          cp "$next_lock" flake.lock
+        fi
+        exit 0
+        ;;
+      check)
+        rev="$(cur_rev)"
+        src="$(qb_override_source)"
+        if [ "$(read_flag fail-check-rev)" = "$rev" ] && [ "$src" = "primary" ]; then
+          echo "error: flake check failed on $rev" >&2
+          exit 1
+        fi
+        exit 0
+        ;;
+      metadata)
+        if [ -f "$STATE_DIR/relock" ]; then
+          echo "error: updating input 'new-dep' is required; lock file changes are forbidden" >&2
+          exit 1
+        fi
+        if echo "$*" | grep -q 'github:'; then
+          rev=$(echo "$*" | sed 's|.*/||')
+          printf '{{"locked":{{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"%s","narHash":"sha256-pin="}}}}\n' "$rev"
+          exit 0
+        fi
+        printf '{{"path":"."}}\n'
+        exit 0
+        ;;
+    esac
+    ;;
+  eval)
+    all_args="$*"
+    if echo "$all_args" | grep -q '\.passthru\.nfuInput'; then
+      if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
+      lock_file="nfu.lock"
+      if [ -f nfu.toml ]; then
+        cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
+        if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
+      fi
+      sed -n 's/.*"input": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1
+      exit 0
+    fi
+    if echo "$all_args" | grep -q '\.passthru\.nfuNarHash'; then
+      if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
+      lock_file="nfu.lock"
+      if [ -f nfu.toml ]; then
+        cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
+        if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
+      fi
+      sed -n 's/.*"narHash": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1
+      exit 0
+    fi
+    if echo "$all_args" | grep -q ".#homeConfigurations" && echo "$all_args" | grep -q "builtins.attrNames"; then
+      printf '["user@generic","user@host"]\n'
+      exit 0
+    fi
+    if echo "$all_args" | grep -q 'passthru.nfuRevision'; then
+      if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
+      pinned="$(qb_override_source)"
+      echo "${{pinned#lkg:}}"
+      exit 0
+    fi
+    if echo "$all_args" | grep -q 'editor\.version'; then
+      if [ -f "$STATE_DIR/fail-editor-version" ]; then
+        echo "error: attribute 'version' missing" >&2
+        exit 1
+      fi
+      echo 2.0.0
+      exit 0
+    fi
+    if echo "$all_args" | grep -Eq '(qutebrowser|firefox)\.version'; then
+      echo 3.6.0
+      exit 0
+    fi
+    if echo "$all_args" | grep -q ".outPath"; then
+      rev="$(cur_rev)"
+      src="$(qb_override_source)"
+      printf '/nix/store/out-%s-%s-qutebrowser\n' "$rev" "$src"
+      exit 0
+    fi
+    if echo "$all_args" | grep -q -- "--apply builtins\.isAttrs$"; then
+      if [ "$(read_flag fail-local-module)" = "1" ]; then
+        echo "error: syntax error, unexpected '}}', at hosts/host/default.nix:12:1" >&2
+        exit 1
+      fi
+      if echo "$all_args" | grep -q "absentRoot"; then
+        echo "error: flake does not provide attribute 'absentRoot'" >&2
+        exit 1
+      fi
+      if echo "$all_args" | grep -q "scalarRoot"; then
+        printf 'false\n'
+        exit 0
+      fi
+      printf 'true\n'
+      exit 0
+    fi
+    if ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "hello\.drvPath"; then
+      echo "error: unexpected hello.drvPath preflight" >&2
+      exit 1
+    fi
+    if ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "\.drvPath"; then
+      src="$(qb_override_source)"
+      if echo "$all_args" | grep -q "editor\.drvPath" && [ "$src" = "stable" ] && [ -f "$STATE_DIR/fail-secondary-editor-drv" ]; then
+        echo "error: attribute 'editor' missing from stable" >&2
+        exit 1
+      fi
+      printf '/nix/store/11111111111111111111111111111111-pkg.drv\n'
+      exit 0
+    fi
+    if echo "$all_args" | grep -q "_internal.spec"; then
+      echo "error: flake does not provide attribute 'config.programs.nfu._internal.spec'" >&2
+      exit 1
+    fi
+    if echo "$all_args" | grep -q "\.#tools"; then
+      if [ -f "$STATE_DIR/missing-editor-in-tools" ]; then
+        printf '[{{"attr":"editor","checkAttr":"editor","allowLocalBuild":false,"evalOk":false,"drvPath":"","version":""}}]\n'
+      else
+        printf '[{{"attr":"editor","checkAttr":"editor","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/66666666666666666666666666666666-editor.drv","version":"1.0.0"}}]\n'
+      fi
+      exit 0
+    fi
+    if echo "$all_args" | grep -Eq 'nixosConfigurations\.(host|other|laptop)\.pkgs'; then
+      rev="$(cur_rev)"
+      allow_local="false"
+      if echo "$all_args" | grep -q '"qutebrowser" = {{ allowLocalBuild = true;'; then
+        allow_local="true"
+      fi
+      if echo "$all_args" | grep -q '"editor"'; then
+        printf '[{{"attr":"editor","checkAttr":"check","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/55555555555555555555555555555555-check-%s.drv","version":"1.0.0"}}]\n' "$rev"
+      elif echo "$all_args" | grep -q '"firefox"'; then
+        allow_local="false"
+        if echo "$all_args" | grep -q '"firefox" = {{ allowLocalBuild = true;'; then
+          allow_local="true"
+        fi
+        printf '[{{"attr":"firefox","checkAttr":"firefox","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-firefox-%s.drv","version":"1.0"}}]\n' "$allow_local" "$rev"
+      elif echo "$all_args" | grep -q '"hello"'; then
+        printf '[{{"attr":"hello","checkAttr":"hello","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/00000000000000000000000000000000-hello-%s.drv","version":"2.12.1"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev" "$allow_local" "$rev"
+      else
+        printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$allow_local" "$rev"
+      fi
+      exit 0
+    fi
+    if echo "$all_args" | grep -q "nixosConfigurations.host" && echo "$all_args" | grep -q "mkTagOverlay"; then
+      rev="$(cur_rev)"
+      if [ -f packages.txt ] && grep -q "fclones" packages.txt; then
+        printf '{{"packages":[{{"attr":"fclones","checkAttr":"fclones","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/44444444444444444444444444444444-fclones-%s.drv","version":"0.35.0"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}],"incomplete":false}}\n' "$rev" "$rev"
+      else
+        printf '{{"packages":[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}],"incomplete":false}}\n' "$rev"
+      fi
+      exit 0
+    fi
+    ;;
+  config)
+    sub2="${{1:-}}"
+    key="${{2:-}}"
+    if [ "$sub2" = "show" ] && [ "$key" = "--json" ]; then
+      read_flag effective-nix-config '{{"system":{{"value":"fixture"}}}}'
+      exit 0
+    fi
+    if [ "$sub2" = "show" ] && [ "$key" = "substituters" ]; then
+      printf 'https://cache.nixos.org https://custom.cachix.org\n'
+      exit 0
+    fi
+    exit 0
+    ;;
+  path-info)
+    all_args="$*"
+    if [ -f "$STATE_DIR/archive" ]; then
+      echo "$*" >> "$STATE_DIR/queries"
+      if [ -f "$STATE_DIR/inconclusive" ]; then echo "error: failed to connect" >&2; exit 1; fi
+      if [ ! -f "$STATE_DIR/allow-bbbb" ] && echo "$*" | grep -q 'bbbbbbbbbbbb'; then
+        echo "error: path '/nix/store/python3.14-pykeepass-4.2.0' is not valid" >&2
+        exit 1
+      fi
+    fi
+    if echo "$all_args" | grep -q -- "--recursive"; then
+      # Simulate split closure: neither cache alone has the full recursive closure for rev-SPLIT:primary.
+      if echo "$all_args" | grep -q "out-rev-SPLIT-primary-qutebrowser"; then
+        exit 1
+      fi
+      if echo "$all_args" | grep -q "out-rev-MISS-primary-qutebrowser"; then
+        exit 1
+      fi
+      exit 0
+    fi
+    if echo "$all_args" | grep -q -- "--json"; then
+      if echo "$all_args" | grep -q "https://custom.cachix.org"; then
+        if echo "$all_args" | grep -q "out-rev-SPLIT-primary-qutebrowser"; then
+          printf '{{"/nix/store/out-rev-SPLIT-primary-qutebrowser":{{"references":["/nix/store/base-glibc"]}}}}\n'
+          exit 0
+        fi
+        if echo "$all_args" | grep -q "out-rev-MISS-primary-qutebrowser"; then
+          printf '{{"/nix/store/out-rev-MISS-primary-qutebrowser":{{"references":["/nix/store/missing-dep"]}}}}\n'
+          exit 0
+        fi
+        printf '{{}}\n'
+        exit 0
+      fi
+      if echo "$all_args" | grep -q "https://cache.nixos.org"; then
+        if echo "$all_args" | grep -q "/nix/store/base-glibc"; then
+          printf '{{"/nix/store/base-glibc":{{"references":[]}}}}\n'
+          exit 0
+        fi
+        printf '{{}}\n'
+        exit 0
+      fi
+    fi
+    exit 1
+    ;;
+  build)
+    all_args="$*"
+    rev="$(cur_rev)"
+    src="$(qb_override_source)"
+    if echo "$all_args" | grep -q '\.default-missing'; then
+      echo "error: flake does not provide attribute default-missing" >&2
+      exit 1
+    fi
+    if echo "$all_args" | grep -q -- "--dry-run"; then
+      if echo "$all_args" | grep -q '\.pkgs\.'; then
+        printf '%s %s\n' "$src" "$all_args" >> "$STATE_DIR/probed-packages"
+      fi
+      if [ "$src" = "stable" ] && [ -f "$STATE_DIR/secondary-network-error" ]; then
+        echo "error: unable to download stable cache data: Couldn't resolve host name" >&2
+        exit 1
+      fi
+      if [ "$(read_flag network-error)" = "1" ]; then
+        echo "warning: unable to download 'https://cache.nixos.org/abc.narinfo': Couldn't resolve host name (6)" >&2
+        echo "these 1 derivations will be built:" >&2
+        echo "  /nix/store/11111111111111111111111111111111-qutebrowser-$rev.drv" >&2
+        exit 0
+      fi
+      # Check scenario table by rev + src when qutebrowser, fclones, or check is requested
+      if echo "$all_args" | grep -q "fclones"; then
+        rule_key="$rev:fclones:$src"
+        rule="$(read_flag "rule-$rule_key" "ok")"
+      elif echo "$all_args" | grep -q "\.check"; then
+        rule="$(read_flag "rule-check-$src" "ok")"
+      elif echo "$all_args" | grep -Eq "qutebrowser|firefox"; then
+        rule_key="$rev:$src"
+        rule="$(read_flag "rule-$rule_key" "ok")"
+      else
+        rule="ok"
+      fi
+      if [ "$rule" = "cache-miss" ]; then
+        if echo "$all_args" | grep -q "fclones"; then
+          echo "these 1 derivations will be built:" >&2
+          echo "  /nix/store/44444444444444444444444444444444-fclones-$rev.drv" >&2
+        else
+          echo "these 2 derivations will be built:" >&2
+          echo "  /nix/store/22222222222222222222222222222222-python3.13-pykeepass-4.2.0.drv" >&2
+          echo "  /nix/store/11111111111111111111111111111111-qutebrowser-$rev.drv" >&2
+        fi
+        exit 0
+      elif [ "$rule" = "eval-fail" ]; then
+        echo "error: package qutebrowser is marked as broken" >&2
+        exit 1
+      else
+        echo "these 1 paths will be fetched (2.0 MiB download, 8.0 MiB unpacked):" >&2
+        echo "  /nix/store/33333333333333333333333333333333-qutebrowser" >&2
+        if [ -f "$STATE_DIR/require-binary-only" ] && echo "$all_args" | grep -q '\.pkgs\.firefox'; then
+          printf '[{{"drvPath":"/nix/store/11111111111111111111111111111111-firefox.drv","outputs":{{"out":"/nix/store/33333333333333333333333333333333-firefox-binary"}}}}]\n'
+        fi
+        exit 0
+      fi
+    else
+      module_package=false
+      if echo "$all_args" | grep -Eq '\.pkgs\.|/nix/store/33333333333333333333333333333333-firefox-binary'; then
+        module_package=true
+        printf '%s %s\n' "$src" "$all_args" >> "$STATE_DIR/realized-packages"
+        if [ -f "$STATE_DIR/require-history-absent-on-package-build" ] && [ -s "$STATE_DIR/../repo/.git/nfu/history.jsonl" ]; then
+          echo "error: approval was written before package realization" >&2
+          exit 96
+        fi
+        if [ -f "$STATE_DIR/require-binary-only" ]; then
+          case "$all_args" in
+            *"--max-jobs 0"*"builders  "*"/nix/store/33333333333333333333333333333333-firefox-binary"*) ;;
+            *)
+              touch "$STATE_DIR/source-builder-ran"
+              exit 97
+              ;;
+          esac
+          echo "error: substitute retrieval failed" >&2
+          exit 1
+        fi
+        if [ -f "$STATE_DIR/fail-explicit-build" ]; then
+          echo "error: editor realization failed" >&2
+          exit 1
+        fi
+      else
+        cp flake.lock "$STATE_DIR/built-flake.lock"
+        lock_file=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
+        cp "${{lock_file:-nfu.lock}}" "$STATE_DIR/built-nfu.lock"
+        if [ -f "$STATE_DIR/block-build" ]; then
+          printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
+          while [ ! -f "$STATE_DIR/resume-build" ]; do sleep 0.02; done
+        fi
+      fi
+      if [ -f "$STATE_DIR/otp-test" ]; then
+        echo "error: Cannot build '/nix/store/abc-python3.14-pykeepass-4.2.0.drv'." >&2
+        echo "       > FAILED tests/test_otp.py::test_decode_secret" >&2
+        echo "       > E ValueError: OTP secret must be at least 80 bits after decoding" >&2
+        echo "error: Cannot build '/nix/store/def-qutebrowser-3.7.0.drv'." >&2
+        echo "error: Cannot build '/nix/store/xyz-nixos-system-host.drv'." >&2
+        exit 1
+      fi
+      if [ -f "$STATE_DIR/require-local-nix" ]; then
+        if [ ! -f local.nix ] || ! git ls-files --error-unmatch -- local.nix >/dev/null 2>&1; then
+          echo "error: local.nix missing from flake" >&2
+          exit 1
+        fi
+      fi
+      if [ -f "$STATE_DIR/inspect-index-states" ]; then
+        git ls-files --error-unmatch -- added.nix >/dev/null 2>&1 || exit 51
+        [ "$(cat added.nix)" = "edited-am" ] || exit 52
+        [ ! -e deleted-staged.nix ] && ! git ls-files --error-unmatch -- deleted-staged.nix >/dev/null 2>&1 || exit 53
+        [ ! -e old.nix ] && ! git ls-files --error-unmatch -- old.nix >/dev/null 2>&1 || exit 54
+        git ls-files --error-unmatch -- new.nix >/dev/null 2>&1 || exit 55
+        [ "$(cat new.nix)" = "moved" ] || exit 56
+        [ "$(cat tracked.nix)" = "edited-tracked" ] || exit 57
+        [ ! -e local.nix ] && ! git ls-files --error-unmatch -- local.nix >/dev/null 2>&1 || exit 58
+      fi
+      if [ -f "$STATE_DIR/inspect-untracked-lock" ]; then
+        git ls-files --error-unmatch -- nfu.lock >/dev/null 2>&1 || exit 61
+        [ ! -e local.nix ] && ! git ls-files --error-unmatch -- local.nix >/dev/null 2>&1 || exit 62
+        [ "$(cat default.nix)" = "unstaged-edit" ] || exit 63
+        [ -L link.nix ] && [ "$(readlink link.nix)" = "target-b" ] || exit 64
+      fi
+      # Actual full or package build
+      rule_key="$rev:$src"
+      rule="$(read_flag "build-$rule_key" "ok")"
+      if [ "$module_package" = "true" ] && [ -f "$STATE_DIR/fail-target-only" ]; then
+        rule="ok"
+      fi
+      if [ "$rule" = "network" ]; then
+        echo "checking substituter for $rule_key"
+        echo "error: unable to download narinfo: Couldn't resolve host name (6)" >&2
+        echo "build ended without a cache result" >&2
+        exit 1
+      elif [ "$rule" = "fail" ]; then
+        echo "error: build failed for $rule_key" >&2
+        exit 1
+      fi
+      while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--out-link" ]; then
+          shift
+          ln -sfn /nix/store/55555555555555555555555555555555-fixture "$1"
+        fi
+        shift
+      done
+      exit 0
+    fi
+    ;;
+esac
+
+echo "fake nix: unhandled args: $sub $*" >&2
+exit 1
+"#,
+            state_dir = self.state_dir.display()
+        );
+        let nix_path = self.bin_dir.join("nix");
+        fs::write(&nix_path, script).unwrap();
+        let mut perms = fs::metadata(&nix_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&nix_path, perms).unwrap();
+        let nix_store = self.bin_dir.join("nix-store");
+        fs::write(
+            &nix_store,
+            format!(
+                "#!/bin/sh\nset -eu\n[ \"$1\" = --realise ] && [ \"$3\" = --add-root ] && [ \"$5\" = --indirect ]\nif [ -f '{}/require-history-absent-on-output-link' ] && [ -s '{}/.git/nfu/history.jsonl' ]; then exit 94; fi\nln -sfn \"$2\" \"$4\"\nprintf '%s\\n' \"$4\"\n",
+                self.state_dir.display(),
+                self.repo_dir.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(nix_store, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    pub(super) fn set_state(&self, name: &str, value: &str) {
+        fs::write(self.state_dir.join(name), value).unwrap();
+    }
+
+    pub(super) fn clear_state(&self, name: &str) {
+        let _ = fs::remove_file(self.state_dir.join(name));
+    }
+
+    pub(super) fn set_next_flake_lock(&self, rev: &str, nar_hash: &str, other_rev: &str) {
+        self.set_state(
+            "next-flake.lock",
+            &make_flake_lock(rev, nar_hash, other_rev),
+        );
+    }
+
+    pub(super) fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(&self.repo_dir)
+            .args(args)
+            .output()
+            .expect("git exec");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    pub(super) fn nfu_command(&self, args: &[&str]) -> Command {
+        let mut command = self.command(env!("CARGO_BIN_EXE_nfu"));
+        command.args(args);
+        command
+    }
+
+    pub(super) fn command(&self, bin: &str) -> Command {
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", self.bin_dir.display(), old_path);
+        let mut command = Command::new(bin);
+        command.current_dir(&self.repo_dir).env("PATH", new_path);
+        command
+    }
+
+    pub(super) fn run_nfu(&self, args: &[&str]) -> Output {
+        self.nfu_command(args).output().expect("run nfu")
+    }
+
+    pub(super) fn read_nfu_lock(&self) -> String {
+        fs::read_to_string(self.repo_dir.join("nfu.lock")).unwrap()
+    }
+
+    pub(super) fn read_flake_lock(&self) -> String {
+        fs::read_to_string(self.repo_dir.join("flake.lock")).unwrap()
+    }
+
+    pub(super) fn has_any_nfu_ref(&self) -> bool {
+        !self.git(&["for-each-ref", "refs/nfu"]).trim().is_empty()
+    }
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+pub(super) fn make_flake_lock(nixpkgs_rev: &str, nar_hash: &str, other_rev: &str) -> String {
+    format!(
+        r#"{{
+  "nodes": {{
+    "child_other": {{
+      "locked": {{
+        "narHash": "sha256-child-{other_rev}=",
+        "owner": "example",
+        "repo": "child",
+        "rev": "child-{other_rev}",
+        "type": "github"
+      }}
+    }},
+    "nixpkgs-stable": {{
+      "locked": {{
+        "narHash": "sha256-stable-hash=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "stable-rev-2611",
+        "type": "github"
+      }}
+    }},
+    "nixpkgs_3": {{
+      "locked": {{
+        "narHash": "{nar_hash}",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "{nixpkgs_rev}",
+        "type": "github"
+      }}
+    }},
+    "other": {{
+      "inputs": {{
+        "child": "child_other"
+      }},
+      "locked": {{
+        "narHash": "sha256-{other_rev}=",
+        "owner": "example",
+        "repo": "other",
+        "rev": "{other_rev}",
+        "type": "github"
+      }}
+    }},
+    "root": {{
+      "inputs": {{
+        "nixpkgs": "nixpkgs_3",
+        "nixpkgs-stable": "nixpkgs-stable",
+        "other": "other"
+      }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}
+"#
+    )
+}
+
+pub(super) const FIXTURE_OUT_PATH: &str = "/nix/store/55555555555555555555555555555555-fixture";
+pub(super) const SYSTEM_INSTALLABLE: &str =
+    ".#nixosConfigurations.host.config.system.build.toplevel";
+
+pub(super) fn success(out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "exit {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+pub(super) fn failure(out: Output, code: i32) -> String {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    String::from_utf8(out.stderr).unwrap()
+}
+
+pub(super) fn json_success(out: Output) -> serde_json::Value {
+    let stdout = success(out);
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\n{stdout}"))
+}
+
+pub(super) fn history_path(h: &TestHarness) -> PathBuf {
+    h.repo_dir.join(".git/nfu/history.jsonl")
+}
+
+pub(super) fn history_records(h: &TestHarness) -> Vec<serde_json::Value> {
+    fs::read_to_string(history_path(h))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+pub(super) fn nix_calls(h: &TestHarness) -> Vec<String> {
+    fs::read_to_string(h.state_dir.join("nix-calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn target_realizations(calls: &[String], installable: &str) -> usize {
+    calls
+        .iter()
+        .filter(|line| {
+            line.starts_with("build ") && line.contains(installable) && !line.contains("--dry-run")
+        })
+        .count()
+}
+
+pub(super) fn rewrite_config(h: &TestHarness, edit: impl FnOnce(String) -> String) {
+    let path = h.repo_dir.join("nfu.toml");
+    let updated = edit(fs::read_to_string(&path).unwrap());
+    fs::write(path, updated).unwrap();
+}
+
+pub(super) fn stable_override_bytes(attr: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": 1,
+        "overrides": {
+            (attr): {
+                "source": "input",
+                "input": "nixpkgs-stable",
+                "reason": "cache-miss",
+            },
+        },
+    }))
+    .unwrap()
+}
+
+pub(super) fn write_stable_override(h: &TestHarness, attr: &str) {
+    fs::write(h.repo_dir.join("nfu.lock"), stable_override_bytes(attr)).unwrap();
+}
+
+pub(super) fn removal_reason<'a>(report: &'a serde_json::Value, package: &str) -> &'a str {
+    report["transitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["package"] == package && change["kind"] == "removed")
+        .unwrap_or_else(|| panic!("missing removal of {package}: {report}"))["reason"]
+        .as_str()
+        .unwrap()
+}
+
+pub(super) fn verify_concurrent_base_changes(stage: &str, pause_flag: &str) {
+    for changed in ["HEAD", "flake.lock", "nfu.lock"] {
+        let h = TestHarness::new(&format!("{stage}-race-{changed}"));
+        h.set_next_flake_lock("rev-prepared", "sha256-prepared=", "other-prepared");
+        h.set_state(pause_flag, "1");
+        let mut child = h
+            .nfu_command(&[stage, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let marker = h.state_dir.join("active-worktree");
+        let started = Instant::now();
+        while !marker.is_file() {
+            if started.elapsed() > Duration::from_secs(10) || child.try_wait().unwrap().is_some() {
+                h.set_state(&format!("resume-{stage}"), "1");
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!(
+                    "no {stage} worktree at hook: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if changed == "HEAD" {
+            h.git(&[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "test: advance HEAD during operation",
+            ]);
+        } else {
+            let path = h.repo_dir.join(changed);
+            let mut external = fs::read_to_string(&path).unwrap();
+            external.push_str("\n  \n");
+            fs::write(path, external).unwrap();
+        }
+        let expected = (
+            h.git(&["rev-parse", "HEAD"]),
+            h.read_flake_lock(),
+            h.read_nfu_lock(),
+        );
+        h.set_state(&format!("resume-{stage}"), "1");
+        let stderr = failure(child.wait_with_output().unwrap(), 1);
+        assert!(
+            stderr.contains(changed) && stderr.contains("concurrent"),
+            "{stderr}"
+        );
+        assert_eq!(
+            expected,
+            (
+                h.git(&["rev-parse", "HEAD"]),
+                h.read_flake_lock(),
+                h.read_nfu_lock()
+            )
+        );
+        assert!(!history_path(&h).exists());
+    }
+}
+
+pub(super) fn archive_fixture() -> TestHarness {
+    let h = TestHarness::new("archive");
+    let config = h.repo_dir.join("nfu.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        original.replace(
+            "[fallback]\nenable = true",
+            "[fallback]\nenable = true\norder = [\"primary\", \"cache:https://cache.nixos.org\", \"last_known_good\"]",
+        ),
+    )
+    .unwrap();
+    h.git(&["commit", "-am", "test: opt into archived releases"]);
+    let curl = h.bin_dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+for url do :; done
+case "$url" in
+  *bbbbbbbbbbbb/git-revision) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+  *cccccccccccc/git-revision) echo cccccccccccccccccccccccccccccccccccccccc ;;
+  *aaaaaaaaaaaa/git-revision) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
+  *list-type=2*)
+    echo '<ListBucketResult><IsTruncated>false</IsTruncated>
+    <CommonPrefixes><Prefix>nixos/unstable/nixos-26.11pre103.aaaaaaaaaaaa/</Prefix></CommonPrefixes>
+    <CommonPrefixes><Prefix>nixos/unstable/nixos-26.11pre101.cccccccccccc/</Prefix></CommonPrefixes>
+    <CommonPrefixes><Prefix>nixos/unstable/nixos-26.11pre102.bbbbbbbbbbbb/</Prefix></CommonPrefixes></ListBucketResult>' ;;
+  *) echo "unexpected archive URL $url" >&2; exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let rev = "a".repeat(40);
+    let mut candidate: serde_json::Value =
+        serde_json::from_str(&make_flake_lock(&rev, "sha256-new=", "other-A")).unwrap();
+    candidate["nodes"]["nixpkgs_3"]["original"] = serde_json::json!({"type":"github","owner":"NixOS","repo":"nixpkgs","ref":"nixos-unstable"});
+    h.set_state(
+        "next-flake.lock",
+        &serde_json::to_string_pretty(&candidate).unwrap(),
+    );
+    h.set_state("archive", "1");
+    h.set_state(&format!("rule-{rev}:primary"), "cache-miss");
+    h
+}
