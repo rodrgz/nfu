@@ -342,6 +342,9 @@ fn join_reader(reader: Reader, program: &str) -> Result<Vec<u8>, ProcessError> {
 }
 
 fn wait_for_exit(child: &mut SupervisedChild, program: &str) -> Result<(), ProcessError> {
+    // Most commands are Git calls that take a few milliseconds, and preparation
+    // runs hundreds of them. Start with a short pause and double it.
+    let mut pause = Duration::from_millis(1);
     loop {
         // Check the sticky flag before observing exit status. A signal racing
         // with a fast child must still unwind as an interruption.
@@ -351,7 +354,8 @@ fn wait_for_exit(child: &mut SupervisedChild, program: &str) -> Result<(), Proce
         if child.exited().map_err(|source| io_err(program, source))? {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(u64::from(POLL_MS)));
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(u64::from(POLL_MS)));
     }
 }
 
@@ -434,6 +438,24 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"out");
         assert_eq!(output.stderr, b"err");
+    }
+
+    #[test]
+    fn a_short_command_does_not_wait_for_a_whole_poll_interval() {
+        let temp = tempfile::tempdir().unwrap();
+        // The best of several runs, so that a busy machine can't fail the test.
+        let fastest = (0..10)
+            .map(|_| {
+                let start = Instant::now();
+                run_command(temp.path(), "sleep", ["0.002"], false).unwrap();
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(
+            fastest < Duration::from_millis(u64::from(POLL_MS)),
+            "{fastest:?}"
+        );
     }
 
     #[test]
