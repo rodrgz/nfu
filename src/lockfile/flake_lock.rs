@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use super::{LockfileError, Result};
 
-const ALLOWED_LOCKED_FIELDS: &[&str] = &[
+pub(super) const ALLOWED_LOCKED_FIELDS: &[&str] = &[
     "type", "owner", "repo", "rev", "narHash", "url", "host", "dir", "ref", "path",
 ];
 

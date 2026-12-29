@@ -1,0 +1,18 @@
+{
+  "overrides": {},
+  "targets": {
+    "host": {
+      "overrides": {}
+    },
+    "inactive": {
+      "overrides": {
+        "hello": {
+          "extra": null,
+          "input": "nixpkgs-stable",
+          "source": "input"
+        }
+      }
+    }
+  },
+  "version": 1
+}

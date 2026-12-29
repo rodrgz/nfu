@@ -1,0 +1,9 @@
+{
+  "overrides": {
+    "hello": {
+      "input": "\u00a0",
+      "source": "input"
+    }
+  },
+  "version": 1
+}

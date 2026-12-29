@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    TestHarness, json_success, reject_non_regular_files, rewrite_config, success,
+    TestHarness, failure, json_success, reject_non_regular_files, rewrite_config, success,
 };
 
 #[test]
@@ -249,5 +249,67 @@ fn commands_preserve_head_and_index() {
             original_index,
             "{stage}"
         );
+    }
+}
+
+#[test]
+fn invalid_nfu_lock_schema_fails_status_update_and_build_without_mutating_locks() {
+    let cases = [
+        (
+            "unknown-root",
+            r#"{"version":1,"overrides":{},"extra":true}"#,
+            "unexpected field 'extra'",
+        ),
+        (
+            "unknown-inactive-target",
+            r#"{"version":1,"overrides":{},"targets":{"host":{"overrides":{}},"inactive":{"overrides":{},"extra":null}}}"#,
+            "unexpected field 'targets.inactive.extra'",
+        ),
+        (
+            "float-version",
+            r#"{"version":1.0,"overrides":{}}"#,
+            "version",
+        ),
+        (
+            "unknown-locked-field",
+            r#"{"version":1,"overrides":{"qutebrowser":{"source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","narHash":"sha256-test=","lastModified":1700000000}}}}"#,
+            "unexpected field 'overrides.qutebrowser.locked.lastModified'",
+        ),
+        (
+            "rewrite-triggering-unknown-override-field",
+            r#"{"version":1,"overrides":{"qutebrowser":{"source":"input","input":"nixpkgs-stable","extra":"drop-me"}}}"#,
+            "unexpected field 'overrides.qutebrowser.extra'",
+        ),
+    ];
+
+    for (label, bad_lock, expected_err) in cases {
+        let h = TestHarness::new(&format!("invalid-lock-{label}"));
+        h.set_next_flake_lock("rev-rewrite", "sha256-rewrite=", "other-rewrite");
+        fs::write(h.repo_dir.join("nfu.lock"), bad_lock).unwrap();
+        let before_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
+        let before_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
+
+        for cmd in [
+            vec!["status", "--json"],
+            vec!["update", "--json"],
+            vec!["update", "--locked", "--json"],
+            vec!["build", "--json"],
+        ] {
+            let stderr = failure(h.run_nfu(&cmd), 1);
+            assert!(
+                stderr.contains(expected_err),
+                "{label} {cmd:?}: expected '{expected_err}' in '{stderr}'"
+            );
+            assert_eq!(
+                fs::read(h.repo_dir.join("flake.lock")).unwrap(),
+                before_flake,
+                "{label} {cmd:?} mutated flake.lock"
+            );
+            assert_eq!(
+                fs::read(h.repo_dir.join("nfu.lock")).unwrap(),
+                before_nfu,
+                "{label} {cmd:?} mutated nfu.lock"
+            );
+        }
     }
 }

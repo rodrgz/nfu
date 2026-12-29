@@ -1,0 +1,16 @@
+{
+  "overrides": {
+    "hello": {
+      "locked": {
+        "lastModified": 1700000000,
+        "narHash": "sha256-test=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "type": "github"
+      },
+      "source": "release"
+    }
+  },
+  "version": 1
+}

@@ -1,0 +1,22 @@
+{
+  "overrides": {},
+  "targets": {
+    "host": {
+      "overrides": {}
+    },
+    "inactive": {
+      "overrides": {
+        "hello": {
+          "locked": {
+            "extra": null,
+            "narHash": "sha256-test=",
+            "path": "/example/nixpkgs",
+            "type": "path"
+          },
+          "source": "last-known-good"
+        }
+      }
+    }
+  },
+  "version": 1
+}

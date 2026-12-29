@@ -113,7 +113,19 @@ A package policy with `allow_local_build = true` permits a deferred local build 
 
 The channel comes from the original reference and resolved GitHub source for NixOS/nixpkgs in the candidate lock. The CLI reads the public nix-releases S3 index using curl, verifies full revisions and asks Nix for their fixed sources. It shares listing pages and pins across probes. Forks, ambiguous channels and candidates absent from the archive skip this step. Use `-v` to see policy sources, revisions, rejected attempts and listing costs. The lookup uses no Git history walk and needs no npc installation.
 
-Apply the overlay to the same package set the target exposes, including when setting `applyOverlay = false`. The CLI checks the pinned revision on the selected package. Commit both locks. Lock format 1 accepts `source = "release"`. The overlay uses the stored revision and narHash directly, so another checkout can build without the CLI, the release index or local history.
+Apply the overlay to the same package set the target exposes, including when setting `applyOverlay = false`. The CLI checks the pinned revision on the selected package. Commit both locks. The overlay uses the stored `rev`/`narHash` directly, so another checkout can build without the CLI, the release index or local history.
+
+`nfu.lock` v1 uses a strict closed schema: `version` must be the JSON integer `1` (floats such as `1.0` are rejected), `"input"` sources require at least one character outside the Unicode `White_Space` set (preserving valid names verbatim), and unknown keys (including `null` values) are rejected at every level across all targets (including inactive targets) by both the CLI and `nfu.lib.readLock`:
+
+| Object | Allowed keys |
+| --- | --- |
+| Root | `version`, `overrides`, `targets` |
+| `targets.<target>` | `overrides` |
+| Every override | `source`, `reason`, `detail`, `candidateNixpkgsRev`, plus the variant keys below |
+| `source = "input"` | `input` |
+| `source = "release"` | `locked` |
+| `source = "last-known-good"` | `locked`, `approvedCommit` |
+| `locked` | `type`, `owner`, `repo`, `rev`, `narHash`, `url`, `host`, `dir`, `ref`, `path` |
 
 When `order` is omitted, the default order is `["primary", "last_known_good", "secondary"]` if `inputs.secondary` is configured, and `["primary", "last_known_good"]` when `inputs.secondary` is omitted or null. Unknown keys in `[fallback]` fail configuration parsing.
 

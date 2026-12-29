@@ -1,0 +1,14 @@
+{
+  "overrides": {},
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "input": "\u2003\u00a0",
+          "source": "input"
+        }
+      }
+    }
+  },
+  "version": 1
+}

@@ -653,6 +653,114 @@ in
         )).success;
       message = "unsupported override source must fail validation";
     }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 1.0;
+            overrides = { };
+          }
+        )).success;
+      message = "float version 1.0 must fail readLock on parsed attrsets";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 1;
+            overrides.hello = {
+              source = "input";
+              input = builtins.fromJSON ''"\u2003"'';
+            };
+          }
+        )).success;
+      message = "Unicode White_Space-only input must fail readLock on parsed attrsets";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 1;
+            targets.host.overrides.hello = {
+              source = "input";
+              input = builtins.fromJSON ''"\u00a0"'';
+            };
+          }
+        )).success;
+      message = "target-scoped Unicode White_Space-only input must fail readLock";
+    }
+    {
+      condition =
+        let
+          visible = builtins.fromJSON ''"\u2003nixpkgs-stable\u00a0"'';
+          parsed = nfuLib.readLock {
+            version = 1;
+            overrides.hello = {
+              source = "input";
+              input = visible;
+            };
+          };
+        in
+        parsed.overrides.hello.input == visible;
+      message = "input with visible characters and surrounding Unicode White_Space must preserve exact value";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 1;
+            extra = null;
+          }
+        )).success;
+      message = "unknown root null field must fail readLock";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 1;
+            targets.inactive = {
+              overrides = { };
+              extra = "nope";
+            };
+          }
+        )).success;
+      message = "unknown inactive target field must fail readLock";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 1;
+            overrides.hello = {
+              source = "input";
+              input = "nixpkgs-stable";
+              extra = 1;
+            };
+          }
+        )).success;
+      message = "unknown override field must fail readLock";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.readLock {
+            version = 1;
+            overrides.hello = {
+              source = "release";
+              locked = {
+                type = "github";
+                owner = "NixOS";
+                repo = "nixpkgs";
+                rev = "abc";
+                narHash = "sha256-test=";
+                lastModified = 1700000000;
+              };
+            };
+          }
+        )).success;
+      message = "unknown field in locked source must fail readLock";
+    }
   ];
 
   nfu-lib-overlay = mkCheck "nfu-lib-overlay" [
@@ -752,6 +860,23 @@ in
           ).foo
         )).success;
       message = "mkOverlay must fail cleanly when nested override parent is not an attribute set";
+    }
+    {
+      condition =
+        !(builtins.tryEval (
+          nfuLib.mkOverlay {
+            inputs = { };
+            target = "host";
+            lockFile = {
+              version = 1;
+              targets = {
+                host.overrides = { };
+                inactive.extra = null;
+              };
+            };
+          }
+        )).success;
+      message = "mkOverlay must reject unknown fields even in inactive targets";
     }
   ];
 

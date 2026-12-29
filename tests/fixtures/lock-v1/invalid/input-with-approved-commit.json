@@ -1,0 +1,10 @@
+{
+  "overrides": {
+    "hello": {
+      "approvedCommit": null,
+      "input": "nixpkgs-stable",
+      "source": "input"
+    }
+  },
+  "version": 1
+}

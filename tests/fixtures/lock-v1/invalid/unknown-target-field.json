@@ -1,0 +1,10 @@
+{
+  "overrides": {},
+  "targets": {
+    "inactive": {
+      "extra": "nope",
+      "overrides": {}
+    }
+  },
+  "version": 1
+}

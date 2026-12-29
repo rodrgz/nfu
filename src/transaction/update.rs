@@ -32,6 +32,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             ));
         }
         repo.verify_snapshot(&snapshot, &config.lock_file)?;
+        locks.parse_nfu(&repo.root().join(&config.lock_file))?;
 
         let preview_path = repo.preview_path();
         let (saved, mut note) = if opts.dry_run {
