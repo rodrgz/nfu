@@ -327,6 +327,12 @@ Each package starts at the beginning of the list. The first acceptable
 source wins. If every step fails for any managed package, preparation stops
 without writing the checkout locks.
 
+A fallback records a problem with a package. A failure that says nothing
+about the package stops preparation instead: a command that can't start or is
+killed by a signal, or a failed dry run on `primary` for a package that Nix
+evaluates, as happens when the daemon is unreachable or the disk is full. Fix
+the machine and run the command again.
+
 | Step | What `nfu` tries |
 | --- | --- |
 | `primary` | The candidate primary input. Check evaluation and Nix's build plan. |

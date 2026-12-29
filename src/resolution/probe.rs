@@ -66,6 +66,19 @@ impl ProbeContext<'_> {
                     EvalFailureKind::LocalModule,
                 ));
             }
+            // Discovery already evaluated this package, so a failing primary
+            // dry-run says nothing about it and must not choose a fallback.
+            Err(e) if pkg.eval_ok && matches!(step, FallbackStep::Primary) => {
+                return Err(EvalDiag::from_nix(
+                    &e,
+                    "",
+                    &format!(
+                        "'{}' evaluates on {source_label}, but its dry-run failed",
+                        pkg.attr
+                    ),
+                    EvalFailureKind::Other,
+                ));
+            }
             Err(e) => {
                 return Ok(ProbeOutcome::Failed {
                     reason: OverrideReason::EvalFailure,

@@ -258,6 +258,32 @@ fn sequential_input_updates_before_commit_preserve_previous_edits() {
 }
 
 #[test]
+fn machine_failures_abort_instead_of_choosing_a_fallback() {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/nix-output");
+    for (script, expected) in [
+        (
+            format!("cat '{fixtures}/daemon-unreachable.stderr' >&2; exit 1"),
+            "cannot connect to socket",
+        ),
+        (
+            format!("cat '{fixtures}/disk-full.stderr' >&2; exit 1"),
+            "database or disk is full",
+        ),
+        ("kill -9 $$".to_owned(), "did not run to completion"),
+    ] {
+        let h = TestHarness::new("machine-failure");
+        h.set_next_flake_lock("rev-M", "sha256-hash-M=", "other-M");
+        h.set_state("primary-dry-run", &script);
+        let locks = (h.read_flake_lock(), h.read_nfu_lock());
+
+        let stderr = failure(h.run_nfu(&["update"]), 1);
+
+        assert!(stderr.contains(expected), "{stderr}");
+        assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks, "{script}");
+    }
+}
+
+#[test]
 fn update_reports_pending_build_validation() {
     let h = TestHarness::new("plan-local-build-stable");
     let config_path = h.repo_dir.join("nfu.toml");

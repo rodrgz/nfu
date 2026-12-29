@@ -27,6 +27,8 @@ pub(crate) enum NixFailureKind {
     ImportFromDerivationDisabled,
     Interrupted,
     OutputDrainTimeout,
+    /// The command could not run to completion, so Nix judged nothing.
+    Infrastructure,
     EvalOrBuildFailure,
 }
 
@@ -233,6 +235,13 @@ impl EvalDiag {
                 (err.summary.clone(), EvalFailureKind::LocalModule)
             }
             NixFailureKind::OutputDrainTimeout => (err.summary.clone(), EvalFailureKind::Other),
+            NixFailureKind::Infrastructure => (
+                format!(
+                    "a command did not run to completion, so nothing was decided: {}",
+                    err.summary
+                ),
+                EvalFailureKind::Other,
+            ),
             NixFailureKind::EvalOrBuildFailure => {
                 (format!("{failure_summary}: {}", err.summary), failure_kind)
             }

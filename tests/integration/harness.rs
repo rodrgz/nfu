@@ -330,6 +330,11 @@ case "$sub" in
     fi
     if echo "$all_args" | grep -Eq 'nixosConfigurations\.(host|other|laptop)\.pkgs'; then
       rev="$(cur_rev)"
+      # As in real Nix, a package that fails to evaluate reports evalOk=false.
+      eval_ok=true
+      if [ "$(qb_override_source)" = primary ] && [ "$(read_flag "rule-$rev:primary")" = "eval-fail" ]; then
+        eval_ok=false
+      fi
       allow_local="false"
       if echo "$all_args" | grep -q '"qutebrowser" = {{ allowLocalBuild = true;'; then
         allow_local="true"
@@ -341,11 +346,11 @@ case "$sub" in
         if echo "$all_args" | grep -q '"firefox" = {{ allowLocalBuild = true;'; then
           allow_local="true"
         fi
-        printf '[{{"attr":"firefox","checkAttr":"firefox","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-firefox-%s.drv","version":"1.0"}}]\n' "$allow_local" "$rev"
+        printf '[{{"attr":"firefox","checkAttr":"firefox","allowLocalBuild":%s,"evalOk":%s,"drvPath":"/nix/store/11111111111111111111111111111111-firefox-%s.drv","version":"1.0"}}]\n' "$allow_local" "$eval_ok" "$rev"
       elif echo "$all_args" | grep -q '"hello"'; then
-        printf '[{{"attr":"hello","checkAttr":"hello","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/00000000000000000000000000000000-hello-%s.drv","version":"2.12.1"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev" "$allow_local" "$rev"
+        printf '[{{"attr":"hello","checkAttr":"hello","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/00000000000000000000000000000000-hello-%s.drv","version":"2.12.1"}},{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":%s,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$rev" "$allow_local" "$eval_ok" "$rev"
       else
-        printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":true,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$allow_local" "$rev"
+        printf '[{{"attr":"qutebrowser","checkAttr":"qutebrowser","allowLocalBuild":%s,"evalOk":%s,"drvPath":"/nix/store/11111111111111111111111111111111-qutebrowser-%s.drv","version":"3.7.0"}}]\n' "$allow_local" "$eval_ok" "$rev"
       fi
       exit 0
     fi
@@ -442,6 +447,9 @@ case "$sub" in
     if echo "$all_args" | grep -q -- "--dry-run"; then
       if echo "$all_args" | grep -q '\.pkgs\.'; then
         printf '%s %s\n' "$src" "$all_args" >> "$STATE_DIR/probed-packages"
+        if [ "$src" = primary ] && [ -f "$STATE_DIR/primary-dry-run" ]; then
+          . "$STATE_DIR/primary-dry-run"
+        fi
       fi
       if [ "$src" = "stable" ] && [ -f "$STATE_DIR/secondary-network-error" ]; then
         echo "error: unable to download stable cache data: Couldn't resolve host name" >&2

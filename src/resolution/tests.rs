@@ -689,16 +689,17 @@ fn allow_local_build_applies_only_to_primary_not_fallbacks() {
 }
 
 #[test]
-fn batch_eval_failure_isolates_broken_package_to_last_known_good() {
+fn broken_package_is_isolated_to_last_known_good() {
     let nix = TestNix {
         packages: Some(vec![
             named_package("hello", false),
-            named_package("qutebrowser", false),
+            ManagedPackage {
+                eval_ok: false,
+                ..named_package("qutebrowser", false)
+            },
         ]),
         dry_runs: RefCell::new(VecDeque::from([
-            Err(failure(NixFailureKind::EvalOrBuildFailure)),
             Ok(DryRunPlan::default()),
-            Err(failure(NixFailureKind::EvalOrBuildFailure)),
             Ok(DryRunPlan::default()),
         ])),
         ..Default::default()
@@ -711,9 +712,34 @@ fn batch_eval_failure_isolates_broken_package_to_last_known_good() {
         &result.selected_overrides["qutebrowser"].source,
         OverrideSource::LastKnownGood { .. }
     ));
-    assert_eq!(nix.preflight_calls.get(), 2);
-    assert_eq!(nix.dry_run_calls.get(), 4);
+    assert_eq!(nix.preflight_calls.get(), 1);
+    assert_eq!(nix.dry_run_calls.get(), 2);
     assert_eq!(history.lookups.get(), 1);
+    assert!(nix.dry_runs.borrow().is_empty());
+}
+
+#[test]
+fn failed_primary_dry_run_of_an_evaluated_package_aborts_without_fallback() {
+    let nix = TestNix {
+        packages: Some(vec![
+            named_package("hello", false),
+            named_package("qutebrowser", false),
+        ]),
+        dry_runs: RefCell::new(VecDeque::from([
+            Err(failure(NixFailureKind::EvalOrBuildFailure)),
+            Ok(DryRunPlan::default()),
+            Err(failure(NixFailureKind::EvalOrBuildFailure)),
+        ])),
+        ..Default::default()
+    };
+    let history = TestHistory::default();
+    let mut writes = Vec::new();
+    let diag = evaluate(&nix, &history, &mut writes)
+        .err()
+        .expect("a package that evaluates must not fall back");
+    assert!(diag.headline.contains("qutebrowser"), "{}", diag.headline);
+    assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
+    assert_eq!(history.lookups.get(), 0);
     assert!(nix.dry_runs.borrow().is_empty());
 }
 

@@ -543,7 +543,11 @@ fn process_error_to_failure<S: AsRef<str>>(
         timeout @ ProcessError::OutputDrainTimeout { .. } => {
             (NixFailureKind::OutputDrainTimeout, timeout.to_string())
         }
-        other => (NixFailureKind::EvalOrBuildFailure, other.to_string()),
+        error @ (ProcessError::Spawn { .. }
+        | ProcessError::Io { .. }
+        | ProcessError::ReaderPanicked { .. }) => {
+            (NixFailureKind::Infrastructure, error.to_string())
+        }
     };
     NixFailure {
         kind,
@@ -634,6 +638,17 @@ pub(crate) fn check_command_output(
 ) -> Result<(String, String), NixFailure> {
     let stdout = output.stdout_lossy();
     let stderr = output.stderr_lossy();
+    // No exit code means a signal ended the command, whatever it had printed.
+    if output.status.code().is_none() {
+        return Err(NixFailure {
+            kind: NixFailureKind::Infrastructure,
+            command: command(),
+            exit_code: None,
+            summary: format!("command was killed ({})", output.status),
+            stdout,
+            stderr,
+        });
+    }
     if !output.status.success()
         && let Some(line) = stderr.lines().map(str::trim).find(|line| {
             line.contains("allow-import-from-derivation") && line.contains("is disabled")
@@ -912,6 +927,32 @@ mod tests {
                 "{stderr}"
             );
         }
+    }
+
+    #[test]
+    fn a_command_that_did_not_finish_is_an_infrastructure_failure() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let spawn = run_process(Path::new("/"), "/nonexistent/nix", &["eval"], false)
+            .expect_err("missing program");
+        assert_eq!(spawn.kind, NixFailureKind::Infrastructure);
+
+        // Wait status 9: killed by SIGKILL, with what would be a network error.
+        let output = CommandOutput {
+            status: std::process::ExitStatus::from_raw(9),
+            stdout: Vec::new(),
+            stderr: b"error: unable to download 'x'\n".to_vec(),
+        };
+        let killed = check_command_output(
+            || "nix build".to_owned(),
+            &output,
+            None,
+            NetworkCheckMode::AlsoWarnOnSuccess,
+        )
+        .expect_err("killed command");
+        assert_eq!(killed.kind, NixFailureKind::Infrastructure);
+        assert!(killed.summary.contains("SIGKILL"), "{}", killed.summary);
+        assert!(killed.aborts_resolution());
     }
 
     #[test]
