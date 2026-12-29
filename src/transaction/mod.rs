@@ -58,16 +58,19 @@ pub(crate) enum TransactionError {
     Interrupted,
     #[error("{0}")]
     Failure(String),
-    #[error("{write_error}\nfailed to restore flake.lock: {restore_error}")]
-    RestoreFlakeLock {
+    #[error("{write_error}\nfailed to restore '{}': {restore_error}", path.display())]
+    RestoreFile {
+        path: PathBuf,
         #[source]
         write_error: workspace::GitError,
-        restore_error: workspace::GitError,
+        restore_error: Box<workspace::GitError>,
     },
     #[error(
-        "{write_error}\nflake.lock was modified concurrently after write; preserved the external edit instead of overwriting it"
+        "{write_error}\n'{}' was modified concurrently after write; preserved the external edit instead of overwriting it",
+        path.display()
     )]
-    ConcurrentFlakeLockRecovery {
+    ConcurrentFileRecovery {
+        path: PathBuf,
         #[source]
         write_error: workspace::GitError,
     },

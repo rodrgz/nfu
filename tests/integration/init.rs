@@ -3,8 +3,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 use super::harness::{
-    FIXTURE_OUT_PATH, TestHarness, failure, json_success, nix_calls, reject_non_regular_files,
-    success, target_realizations,
+    FIXTURE_OUT_PATH, TestHarness, failure, history_path, json_success, nix_calls,
+    reject_non_regular_files, success, target_realizations,
 };
 
 #[test]
@@ -33,6 +33,25 @@ fn init_scaffolds_nfu_toml_and_nfu_lock() {
     assert!(toml_exp.contains(r#"secondary = """#));
     assert!(toml_exp.contains("mode = \"explicit\""));
     assert!(String::from_utf8_lossy(&out_exp.stdout).contains("include = []"));
+}
+
+#[test]
+fn init_preserves_an_existing_lock_without_force_and_can_replace_invalid_config() {
+    let h = TestHarness::new("init-preserve-existing-lock");
+    let config = h.repo_dir.join("nfu.toml");
+    let lock = h.repo_dir.join("nfu.lock");
+    let original = b"{ \"version\": 1, \"overrides\": {} }\n";
+    fs::write(&lock, original).unwrap();
+    fs::remove_file(&config).unwrap();
+    let report = json_success(h.run_nfu(&["init", "--json"]));
+    assert_eq!(report["createdLock"], false);
+    assert_eq!(fs::read(&lock).unwrap(), original);
+
+    fs::write(&config, [0xff, 0xfe]).unwrap();
+    let report = json_success(h.run_nfu(&["init", "--force", "--json"]));
+    assert_eq!(report["createdLock"], true);
+    let raw = fs::read_to_string(&config).unwrap();
+    assert!(raw.contains("lock_file = \"nfu.lock\""));
 }
 
 #[test]
@@ -252,6 +271,7 @@ fn init_accepts_explicit_flake_attr_and_package_root() {
         Some("packages.x86_64-linux")
     );
 
+    let history_before = fs::read(history_path(&h)).unwrap();
     let missing = failure(
         h.run_nfu(&[
             "init",
@@ -264,4 +284,12 @@ fn init_accepts_explicit_flake_attr_and_package_root() {
         1,
     );
     assert!(missing.contains("default-missing"), "{missing}");
+    assert!(
+        missing.contains("baseline validation failed after writing"),
+        "{missing}"
+    );
+    let generated = fs::read_to_string(h.repo_dir.join("nfu.toml")).unwrap();
+    assert!(generated.contains("packages.x86_64-linux.default-missing"));
+    assert!(h.repo_dir.join("nfu.lock").is_file());
+    assert_eq!(fs::read(history_path(&h)).unwrap(), history_before);
 }

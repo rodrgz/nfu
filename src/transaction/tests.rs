@@ -21,8 +21,9 @@ use super::workspace::{
     DiagnosticStorePort, GitError, GitWorkspacePort, TrackedFileChange, WorktreeHandle,
 };
 use super::{
-    BuildOptions, Result, RollbackMode, RollbackOptions, RollbackOutcomeMode, RollbackReport,
-    RunPhase, TransactionDeps, TransactionError, UpdateOptions, validate_update_inputs,
+    BuildOptions, InitOptions, Result, RollbackMode, RollbackOptions, RollbackOutcomeMode,
+    RollbackReport, RunPhase, TransactionDeps, TransactionError, UpdateOptions,
+    validate_update_inputs,
 };
 
 const TEST_DRV: &str = "/nix/store/11111111111111111111111111111111-firefox.drv";
@@ -53,10 +54,13 @@ struct MemoryWorkspace {
     files: RefCell<BTreeMap<String, String>>,
     writes: RefCell<Vec<String>>,
     flake_writes: Cell<usize>,
+    toml_writes: Cell<usize>,
     fail_nfu_write: bool,
     fail_flake_restore: bool,
     fail_flake_remove: bool,
     concurrent_flake_on_nfu_write: Option<String>,
+    fail_toml_restore: bool,
+    concurrent_toml_on_nfu_write: Option<String>,
     snapshot_intact: bool,
     head: String,
     dirty_files: Vec<PathBuf>,
@@ -142,8 +146,22 @@ impl GitWorkspacePort for MemoryWorkspace {
                     .borrow_mut()
                     .insert("/base/flake.lock".to_string(), external.clone());
             }
+            if path.ends_with("nfu.lock")
+                && let Some(external) = &self.concurrent_toml_on_nfu_write
+            {
+                self.files
+                    .borrow_mut()
+                    .insert("/base/nfu.toml".into(), external.clone());
+            }
             if self.fail_nfu_write && path.ends_with("nfu.lock") {
                 return Err(workspace_error("failed to write nfu.lock"));
+            }
+            if path.ends_with("nfu.toml") {
+                let count = self.toml_writes.get();
+                self.toml_writes.set(count + 1);
+                if self.fail_toml_restore && count >= 1 {
+                    return Err(workspace_error("failed to write original nfu.toml"));
+                }
             }
             if path.ends_with("flake.lock") {
                 let count = self.flake_writes.get();
@@ -818,7 +836,7 @@ fn rollback_all_restores_flake_lock_when_nfu_write_fails() {
 fn rollback_all_preserves_both_errors_when_restore_also_fails() {
     let repo = rollback_workspace(true, true);
     let error = run_rollback(&repo, RollbackMode::All).unwrap_err();
-    assert!(matches!(error, TransactionError::RestoreFlakeLock { .. }));
+    assert!(matches!(error, TransactionError::RestoreFile { .. }));
     let message = error.to_string();
     assert!(message.contains("failed to write nfu.lock"));
     assert!(message.contains("failed to restore flake.lock"));
@@ -1131,6 +1149,68 @@ fn build_history_record_requires_resolvable_input_override() {
 }
 
 #[test]
+fn init_recovers_config_when_the_lock_write_fails() {
+    for (had_config, fail_restore, external) in [
+        (true, false, None),
+        (false, false, None),
+        (true, true, None),
+        (true, false, Some("external config")),
+    ] {
+        let mut repo = run_workspace("base1111", &base_flake());
+        if !had_config {
+            repo.files.borrow_mut().remove("/base/nfu.toml");
+        }
+        let mut original = repo.files.borrow().clone();
+        let original_config = original.remove("/base/nfu.toml");
+        repo.fail_nfu_write = true;
+        repo.fail_toml_restore = fail_restore;
+        repo.concurrent_toml_on_nfu_write = external.map(str::to_owned);
+        let mut history = MemoryHistory::default();
+        let error = deps(
+            &repo,
+            &TestNix::default(),
+            &mut history,
+            &MemoryDiagnostics::default(),
+        )
+        .init(&InitOptions {
+            target: None,
+            attr: Some("packages.x86_64-linux.default".into()),
+            pkgs_attr: None,
+            mode: None,
+            validate_baseline: false,
+            force: true,
+        })
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("failed to write nfu.lock"), "{message}");
+        let mut actual = repo.files.borrow().clone();
+        let actual_config = actual.remove("/base/nfu.toml");
+        if fail_restore {
+            assert!(
+                message.contains("failed to restore")
+                    && message.contains("failed to write original nfu.toml"),
+                "{message}"
+            );
+            assert!(
+                actual_config
+                    .unwrap()
+                    .contains("packages.x86_64-linux.default")
+            );
+        } else if let Some(external) = external {
+            assert!(
+                message.contains("nfu.toml") && message.contains("concurrently"),
+                "{message}"
+            );
+            assert_eq!(actual_config.as_deref(), Some(external));
+        } else {
+            assert_eq!(actual_config, original_config);
+        }
+        assert_eq!(actual, original);
+        assert!(history.records.is_empty());
+    }
+}
+
+#[test]
 fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() {
     // 1. Originally Present("old") + nfu.lock write error -> restores "old".
     let repo = MemoryWorkspace {
@@ -1180,7 +1260,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
         .expect("concurrent edit recovery must error");
     assert!(matches!(
         err,
-        TransactionError::ConcurrentFlakeLockRecovery { .. }
+        TransactionError::ConcurrentFileRecovery { .. }
     ));
     let msg = err.to_string();
     assert!(msg.contains("failed to write nfu.lock"), "{msg}");
@@ -1201,7 +1281,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
     let err = write_lock_pair(&repo, None, "nfu.lock", Some("new"), Some("new-nfu"))
         .err()
         .expect("failed recovery must return dual error");
-    assert!(matches!(err, TransactionError::RestoreFlakeLock { .. }));
+    assert!(matches!(err, TransactionError::RestoreFile { .. }));
     let msg = err.to_string();
     assert!(msg.contains("failed to write nfu.lock"), "{msg}");
     assert!(msg.contains("failed to remove flake.lock"), "{msg}");

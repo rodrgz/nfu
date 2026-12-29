@@ -4,6 +4,7 @@ use crate::lockfile::NfuLock;
 use crate::policy::{PackageMode, TargetType};
 use crate::resolution::{FlakeInspectorPort, NixFailureKind};
 
+use super::promote::restore_after_failed_write;
 use super::workspace::{self, GitWorkspacePort};
 use super::{InitOptions, InitReport, Result, TransactionDeps, TransactionError};
 
@@ -16,11 +17,14 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         workspace::check_repo_lock_paths(repo, "nfu.lock")?;
         repo.check_file_path(Path::new("nfu.toml"))?;
-        if repo.file_exists(&toml_path) && !opts.force {
-            return Err(TransactionError::Failure(format!(
+        let existing_config_error = || {
+            TransactionError::Failure(format!(
                 "'{}' already exists (pass --force to overwrite)",
                 toml_path.display()
-            )));
+            ))
+        };
+        if !opts.force && repo.file_exists(&toml_path) {
+            return Err(existing_config_error());
         }
 
         let (primary_input, secondary_input) = self.detect_initial_inputs()?;
@@ -46,14 +50,27 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             opts.pkgs_attr.as_deref(),
             effective_mode,
         );
-        repo.write_file(&toml_path, &toml_content)?;
+        repo.check_file_path(Path::new("nfu.lock"))?;
+        let lock_content = (opts.force || !repo.file_exists(&lock_path))
+            .then(|| NfuLock::empty().to_pretty_string())
+            .transpose()?;
+        let original_toml = repo.read_file_bytes(&toml_path)?;
+        if !opts.force && original_toml.is_some() {
+            return Err(existing_config_error());
+        }
 
-        let created_lock = if !repo.file_exists(&lock_path) || opts.force {
-            repo.write_file(&lock_path, &NfuLock::empty().to_pretty_string()?)?;
-            true
-        } else {
-            false
-        };
+        repo.write_file(&toml_path, &toml_content)?;
+        if let Some(content) = &lock_content
+            && let Err(error) = repo.write_file(&lock_path, content)
+        {
+            return Err(restore_after_failed_write(
+                repo,
+                &toml_path,
+                original_toml.as_deref(),
+                toml_content.as_bytes(),
+                error,
+            ));
+        }
 
         let baseline_validated = if opts.validate_baseline
             && repo.has_commits()?
@@ -73,7 +90,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         Ok(InitReport {
             discovery_warning: detected.warning,
             created_toml: true,
-            created_lock,
+            created_lock: lock_content.is_some(),
             detected_target: detected.name,
             detected_type: detected.kind,
             detected_attr: detected.attr,

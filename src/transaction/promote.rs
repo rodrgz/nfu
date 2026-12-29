@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::lockfile::{NfuLock, OverrideEntry};
 use crate::shared::signal::check_interrupted;
 
-use super::workspace::{self, GitWorkspacePort};
+use super::workspace::{self, GitError, GitWorkspacePort};
 use super::{Result, TransactionError};
 
 pub(super) struct CandidateLockPairInput<'a> {
@@ -96,29 +97,13 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
         && let Err(write_error) = repo.write_file(&nfu_path, next_nfu)
     {
         if let Some(written_flake) = flake_content.filter(|_| flake_changed) {
-            match repo.read_file(&flake_path) {
-                Ok(current) if current.as_deref() == Some(written_flake) => {
-                    let recovery = match cur_flake.as_deref() {
-                        Some(prev_flake) => repo.write_file(&flake_path, prev_flake),
-                        None => repo.remove_file(&flake_path),
-                    };
-                    if let Err(restore_error) = recovery {
-                        return Err(TransactionError::RestoreFlakeLock {
-                            write_error,
-                            restore_error,
-                        });
-                    }
-                }
-                Ok(_) => {
-                    return Err(TransactionError::ConcurrentFlakeLockRecovery { write_error });
-                }
-                Err(restore_error) => {
-                    return Err(TransactionError::RestoreFlakeLock {
-                        write_error,
-                        restore_error,
-                    });
-                }
-            }
+            return Err(restore_after_failed_write(
+                repo,
+                &flake_path,
+                cur_flake.as_deref().map(str::as_bytes),
+                written_flake.as_bytes(),
+                write_error,
+            ));
         }
         return Err(write_error.into());
     }
@@ -127,4 +112,34 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
         flake_written: flake_changed,
         nfu_written: nfu_changed,
     })
+}
+
+pub(super) fn restore_after_failed_write(
+    repo: &impl GitWorkspacePort,
+    path: &Path,
+    original: Option<&[u8]>,
+    written: &[u8],
+    write_error: GitError,
+) -> TransactionError {
+    let recovery = match repo.read_file_bytes(path) {
+        Ok(current) if current.as_deref() == Some(written) => match original {
+            Some(content) => repo.write_file_bytes(path, content),
+            None => repo.remove_file(path),
+        },
+        Ok(_) => {
+            return TransactionError::ConcurrentFileRecovery {
+                path: path.to_path_buf(),
+                write_error,
+            };
+        }
+        Err(error) => Err(error),
+    };
+    match recovery {
+        Ok(()) => write_error.into(),
+        Err(restore_error) => TransactionError::RestoreFile {
+            path: path.to_path_buf(),
+            write_error,
+            restore_error: Box::new(restore_error),
+        },
+    }
 }
