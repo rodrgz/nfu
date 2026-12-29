@@ -1,54 +1,498 @@
 # nfu reference
 
-[Getting started](../README.md#getting-started) · [Configuration](#configuration) · [Commands](#commands) · [Recovery](#recovery)
+[Getting started](../README.md#getting-started) · [Tutorial](tutorial.md)
 
-## Initialization
+- [Commands](#commands) and [automation](#flags-and-automation)
+- [Configuration](#configuration), [packages](#managed-packages), and
+  [fallback order](#inputs-and-fallback-order)
+- [Nix modules](#nix-modules), [multiple hosts](#overlays-and-multiple-hosts),
+  and [standalone flakes](#standalone-application-flakes)
+- [Validation and NixOS workflow](#validation-receipts-and-nixos-workflow),
+  [local state](#local-state), and [lock format](#override-lock-format)
+- [Troubleshooting and rollback](#recovery)
 
-The current Git flake takes precedence over `$FLAKE`. If the current directory is outside a Git flake, `nfu` uses the path in `$FLAKE`.
+## Commands
 
-`nfu init` creates `nfu.toml` and an empty `nfu.lock`. It looks for input names in `flake.lock`. Check the generated names against your flake.
+Run `nfu` inside a Git repository with `flake.nix` at the root. From outside
+a Git flake, set `FLAKE` to the repository path. The current Git flake takes
+precedence over `FLAKE`.
 
-For NixOS, nix-darwin and standalone Home Manager flakes, `init` looks for `nixosConfigurations`, `darwinConfigurations` and `homeConfigurations` in that order, expanding opaque sections reported by `nix flake show --json` via `nix eval --apply builtins.attrNames`. Without `--target` it takes the first name from the first populated section. With `--target` it searches all three sections and lists available names on a miss. When discovery succeeds, an unknown `--target` stops initialization before either file is written. If discovery fails, check the assumed `nixosConfigurations.<name>` in `nfu.toml`. The fallback name is `default`. JSON output reports the assumption in `discoveryWarning`.
+| Command | Effect |
+| --- | --- |
+| [`nfu init`](#initialization) | Create the configuration and initial override lock. |
+| [`nfu update`](#updates) | Prepare input pins and package overrides for review. |
+| [`nfu build`](#builds) | Build the current lock pair and record success locally. |
+| [`nfu status`](#status) | Inspect the lock pair, active overrides, and recent failures. |
+| [`nfu rollback`](#recovery) | Restore locks in the working tree from Git history. |
 
-For standalone application flakes or custom outputs, pass `--attr ATTR`:
+If `nfu.toml` defines more than one target, pass `--target NAME` to `update`,
+`build`, and `status`. [Rollback](#recovery) affects the shared lockfiles.
+
+### Initialization
 
 ```bash
-nfu init --attr packages.x86_64-linux.default
+nfu init --target myhost --mode explicit
 ```
 
-- `--target NAME` defaults to `default` and sets `type = "flake-attr"` with the supplied `attr`.
-- Without `--pkgs-attr`, `packages.mode` is `"explicit"` with `include = []`, so `nfu update` and `nfu build` work without package probing.
-- Pass `--pkgs-attr ATTR` alongside `--attr` to configure a package root for explicit per-package fallback management. Passing `--pkgs-attr` without `--attr`, or combining `--attr` with `--mode auto`, exits `2`.
+`init` writes `nfu.toml`, creates an empty `nfu.lock` if missing, and prints
+integration instructions. Check the [inputs](#inputs-and-fallback-order)
+and target before committing.
 
-For `--mode explicit` on system targets, fill `packages.include` before running `nfu update`.
+If `nfu.toml` already exists, `init` stops. **`--force` overwrites both
+files**, including any existing overrides.
 
-`init --validate-baseline` builds the initial baseline if `HEAD` and `flake.lock` exist. If validation fails, the generated files stay on disk. **`init --force` overwrites both files.**
+For system and Home Manager flakes, `init` looks for targets in
+`nixosConfigurations`, `darwinConfigurations`, then `homeConfigurations`.
+It uses `nix flake show --json` and queries attribute names with `nix eval`
+for opaque sections.
+
+- With `--target NAME`, it searches all three sections. If discovery succeeds
+  but the name is missing, it lists available names and writes neither file.
+- Without `--target`, it selects the first name in the first populated section.
+- If discovery fails, check the warning and the assumed
+  `nixosConfigurations.<name>` in `nfu.toml`. The fallback name is `default`.
+  JSON output includes `discoveryWarning`.
+
+The default mode for these targets is `auto`. Use `--mode explicit` to
+[choose packages yourself](#managed-packages). For a custom flake output,
+use [`--attr`](#standalone-application-flakes).
+
+With `--validate-baseline`, `init` runs a build after writing the files if
+both `HEAD` and `flake.lock` exist. A failed build leaves the files in place.
+To record a baseline for an explicit package list, fill in `packages.include`
+and run `nfu build` after integrating the overlay.
+
+### Updates
+
+```bash
+nfu update
+git diff HEAD -- flake.lock nfu.lock
+nfu build
+```
+
+By default, `nfu update` refreshes all inputs, checks managed packages, and
+writes the proposed lock pair to the working tree. It can create the first
+`flake.lock`. Stage any new lockfiles before reviewing them with
+`git diff HEAD`.
+
+| Option | Effect |
+| --- | --- |
+| `--input NAME` | Refresh just this input. Repeat for multiple inputs. |
+| `--locked` | Keep `flake.lock` byte for byte and recalculate overrides. Requires an existing `flake.lock`. |
+| `--dry-run` | Save a local preview. Leave both checkout locks untouched. Combine with either option above. |
+| `-v` | Show timings, policy sources, candidate revisions, and reasons for rejected attempts. |
+
+You can run successive updates for different inputs without losing earlier
+uncommitted lock changes. Empty, flag-like, and unmatched input names fail
+before either lock changes. `--locked` conflicts with `--input`.
+
+#### Previews
+
+Use `nfu update --dry-run` to preview all inputs, or select one as shown
+below. Repeat the command without `--dry-run` to apply the saved candidate.
+
+```bash
+nfu update --input nixpkgs --dry-run
+nfu update --input nixpkgs
+```
+
+Reuse requires the same target, input selection, refresh mode, `HEAD`, lock
+contents, tracked source, configuration, history, and Nix settings. A match
+skips upstream and cache queries. A mismatch triggers fresh preparation.
+A successful update consumes or replaces the preview. Run another dry run
+to request a fresh preview.
+
+**Evaluation can fetch or build dependencies, even during a dry run.**
+For example, import from derivation (IFD) lets evaluation read a build
+output when Nix allows it. Package policies govern the build plan for
+managed packages. Evaluation dependencies and the rest of the system can
+still require local builds.
+
+#### Reading the report
+
+| Label | What changed for this package |
+| --- | --- |
+| `[opened]` | It switched from the primary input to a fallback. |
+| `[kept]` | It kept the same override. |
+| `[switched]` | It moved to a different fallback. |
+| `[removed]` | The override is gone. Check the reason for recovery, a pending local build, or a policy change. |
+
+`Pending build validation` lists primary packages that need a permitted
+local build. Preparation defers those builds to `nfu build`.
+
+### Builds
+
+`nfu build` requires both locks. It checks that the pins match the declared
+inputs and verifies that the target uses the selected overrides. It enforces
+binary-only selections again and builds explicitly managed packages even
+if the target doesn't depend on them. It then runs `nix flake check` unless
+`checks = false` and builds the target.
+
+A build uses the exact pair on disk. It never refreshes inputs, searches the
+release archive, or selects a different fallback. If it fails, the locks stay
+in place for inspection. See [recovery](#recovery).
+
+By default, the command prints store paths and leaves any existing `result`
+link alone. Pass `--out-link PATH` to publish output links. Relative paths
+start at the repository root. For example, `--out-link result` creates
+`result` for the default output and `result-<output>` for additional outputs.
+A regular file at the destination causes an error and stays intact.
+
+### Status
+
+`nfu status` shows the target, lock pair, last successful build, active
+overrides, and the last failure log if available. Use `-v` for override
+details.
+
+| `lockPairStatus` | Meaning |
+| --- | --- |
+| `missing` | At least one lockfile is absent. |
+| `pending` | Both files exist, but local history has no matching build. |
+| `validated` | Local history records a successful build for this target, installable, and exact lock pair. |
+
+A fresh clone can report `pending` for locks built elsewhere. A previously
+validated pair can still show `validated` after changes to other files.
+Run `nfu build` to check the current source and configuration.
+
+### Flags and automation
+
+All five commands support `--json`. On success, stdout contains one JSON
+object. Errors go to stderr. Use `-h` or `--help` for any command and
+`nfu --version` or `nfu -V` for the version. Global `-v` or `--verbose` works
+before or after the command. JSON mode disables live output.
+
+| Command | Useful JSON fields |
+| --- | --- |
+| `update` | `phase` (`preview` or `prepared`), `inputDiffs`, `transitions`, `activeOverrides`, `plannedLocalBuilds`, `previewReused` |
+| `build` | `phase` (`validated`), `outPaths`, `outLinks` (empty by default) |
+| `status` | `lockPairStatus`, `lockPresent` (override lock only), `lastSuccessfulBuild`, `overrides`, `activeCount`, `lastFailureLog` |
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | The command succeeded. All three valid status states return `0`. |
+| `1` | Execution failed, including invalid configuration, lock or history data, evaluation, build, and I/O errors. |
+| `2` | Invalid CLI usage, such as combining `--locked` with `--input`. |
+
+For example, to require a local validation in a Bash script with `jq`, check
+the status field explicitly.
+
+```bash
+set -o pipefail
+nfu status --json | jq -e '.lockPairStatus == "validated"'
+```
+
+#### Custom build commands
+
+For a live target build with `nfu build -v`, set the top-level TOML key
+`build_command = "nom"` or use an argument list such as
+`build_command = ["nom", "build", "-L", "{target}"]`. Install the executable
+on your `PATH`. The Nix module equivalent is `programs.nfu.buildCommand`.
+
+`nfu` expands `{target}` to the installable and controls the output link and
+lock flags. It uses standard `nix build` when you omit `-v` or use `--json`.
+
+Builds and evaluations can run as long as their direct subprocess is alive.
+After it exits, `nfu` waits up to five seconds for stdout and stderr to
+close, then stops the process group and reports any open streams. If your
+wrapper starts detached work, redirect or close both streams. A process
+that leaves the group can outlive it.
+
+## Configuration
+
+Keep the target definitions and lock path in `nfu.toml`. You can also set
+package and fallback policies in a [Nix module](#nix-modules).
+
+### TOML settings
+
+This example manages one package on a NixOS host with no secondary input.
+Place top-level keys before the first table. Unknown keys fail parsing.
+
+```toml
+version = 1
+lock_file = "nfu.lock"
+
+[inputs]
+primary = "nixpkgs"
+
+[targets.myhost]
+type = "nixos"
+attr = "nixosConfigurations.myhost"
+checks = true
+
+[fallback]
+enable = true
+order = ["primary", "last_known_good"]
+
+[packages]
+mode = "explicit"
+include = ["chromium"]
+```
+
+`lock_file` defaults to `nfu.lock`. To store it elsewhere, use a path
+relative to the repository root, such as `locks/nfu.lock`, and adjust the
+overlay's `lockFile` to point to the same file. You can also set a top-level
+[`build_command`](#custom-build-commands).
+
+Use regular files for the configuration and locks. `nfu` rejects symlinks,
+absolute lock paths, parent traversal, Git pathspecs, `.git`, and the
+reserved names `flake.nix`, `flake.lock`, and `nfu.toml` for the override
+lock. New files respect the process `umask`.
+
+#### Targets
+
+Each `[targets.NAME]` needs a `type` and a flake output `attr`. Omit the
+`.#` prefix. The build uses the suffix for that type.
+
+| `type` | Example `attr` | Build suffix |
+| --- | --- | --- |
+| `nixos` | `nixosConfigurations.myhost` | `.config.system.build.toplevel` |
+| `darwin` | `darwinConfigurations.mac` | `.system` |
+| `home-manager` | `homeConfigurations."user@host"` | `.activationPackage` |
+| `flake-attr` | `packages.x86_64-linux.default` | None |
+
+Set `checks = false` to skip `nix flake check` for a target. The final build
+still runs. `checks` defaults to `true`.
+
+Package checks use `<attr>.pkgs` on system and Home Manager targets. Set
+`pkgs_attr` to use another package set. A `flake-attr` target needs
+`pkgs_attr` only for per-package checks.
+
+### Managed packages
+
+- **Explicit mode** checks only package attributes in `packages.include`.
+  An empty list manages no packages. A hand-written file that omits
+  `packages.mode` defaults to `explicit`.
+- **Auto mode** looks for independent applications in Home Manager's
+  `home.packages` and enabled programs. Use standalone Home Manager or set
+  `home-manager.useGlobalPkgs = true` when embedding it in NixOS or
+  nix-darwin. Hosts without Home Manager can use explicit mode.
+
+Automatic discovery uses package metadata and can skip customized packages.
+It doesn't scan `environment.systemPackages`. Use `include` for extra packages
+and `exclude` to filter automatic discovery. An explicit inclusion wins
+over an exclusion.
+
+To customize a package, add a policy table. For a nested package, quote the
+attribute path as in `[packages.policy."kdePackages.kate"]`.
+
+```toml
+[packages.policy.chromium]
+allow_local_build = false
+```
+
+- `allow_local_build = true` accepts a planned local build at the
+  `primary` step, before trying any alternatives. By default, `nfu` permits
+  this for packages marked `meta.unfree` and automatically detected
+  `.fhs` variants. You can also allow builds later in the fallback order.
+- `check_attr` adds a second attribute to probe alongside the package.
+  For example, `check_attr = "vscode.fhs"` under `[packages.policy.vscode]`
+  checks both `vscode` and `vscode.fhs`. A policy entry alone doesn't add
+  the package to the managed list.
+
+### Inputs and fallback order
+
+Use root input names from your flake. `inputs.primary` defaults to
+`nixpkgs` and must be present in `flake.lock` unless you use a `flake-attr`
+target without managed packages.
+
+During initialization, `nfu` prefers `nixpkgs`, then a name containing
+`nixpkgs`. It also looks for a separate input named `secondary`,
+`nixpkgs-stable`, or `stable`. Omit `inputs.secondary` or set it to `""`
+to disable it in TOML.
+
+By default, `nfu` tries `primary`, then `last_known_good`, then `secondary`
+if configured. An explicit `order` replaces this list. It must start with
+`primary` and contain no duplicate steps. Adding a secondary input won't
+change an explicit order.
+
+For example, if your flake has a `nixpkgs-stable` input, replace the
+`[inputs]` and `[fallback]` tables to try the release archive before local
+history and the second input.
+
+```toml
+[inputs]
+primary = "nixpkgs"
+secondary = "nixpkgs-stable"
+
+[fallback]
+order = [
+  "primary",
+  "cache:https://cache.nixos.org",
+  "last_known_good",
+  "secondary",
+]
+```
+
+Each package starts at the beginning of the list. The first acceptable
+source wins. If every step fails for any managed package, preparation stops
+without writing the checkout locks.
+
+| Step | What `nfu` tries |
+| --- | --- |
+| `primary` | The candidate primary input. Check evaluation and Nix's build plan. |
+| `cache:<url>` | Earlier releases of the primary channel with all runtime dependencies available on the named cache. |
+| `last_known_good` | The last locally validated primary source for this target, input, and package, evaluated with the current configuration. |
+| `secondary` | The named secondary input, if configured and locked. |
+| `build` | Allow a local build of the primary package at this point. The actual build runs during `nfu build`. |
+
+For example, `["primary", "last_known_good", "build"]` tries a previously
+validated revision before allowing compilation. Set `allow_local_build` to
+`false` for packages that would otherwise allow a build at `primary`.
+
+With `order = ["primary"]`, package checks still apply. The primary probe
+allows local derivations marked `preferLocalBuild = true` or
+`allowSubstitutes = false`. All three alternate sources require a plan with
+**no** local builds.
+
+With `fallback.enable = false`, preparation skips package selection and
+clears the target's overrides. The build can compile locally and still
+checks explicitly included packages.
+
+#### Earlier releases and binary caches
+
+A `cache:<url>` step searches up to ten earlier releases of the same channel,
+newest first. This works on the first update, before any local history
+exists. Use different HTTP or HTTPS URLs to try more than one cache.
+
+The original and resolved inputs must identify the official
+`github:NixOS/nixpkgs` repository. For a recognized channel such as
+`nixos-unstable`, `nfu` uses `curl` to read the public `nix-releases` S3 index,
+verifies full revisions, and asks Nix for pinned sources. It skips forks,
+ambiguous channels, and revisions missing from the index.
+
+Each candidate must pass two checks in order.
+
+1. Nix must be able to use the local store and your configured substituters
+   without building anything locally. Adding a URL to `order` doesn't change
+   your Nix substituters or trust settings. If a local build is necessary,
+   `nfu` skips the remote query for this candidate.
+2. The named cache must contain the checked outputs and their entire runtime
+   closure, including paths already installed locally. A confirmed miss
+   moves to the next candidate. An inconclusive query stops preparation.
+
+Use `nfu update -v` to see rejected attempts, skipped queries, and archive
+lookup costs. Cache labels omit credentials and query parameters.
+
+### Nix modules
+
+Import the module for your platform and enable `programs.nfu` to install
+the CLI and expose policy settings to `nfu`.
+
+| Target | Module | Where to apply the overlay |
+| --- | --- | --- |
+| [NixOS](../examples/nixos/flake.nix) | `inputs.nfu.nixosModules.default` | `nixpkgs.overlays` or `programs.nfu.applyOverlay` |
+| nix-darwin | `inputs.nfu.darwinModules.default` | `nixpkgs.overlays` or `programs.nfu.applyOverlay` |
+| [Standalone Home Manager](../examples/home-manager/flake.nix) | `inputs.nfu.homeManagerModules.default` | The `pkgs` passed to `homeManagerConfiguration` |
+
+The linked examples show how to integrate the modules into an existing
+configuration. They expect the `nfu.lock` created by [`init`](#initialization).
+
+If you already applied the overlay as in the [README](../README.md),
+leave `applyOverlay` at its default of `false`. For automatic registration
+on NixOS or nix-darwin, pass the flake inputs through `specialArgs` and set
+`lockFile`. Choose one registration method per package set.
+
+For example, use these settings inside `nixpkgs.lib.nixosSystem` in
+`flake.nix`, with `@inputs` bound in `outputs`.
+
+```nix
+specialArgs = { inherit inputs; };
+modules = [
+  ./configuration.nix
+  inputs.nfu.nixosModules.default
+  {
+    programs.nfu = {
+      enable = true;
+      applyOverlay = true;
+      lockFile = ./nfu.lock;
+      target = "myhost";
+      packages = {
+        mode = "explicit";
+        include = [ "chromium" ];
+        policy.chromium.allowLocalBuild = false;
+      };
+      fallback.order = [ "primary" "last_known_good" ];
+    };
+  }
+];
+```
+
+The enabled module exports only explicitly set policy options in its
+version 1 specification. Explicit module settings override TOML, followed by
+defaults. Lists replace the entire TOML list. An explicit empty list or
+`null` clears an inherited value where the option permits it. Setting
+`fallback.enable = false` in either source disables fallbacks.
+
+### Overlays and multiple hosts
+
+Apply `nfu.lib.mkOverlay` to the same package set that your target exposes.
+Use the full flake `inputs`, set `lockFile` relative to the Nix file that
+contains the overlay, and match `target` to the key in `nfu.toml`. From
+`overlays/default.nix`, for example, use `lockFile = ../nfu.lock;`.
+
+The overlay merges global overrides and the selected target's entries.
+Target entries win. Nested overrides such as `kdePackages.kate` replace one
+leaf and preserve its siblings. The overlay rejects overlapping paths like
+`kdePackages` and `kdePackages.kate`, and paths under an excluded parent in
+the overlay's `exclude` list.
+
+For multiple hosts, add a `[targets.NAME]` table and a matching overlay for
+each host. **The first multi-target update clears old global overrides.**
+Prepare every target before building any of them. A later edit to either
+shared lock changes the pair for every target.
+
+For example, refresh inputs once for `desktop` and reuse those pins for
+`laptop`. To keep all existing pins during migration, add `--locked` to the
+first command too.
+
+```bash
+nfu update --target desktop
+nfu update --locked --target laptop
+git diff HEAD -- flake.lock nfu.lock
+nfu build --target desktop
+nfu build --target laptop
+```
 
 ## Standalone application flakes
 
-A standalone Git flake without `nixosConfigurations`, `darwinConfigurations` or `homeConfigurations` outputs works directly with `nfu init --attr`, `nfu update` and `nfu build` (see [the minimal example](../examples/minimal/flake.nix)):
+For a custom flake output, point `--attr` at the installable. In an existing
+Git flake with a committed `flake.lock`, you can use this workflow without
+a system module or overlay.
 
 ```bash
 nfu init --attr packages.x86_64-linux.default
 git add nfu.toml nfu.lock
 nfu update
-git diff
+git diff HEAD -- flake.lock nfu.lock
 nfu build
 ```
 
-When you also want `nfu` to manage per-package fallbacks in a standalone flake, pass `--pkgs-attr packages.x86_64-linux`, apply `nfu.lib.mkOverlay` when importing `nixpkgs`, and list package names under `packages.include` in `nfu.toml`.
+This creates a `flake-attr` target named `default`. Use `--target NAME` to
+choose another name. By default, `include = []` means no per-package
+fallbacks. The empty-list warning is expected in this mode.
+
+For per-package fallbacks, add `--pkgs-attr packages.x86_64-linux` during
+initialization. Apply the overlay when importing `nixpkgs`, expose the
+managed attributes under that package set, and list their names in
+`packages.include`. See the [minimal flake](../examples/minimal/flake.nix)
+and its [configuration](../examples/minimal/nfu.toml).
+
+`--pkgs-attr` requires `--attr`. Combining `--attr` with `--mode auto` exits
+with code `2`.
 
 ### Hybrid flakes and channel entry points
 
-`nfu` operates on Git flakes and the `(flake.lock, nfu.lock)` pair rather than channel profiles (`nix-channel`). For projects that still expose a legacy `default.nix` alongside `flake.nix`, share the expression by having `default.nix` accept `pkgs` with a channel fallback while `flake.nix` passes the overlayed `pkgs`:
+`nfu` updates Git flakes. If you also support channel users, let `default.nix`
+accept a package set and default to the caller's `<nixpkgs>`.
 
 ```nix
 # default.nix
-{
-  pkgs ? import <nixpkgs> { },
-}:
+{ pkgs ? import <nixpkgs> { } }:
 pkgs.hello
 ```
+
+Pass the package set with the overlay from `flake.nix`. Exposing `hello`
+alongside `default` lets `nfu` check the package by name.
 
 ```nix
 # flake.nix
@@ -71,231 +515,140 @@ pkgs.hello
           (nfu.lib.mkOverlay {
             inherit inputs;
             lockFile = ./nfu.lock;
+            target = "default";
           })
         ];
       };
     in
     {
-      packages.${system}.default = import ./default.nix { inherit pkgs; };
+      packages.${system} = {
+        default = import ./default.nix { inherit pkgs; };
+        inherit (pkgs) hello;
+      };
     };
 }
 ```
 
-Legacy callers running `nix-build` continue to evaluate `default.nix` against `<nixpkgs>`, while flake callers use `nfu update`, `git diff`, and `nfu build` against the pinned lock pair.
+`nix-build` uses the channel unless you supply `pkgs`. Flake builds use the
+pinned inputs and overrides. `nfu` leaves `nix-channel` profiles alone.
 
-## Configuration
+## Validation, receipts, and NixOS workflow
 
-### Inputs and fallback order
+`update` and `build` use temporary Git worktrees based on `HEAD`. They mirror
+tracked edits and staged files, including new files added with `git add`.
+Stage any new source files your flake needs. The CLI leaves your index and
+branch untouched. It never commits changes or activates a system.
 
-Use the root input names in your flake. The following policy tries the candidate, earlier publications of its channel, validated local history, then a second input.
+Before writing, `nfu` rechecks `HEAD` and both locks for concurrent edits.
+It writes each file separately. If the second write fails, it tries to
+restore the first file and reports any recovery failure. Check both files
+if a write is interrupted.
 
-```toml
-[inputs]
-primary = "nixpkgs"
-secondary = "nixpkgs-stable"
+Preparation can evaluate the target and inspect its build plan. Only a
+successful build records a validation receipt. It includes the target,
+installable, and BLAKE3 digests of the exact lockfile contents
+(`flakeLockBlake3` and `nfuLockBlake3`). History also records which source
+each managed package used. A validated earlier release can become the last
+known good source. A secondary build preserves the previous primary record.
 
-[fallback]
-enable = true
-order = ["primary", "cache:https://cache.nixos.org", "last_known_good", "secondary"]
-```
+### NixOS and native command comparison
 
-In a module, use the same strings in `programs.nfu.fallback.order`. Each package starts at the beginning. Omitting a step disables it. The list must start with `primary` and contain no duplicates. Use `["primary"]` to require the candidate to pass the package probes. With `enable = false`, the target goes directly to full validation and Nix can build locally.
+| Task | Native Nix or NixOS | With `nfu` |
+| --- | --- | --- |
+| Refresh all pins | `nix flake update` | `nfu update` also selects package overrides. |
+| Fill missing pins | `nix flake lock` | Run `nix flake lock`, then `nfu update --locked`. |
+| Review changes | `git diff HEAD` | `git diff HEAD` |
+| Build with an output link | `nixos-rebuild build --flake .#myhost` | `nfu build --out-link result` also records validation. |
+| Activate manually | `sudo nixos-rebuild switch --flake .#myhost` | Use the same command after reviewing and building. |
 
-| Step | Selection rule |
-| --- | --- |
-| `primary` | Evaluate the candidate and query the Nix build plan. Significant local builds require permission. |
-| `cache:<url>` | Try up to ten earlier publications, newest first. First check that your local Nix build plan requires no local builds using your configured substituters; otherwise the publication is rejected and querying `<url>` is skipped (`-v` reports this with credentials redacted). Then require the checked output and its entire runtime closure on `<url>`, even if already installed. Different caches can occupy different positions. |
-| `build` | Try a local build of the candidate here. For example, put it after the cache and before history. |
-| `last_known_good` | Probe the last approved primary revision for this target, input and attribute against the new configuration. |
-| `secondary` | Probe the named secondary input when configured. |
+### Local state
 
-A package policy with `allow_local_build = true` permits a deferred local build on `primary` during preparation (`update` reports it as pending build validation and includes it in `plannedLocalBuilds`). Earlier archive, `last_known_good`, and `secondary` attempts still require a binary cache hit. A `cache:<url>` step enforces both requirements in order: (1) the local Nix plan must dispense with local builds using your configured substituters and trust settings (otherwise the remote query to `<url>` is skipped and `-v` explains why without leaking URL credentials or query parameters), and (2) `<url>` must contain the output and its entire runtime closure (a conclusive miss moves to the next candidate; an inconclusive query stops the transaction).
+Local data lives under `.git/nfu/` in a regular checkout. Linked worktrees
+share some files through Git's common directory.
 
-The channel comes from the original reference and resolved GitHub source for NixOS/nixpkgs in the candidate lock. The CLI reads the public nix-releases S3 index using curl, verifies full revisions and asks Nix for their fixed sources. It shares listing pages and pins across probes. Forks, ambiguous channels and candidates absent from the archive skip this step. Use `-v` to see policy sources, revisions, rejected attempts and listing costs. The lookup uses no Git history walk and needs no npc installation.
+| File | Scope | Contents |
+| --- | --- | --- |
+| `preview.json` | Checkout | The latest reusable dry run. |
+| `last-update.json` | Checkout | Package checks from a previous update. |
+| `run.lock` | Repository | Prevents concurrent writes. |
+| `release-cache.json` | Repository | Cached release archive data. |
+| `history.jsonl` | Repository | Successful build receipts and per-package sources. |
+| `last-failure.log` | Repository | Diagnostics for the last recorded failure, when available. |
 
-Apply the overlay to the same package set the target exposes, including when setting `applyOverlay = false`. The CLI checks the pinned revision on the selected package. Commit both locks. The overlay uses the stored `rev`/`narHash` directly, so another checkout can build without the CLI, the release index or local history.
+When the pins, locks, tracked sources, configuration, and Nix settings match,
+a regular update can skip repeat checks for healthy primary packages. It
+rechecks active fallbacks and pending local builds. This optimization is
+separate from [preview reuse](#previews). Use `nfu update --locked --dry-run`
+for a fresh check without changing input pins or writing the checkout locks.
 
-`nfu.lock` v1 uses a strict closed schema: `version` must be the JSON integer `1` (floats such as `1.0` are rejected), `"input"` sources require at least one character outside the Unicode `White_Space` set (preserving valid names verbatim), and unknown keys (including `null` values) are rejected at every level across all targets (including inactive targets) by both the CLI and `nfu.lib.readLock`:
+### Override lock format
+
+Commit `nfu.lock` alongside `flake.lock`. An `input` override refers to a
+flake input by name. A `release` or `last-known-good` override contains the
+pinned source, so another checkout can evaluate it without your history or
+the release index.
+
+The CLI and `nfu.lib.readLock` validate every target, including inactive
+ones. Both reject unknown keys even when their value is `null`. The
+`version` field must be the JSON integer `1`. The smallest valid lock is
+`{"version": 1}`.
 
 | Object | Allowed keys |
 | --- | --- |
 | Root | `version`, `overrides`, `targets` |
 | `targets.<target>` | `overrides` |
-| Every override | `source`, `reason`, `detail`, `candidateNixpkgsRev`, plus the variant keys below |
+| Every override | `source`, `reason`, `detail`, `candidateNixpkgsRev`, plus the keys for that source below |
 | `source = "input"` | `input` |
 | `source = "release"` | `locked` |
 | `source = "last-known-good"` | `locked`, `approvedCommit` |
 | `locked` | `type`, `owner`, `repo`, `rev`, `narHash`, `url`, `host`, `dir`, `ref`, `path` |
 
-When `order` is omitted, the default order is `["primary", "last_known_good", "secondary"]` if `inputs.secondary` is configured, and `["primary", "last_known_good"]` when `inputs.secondary` is omitted or null. Unknown keys in `[fallback]` fail configuration parsing.
-
-The module specification exports only explicitly defined options (`version = 1`). An explicit empty list or null clears an inherited value where the option permits it.
-
-Explicit module values take priority over TOML, followed by defaults. A module list replaces the entire TOML list. Neither source can re-enable `fallback.enable` if the other source sets it to `false`. A declared secondary input alone cannot add a step to an explicit list.
-
-### Validation, receipts, and NixOS workflow
-
-The recommended workflow runs two stages with manual review in between:
-
-```bash
-nfu update
-git diff
-nfu build
-```
-
-Optional preparation paths:
-
-- `nfu update --dry-run` evaluates the candidate in an isolated worktree, leaves both checkout locks untouched, and stores a checkout-local preview in `<git-dir>/nfu/preview.json`. A matching subsequent `nfu update` reuses and consumes that exact candidate without re-querying upstream or binary caches.
-- `nfu update --locked` keeps `flake.lock` byte-for-byte unchanged and recalculates per-package fallbacks against the current pins (for example, after recovering a primary package or running `nix flake lock` for a newly added input).
-
-**Stage 1 (`nfu update`)** queries metadata and binary caches. It uses the Nix setting `allow-import-from-derivation`, which defaults to `true`. When evaluation reads a derivation output, Nix may fetch or build it, even during `--dry-run`. The package policy governs the build plan. It does not restrict these evaluation dependencies. The update skips `nix flake check` and target validation. It writes the candidate `flake.lock` and `nfu.lock` without mutating `.git/nfu/history.jsonl`.
-
-**Stage 2 (`nfu build`)** never invokes input refreshes, release archive lookups, or fallback selection. It mirrors the checkout's exact lock pair and tracked/staged source into an isolated worktree, verifies binary-only selections (with substitute-only realization where required), realizes explicitly managed packages outside the target closure, runs `nix flake check` when `checks = true`, and realizes the target installable. On success, `nfu build` optionally publishes `--out-link PATH` and appends a receipt to `.git/nfu/history.jsonl` identifying the `target`, `installable`, and exact BLAKE3 digests (`flakeLockBlake3`, `nfuLockBlake3`) of both lockfiles. A failed step leaves both checkout locks untouched and writes the complete diagnostic to `.git/nfu/last-failure.log`; a subsequent successful `nfu build` clears it.
-
-The per-package ledger in `.git/nfu/history.jsonl` records each validated build and the source actually used, including an earlier primary release. A secondary success preserves the preceding primary approval for `last_known_good`. Validation requires neither system activation nor launching the application.
-
-#### NixOS and native command comparison
-
-| Step | Native Nix / NixOS | With `nfu` |
-| --- | --- | --- |
-| Refresh input pins | `nix flake update` (pins only) | `nfu update` (refreshes pins + resolves per-package overrides) |
-| Fill missing pins keeping existing pins | `nix flake lock` | `nix flake lock` followed by `nfu update --locked` |
-| Review changes | `git diff` | `git diff` |
-| Build & output link | `nixos-rebuild build --flake .#myhost` | `nfu build --out-link result` (enforces policy, checks, and records local validation receipt) |
-| Activate system | `sudo nixos-rebuild switch --flake .#myhost` | `sudo nixos-rebuild switch --flake .#myhost` (always manual) |
-
-### Overlays and multiple hosts
-
-Because `nfu.lib.mkOverlay` is a pure overlay, it works identically for NixOS (including `home-manager.useGlobalPkgs = true`), `nix-darwin`, standalone Home Manager, and `devShells`.
-
-For a shared flake, create an overlay for each host with its own `target`. The overlay merges global overrides with the matching target's entries. Target entries win for the same package.
-
-In `overlays/default.nix`, use `lockFile = ../nfu.lock;` and `target = "myhost";` for the host `myhost`. When moving to multiple targets, run `nfu update --locked --target NAME` and `nfu build --target NAME` for each host. The first multi-target write clears the old global overrides.
-
-Use dotted paths such as `foo.bar` for nested packages. An override replaces that leaf inside an attribute-set parent and preserves its siblings. Choose either a parent or its children in a given target. The overlay rejects overlapping paths such as `foo` and `foo.bar`, and overrides under a parent listed in the overlay’s `exclude` option.
-
-### Nix modules
-
-To install the CLI and declare package policy in Nix, import the module for your platform.
-
-- `inputs.nfu.nixosModules.default`
-- `inputs.nfu.homeManagerModules.default`
-- `inputs.nfu.darwinModules.default`
-
-Configure `programs.nfu` in a module at the repository root. Adjust the lock path if the module lives elsewhere.
-
-```nix
-{
-  programs.nfu = {
-    enable = true;
-    lockFile = ./nfu.lock;
-    target = "myhost";
-
-    # Optional: custom build command used with -v/--verbose (shorthand string or argv list with "{target}")
-    # buildCommand = [ "nom" "build" "--no-link" "--no-update-lock-file" "{target}" ];
-
-    inputs = {
-      primary = "nixpkgs";
-      secondary = "nixpkgs-stable";
-    };
-
-    fallback = {
-      enable = true;
-      order = [ "primary" "cache:https://cache.nixos.org" "last_known_good" "secondary" ];
-    };
-
-    # Option A: explicit package list
-    packages = {
-      mode = "explicit";
-      include = [
-        "qutebrowser"
-        "chromium"
-        "firefox"
-      ];
-    };
-
-    # Option B: automatic discovery of independent user apps
-    # packages = {
-    #   mode = "auto";
-    #   exclude = [ "niri" "waybar" "fish" ]; # optional host/session exclusions
-    # };
-  };
-}
-```
-
-### TOML settings
-
-Place top-level keys before the first table. For example, this configuration builds the `myhost` host with `nom` when live output is enabled.
-
-```toml
-version = 1
-lock_file = "nfu.lock"
-build_command = ["nom", "build", "--no-link", "--no-update-lock-file", "{target}"]
-
-[inputs]
-primary = "nixpkgs"
-secondary = "nixpkgs-stable"
-
-[targets.myhost]
-type = "nixos"
-attr = "nixosConfigurations.myhost"
-checks = true
-
-[fallback]
-enable = true
-order = ["primary", "last_known_good", "secondary"]
-
-[packages]
-mode = "auto"
-exclude = []
-```
-
-- `lock_file` defaults to `nfu.lock`. Use a repository-relative file path such as `locks/nfu.lock`. Set the overlay's `lockFile` to the same file. Absolute paths, parent traversal, symlinks (including a symlinked `nfu.toml`), Git pathspecs, `.git` and reserved files (`flake.nix`, `flake.lock`, `nfu.toml`) are rejected. Newly created files honor the process `umask`.
-- `inputs.primary` must be non-empty and present in `flake.lock`. It is validated before package discovery and builds.
-- `build_command` accepts an executable shorthand or an argument list. `{target}` expands to the build installable. It applies to streamed builds with `-v`. `--json` disables streaming and uses the standard build command.
-- `checks` defaults to `true`. Set it to `false` under a target to skip `nix flake check` for that target. The final build still runs.
-- `packages.include` adds package names. `packages.exclude` filters automatic discovery. `packages.mode = "auto"` discovers Home Manager user applications (standalone Home Manager or NixOS/nix-darwin with `home-manager.useGlobalPkgs = true`); hosts without Home Manager should use `mode = "explicit"` with `packages.include`. A `[packages.policy."foo.bar"]` table can set `allow_local_build` and `check_attr`. Unknown keys fail parsing. Check the reported table and key when upgrading.
-- With the module enabled, the exported policy can override the TOML defaults. Setting `fallback.enable = false` in TOML takes precedence even when the module enables that option. Keep target definitions and lock paths in `nfu.toml`.
-
-Omitting `secondary` in `[inputs]` or setting it to `""` disables the secondary input. `nfu init` fills it in when it finds a separate root input named `secondary`, `nixpkgs-stable`, or `stable` in `flake.lock`. A hand-written file without `packages.mode` defaults to `explicit`. To manage a nested package and probe a different attribute, replace the packages table above with this example.
-
-```toml
-[packages]
-mode = "explicit"
-include = ["foo.bar"]
-
-[packages.policy."foo.bar"]
-check_attr = "foo.check"
-allow_local_build = true
-```
-
-## Commands
-
-See the [command summary](../README.md#commands) for everyday use. The former `plan` and `retry` subcommands have been replaced by `nfu update --dry-run`, `nfu update --locked`, and `nfu build`; invoking either retired subcommand exits `2`.
-
-### Flags and automation
-
-- Use `--target NAME` with init, update, build and status to select a target. Rollback applies to all targets. Supply a target when more than one is configured; a sole target is selected automatically.
-- All five commands (`init`, `update`, `build`, `status`, `rollback`) support `--json`. Successful commands emit one JSON object on stdout. Errors go to stderr.
-- Process exit codes:
-  - `0`: success (`init`, `update` preview/prepared, `build` validated, `status`, `rollback`)
-  - `1`: execution, evaluation, build, lock, output, or storage error
-  - `2`: CLI usage or argument validation error (including unknown flags, retired subcommands, `--locked` with `--input`, `--mode auto` with `--attr`, or `--pkgs-attr` without `--attr`)
-- Use `-h` or `--help` on any command and `-V` or `--version` at the top level. Global `-v` or `--verbose` works before or after any subcommand: it exposes update timings, fallback decisions, and full override details, streams build output via Tee (`build_command` when configured), and shows status override details.
-- Once a subprocess exits, `nfu` gives its stdout and stderr up to five seconds to reach EOF. If a stream stays open past that deadline, `nfu` stops the subprocess group and reports which streams were pending. Builds and evaluations can run for as long as their direct subprocess is alive. Descendants that leave the subprocess group can outlive it. Close or redirect both output streams before starting any detached work.
-- `update` and `build` both mirror tracked and staged local edits into the isolated worktree (matching how Nix evaluates a Git flake) without creating commits, staging files, or writing Git refs.
-- `update` accepts repeated `--input NAME` flags (or `--locked` to preserve pins; `--locked` conflicts with `--input`). Empty, flag-like (`-...`) or unmatched input names fail before writing either lock. Consecutive `nfu update --input ...` runs preserve previous uncommitted lock edits.
-- `build` defaults to emitting store paths (`outPaths`) with `outLinks: []` and leaves any existing checkout `result` symlink untouched. Pass `--out-link PATH` (relative paths resolve from the checkout root) to create Nix output links (`result` for the default output, `result-<output>` for additional outputs; a regular file at the destination exits `1` without overwriting it).
-- `status --json` reports `lockPresent`, `lockPairStatus` (`"missing"`, `"pending"`, or `"validated"`), `lastSuccessfulBuild`, `overrides`, `activeCount`, and `lastFailureLog`. Each valid status state (`missing`, `pending`, `validated`) exits `0`; unreadable or invalid lock/history data exits `1`.
-
-### Local state
-
-`nfu` uses `.git/nfu/run.lock` to prevent concurrent writes. It stores checkout-local dry-run previews in `<checkout-git-dir>/nfu/preview.json`, checkout-local update fast-path metadata in `<checkout-git-dir>/nfu/last-update.json` (bypassed by `nfu update --locked` and `nfu update --dry-run`; when inputs, tracked source, configuration, and Nix settings are unchanged, healthy primary packages skip re-probing while active fallbacks are always revalidated against their caches — run `nfu update --locked` to re-probe all packages from scratch), shared release archive cache entries in `.git/nfu/release-cache.json`, validation history in `.git/nfu/history.jsonl`, and failure diagnostics in `.git/nfu/last-failure.log`. It never creates Git commits, stages files in the repository index, or writes Git refs.
+An input name must contain at least one character outside Unicode
+`White_Space`. Both readers preserve valid names verbatim. Pinned sources
+require `type`, `narHash`, and the fields for their fetcher. A release also
+requires `rev`. See the [shared lock examples](../tests/fixtures/lock-v1)
+for valid and invalid variants.
 
 ## Recovery
 
-**`rollback` defaults to `--all` and never commits.** When either `flake.lock` or `nfu.lock` differs from `HEAD` (including staged edits or a deleted tracked lockfile), `rollback` restores the lock(s) from `HEAD` in the working tree. Review `git diff` before running it.
+For a failed build, check `nfu status -v` and inspect the diagnostic log if
+listed. A successful update or build clears the log.
 
-When both locks match `HEAD`, `rollback --all` finds the most recent commit that modified `flake.lock` or `nfu.lock` (regardless of commit message) and restores both locks to its parent (`<commit>^`) in the working tree.
+| Symptom | What to do |
+| --- | --- |
+| No packages discovered | Check [package mode](#managed-packages) and the target. Try an explicit list. |
+| Cannot verify an override | Check `lockFile`, the overlay's `target`, and the package set your target actually uses. |
+| The flake needs new inputs | Run `nix flake lock`, then `nfu update --locked` to keep existing pins. |
+| A binary is no longer available | Run `nfu update --locked -v` to reconsider fallbacks. Review the diff and build again. |
+| A build failed for a transient reason | Retry `nfu build` to keep the exact lock pair. |
 
-`--input all` is an alias for `--all`; `--input NAME` restores a single input (and its transitive dependencies) from `HEAD` when locks are dirty, or from the parent of the most recent commit that modified `flake.lock` when locks are clean. It also restores `nfu.lock` when reverting the primary/secondary input or any input referenced by overrides. A release or last-known-good pin in either lock also triggers restoration of the override lock because its input can depend on module policy. Rollback runs offline.
+### Restore locks from Git
+
+**Rollback can discard uncommitted work.** Inspect both staged and unstaged
+changes first. Substitute your configured lock path if needed.
+
+```bash
+git diff --cached -- flake.lock nfu.lock
+git diff -- flake.lock nfu.lock
+```
+
+`nfu rollback` defaults to `--all`. It works offline and restores files in
+the working tree. **Staged changes remain in the index.** For example,
+`git status --short` can show `MM nfu.lock` even when `git diff HEAD` is
+empty. In that case, review both diffs again. Use `git add nfu.lock` if
+you want the index to match the restored file.
+
+| Current state | `nfu rollback` | `nfu rollback --input NAME` |
+| --- | --- | --- |
+| Either lock has staged or unstaged changes, including a tracked deletion | Restore both locks from `HEAD`. | Restore the named input from `HEAD`. |
+| Both locks are clean | Restore both from the parent of the last commit that changed either lock. | Restore the input from the parent of the last commit that changed `flake.lock`. |
+
+The selected Git revision must contain `flake.lock`. If it predates
+`nfu.lock`, rollback uses an empty override lock. To recover a deleted
+`flake.lock`, use `--all`. A single-input rollback needs the current file.
+
+`--input NAME` includes the input's transitive dependencies. It also
+restores the override lock if you revert the primary or secondary input,
+if either version of the override lock references that input, or if either
+contains a release or last-known-good pin. `--input all` is an alias for
+`--all`. Review the restored pair and run `nfu build` before activating.
