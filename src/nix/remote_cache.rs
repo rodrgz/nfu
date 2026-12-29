@@ -250,7 +250,7 @@ fn query_and_memoize_paths(
         Ok((stdout, _)) => parse_path_info_output(&stdout, &args, store_url)?,
         Err(mut error) => {
             redact_failure(&mut error, store_url);
-            if error.kind == NixFailureKind::NetworkInconclusive {
+            if error.aborts_resolution() {
                 return Err(error);
             }
             let parsed = parse_path_info(&error.stdout);
