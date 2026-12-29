@@ -644,26 +644,34 @@ fn line_matches_network_error(line: &str) -> bool {
         || (contains_ascii_ci(line, "substituter") && contains_ascii_ci(line, "failed"))
 }
 
+/// Drops the messages that Nix retried, each from its `warning:` or `error:`
+/// head through the line with the retry note. Only what happened after the last
+/// attempt says something about the run.
+fn without_retried_messages(stderr: &str) -> String {
+    let mut kept = Vec::new();
+    let mut head = None;
+    for line in stderr.lines() {
+        let text = line.trim();
+        if starts_with_ascii_ci(text, "warning:") || starts_with_ascii_ci(text, "error:") {
+            head = Some(kept.len());
+        }
+        kept.push(line);
+        // A builder's log lines start with `>`; Nix did not write what they say.
+        if !text.starts_with('>')
+            && text.contains("; retrying in ")
+            && let Some(start) = head.take()
+        {
+            kept.truncate(start);
+        }
+    }
+    kept.join("\n")
+}
+
 fn has_nix_network_diagnostic(stderr: &str, stdout: &str, exit_zero: bool) -> bool {
     if exit_zero {
-        let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
-        let is_head = |line: &str| {
-            starts_with_ascii_ci(line, "warning:") || starts_with_ascii_ci(line, "error:")
-        };
-        return lines.iter().enumerate().any(|(index, line)| {
-            // A message Nix retried is not a failure. The retry note ends the
-            // message, which can span lines up to the next warning or error.
-            is_head(line)
+        return stderr.lines().map(str::trim).any(|line| {
+            (starts_with_ascii_ci(line, "warning:") || starts_with_ascii_ci(line, "error:"))
                 && line_matches_network_error(line)
-                && !std::iter::once(*line)
-                    .chain(
-                        lines
-                            .iter()
-                            .skip(index + 1)
-                            .copied()
-                            .take_while(|next| !is_head(next)),
-                    )
-                    .any(|part| part.contains("; retrying in "))
         });
     }
     let stderr_matches = stderr
@@ -728,10 +736,12 @@ pub(crate) fn check_command_output(
     };
     let check_network =
         !output.status.success() || network_mode == NetworkCheckMode::AlsoWarnOnSuccess;
+    // Classify and summarize without them; the failure keeps the full text.
+    let diagnostics = without_retried_messages(&stderr);
     let network_error =
-        check_network && has_nix_network_diagnostic(&stderr, &stdout, output.status.success());
+        check_network && has_nix_network_diagnostic(&diagnostics, &stdout, output.status.success());
     if network_error {
-        let summary = first_meaningful_line(&stderr)
+        let summary = first_meaningful_line(&diagnostics)
             .or_else(|| first_meaningful_line(&stdout))
             .or_else(|| fallback_summary.map(str::to_string))
             .unwrap_or_else(|| "network or binary cache error".to_string());
@@ -745,7 +755,7 @@ pub(crate) fn check_command_output(
         });
     }
     if !output.status.success() {
-        let summary = first_meaningful_line(&stderr)
+        let summary = first_meaningful_line(&diagnostics)
             .or_else(|| first_meaningful_line(&stdout))
             .or_else(|| fallback_summary.map(str::to_string))
             .unwrap_or_else(|| format!("command exited with {:?}", output.status.code()));
@@ -940,6 +950,10 @@ mod tests {
 
     /// Classifies a real Nix run recorded under `tests/fixtures/nix-output`.
     fn classify(code: i32, stderr: &str) -> Result<(), NixFailureKind> {
+        check(code, stderr).map_err(|error| error.kind)
+    }
+
+    fn check(code: i32, stderr: &str) -> Result<(), NixFailure> {
         use std::os::unix::process::ExitStatusExt;
 
         let output = CommandOutput {
@@ -954,7 +968,6 @@ mod tests {
             NetworkCheckMode::AlsoWarnOnSuccess,
         )
         .map(|_| ())
-        .map_err(|error| error.kind)
     }
 
     macro_rules! nix_output {
@@ -1000,6 +1013,24 @@ mod tests {
         ] {
             assert_eq!(classify(0, stderr), Ok(()), "{stderr}");
         }
+    }
+
+    #[test]
+    fn a_recovered_download_does_not_explain_a_later_failure() {
+        // The builder log also says "retrying in", which Nix did not write.
+        let stderr = [
+            nix_output!("retry-recovered-multi-line"),
+            nix_output!("builder-failure"),
+        ]
+        .concat();
+        let failure = check(1, &stderr).expect_err("builder failure");
+        assert_eq!(failure.kind, NixFailureKind::EvalOrBuildFailure);
+        assert!(
+            failure.summary.contains("nfu-fixture-builder.drv"),
+            "{}",
+            failure.summary
+        );
+        assert_eq!(failure.stderr, stderr);
     }
 
     #[test]

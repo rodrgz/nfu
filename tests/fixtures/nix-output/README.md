@@ -5,7 +5,8 @@ Local ports and paths are replaced with `127.0.0.1:8080` and the default `/nix/v
 paths. Re-record from a real run when Nix changes its messages; do not edit by hand.
 
 Each command was `nix build --dry-run --log-format raw` against a throwaway store,
-except `cache-failed-exit-1`, which also used a cache that only fails on narinfo.
+except `cache-failed-exit-1`, which also used a cache that only fails on narinfo,
+and `builder-failure`, a real `nix build` of a derivation whose builder exits 1.
 
 | File | Exit | Situation |
 | --- | --- | --- |
@@ -18,3 +19,4 @@ except `cache-failed-exit-1`, which also used a cache that only fails on narinfo
 | `http-401.stderr` | 1 | The cache refuses the request |
 | `daemon-unreachable.stderr` | 1 | Nothing listens on the daemon socket |
 | `disk-full.stderr` | 1 | The store is on a full disk |
+| `builder-failure.stderr` | 1 | A builder fails; its log mentions a retry |

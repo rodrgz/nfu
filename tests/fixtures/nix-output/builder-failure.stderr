@@ -1,0 +1,13 @@
+this derivation will be built:
+  /nix/store/cc0ypiin6539cib8r3pvi85xba08ar5j-nfu-fixture-builder.drv
+building '/nix/store/cc0ypiin6539cib8r3pvi85xba08ar5j-nfu-fixture-builder.drv'...
+error: Cannot build '/nix/store/cc0ypiin6539cib8r3pvi85xba08ar5j-nfu-fixture-builder.drv'.
+       Reason: builder failed with exit code 1.
+       Output paths:
+         /nix/store/ygl86535dds89ksir2r2qzgzjfa7k13i-nfu-fixture-builder
+       Last 3 log lines:
+       > compiling
+       > mirror did not answer; retrying in 5 s
+       > giving up
+       For full logs, run:
+         nix log /nix/store/cc0ypiin6539cib8r3pvi85xba08ar5j-nfu-fixture-builder.drv
