@@ -269,6 +269,56 @@ let
   evalNixosModule = evalSystemModule self.nixosModules.default;
   evalDarwinModule = evalSystemModule self.darwinModules.default;
 
+  evalDisabledSystemModule =
+    module:
+    lib.evalModules {
+      modules = [
+        (
+          { lib, ... }:
+          {
+            options = {
+              environment.systemPackages = lib.mkOption {
+                type = lib.types.listOf lib.types.package;
+                default = [ ];
+              };
+              nixpkgs.overlays = lib.mkOption {
+                type = lib.types.listOf lib.types.unspecified;
+                default = [ ];
+              };
+              assertions = lib.mkOption {
+                type = lib.types.listOf lib.types.attrs;
+                default = [ ];
+              };
+            };
+            config._module.args.pkgs = pkgs;
+          }
+        )
+        module
+        {
+          programs.nfu.enable = false;
+        }
+      ];
+    };
+
+  evalDisabledHomeModule = lib.evalModules {
+    modules = [
+      (
+        { lib, ... }:
+        {
+          options.home.packages = lib.mkOption {
+            type = lib.types.listOf lib.types.package;
+            default = [ ];
+          };
+          config._module.args.pkgs = pkgs;
+        }
+      )
+      self.homeManagerModules.default
+      {
+        programs.nfu.enable = false;
+      }
+    ];
+  };
+
   moduleOverlayApplied = (builtins.head evalNixosModule.config.nixpkgs.overlays) basePrev basePrev;
 
   darwinOverlayApplied = (builtins.head evalDarwinModule.config.nixpkgs.overlays) basePrev basePrev;
@@ -713,6 +763,13 @@ in
           }
         && builtins.elem nfuPackage evalHomeModule.config.home.packages;
       message = "homeManagerModules.default must export _internal.spec and install nfu in home.packages";
+    }
+    {
+      condition =
+        (evalDisabledSystemModule self.nixosModules.default).config.programs.nfu._internal.spec == null
+        && (evalDisabledSystemModule self.darwinModules.default).config.programs.nfu._internal.spec == null
+        && evalDisabledHomeModule.config.programs.nfu._internal.spec == null;
+      message = "importing nfu modules with programs.nfu.enable = false must leave _internal.spec as null";
     }
     {
       condition =

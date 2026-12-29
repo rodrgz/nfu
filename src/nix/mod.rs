@@ -312,9 +312,7 @@ impl PackageDiscoveryPort for NixCliAdapter {
                 return Err(error);
             }
         };
-        serde_json::from_str(&stdout).map(Some).map_err(|error| {
-            parse_failure(&format_command("nix", &args), stdout, error.to_string())
-        })
+        parse_module_spec_json(&format_command("nix", &args), &stdout)
     }
 
     fn discover_packages_auto_standalone(
@@ -458,6 +456,12 @@ fn changed_input_names(cwd: &Path) -> Option<String> {
         .map(|input| format!("'{input}'"))
         .collect::<Vec<_>>();
     (!changes.is_empty()).then(|| format!("changed inputs: {}", changes.join(", ")))
+}
+
+fn parse_module_spec_json(command: &str, stdout: &str) -> Result<Option<Value>, NixFailure> {
+    let parsed: Value = serde_json::from_str(stdout)
+        .map_err(|error| parse_failure(command, stdout.to_owned(), error.to_string()))?;
+    Ok((!parsed.is_null()).then_some(parsed))
 }
 
 fn spec_installable(target: &TargetConfig) -> Option<String> {
@@ -769,5 +773,14 @@ error:
             strip_access_tokens_from_nix_config(cfg_b),
             strip_access_tokens_from_nix_config(cfg_c)
         );
+    }
+
+    #[test]
+    fn null_module_spec_json_falls_back_to_none() {
+        assert_eq!(parse_module_spec_json("nix eval", "null\n").unwrap(), None);
+        let obj = parse_module_spec_json("nix eval", "{\"version\":1}\n")
+            .unwrap()
+            .expect("object spec");
+        assert_eq!(obj["version"], 1);
     }
 }

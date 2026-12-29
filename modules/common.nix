@@ -144,7 +144,7 @@ in
 
     _internal = {
       spec = mkOption {
-        type = types.attrs;
+        type = types.nullOr types.attrs;
         readOnly = true;
         internal = true;
         description = "Machine-readable update policy exported for the nfu CLI.";
@@ -152,14 +152,18 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    programs.nfu._internal.spec = {
-      version = 1;
-      enable = cfg.enable;
-      inputs = specified opts.inputs;
-      fallback = specified opts.fallback;
-      packages = specified opts.packages;
-    }
-    // lib.optionalAttrs (explicit opts.buildCommand) { inherit (cfg) buildCommand; };
+  config = {
+    programs.nfu._internal.spec =
+      if cfg.enable then
+        {
+          version = 1;
+          enable = cfg.enable;
+          inputs = specified opts.inputs;
+          fallback = specified opts.fallback;
+          packages = specified opts.packages;
+        }
+        // lib.optionalAttrs (explicit opts.buildCommand) { inherit (cfg) buildCommand; }
+      else
+        null;
   };
 }
