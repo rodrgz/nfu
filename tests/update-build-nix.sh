@@ -524,11 +524,22 @@ build_verifies_input_override_provenance() {
   local stable_src="$TMP_ROOT/stable-src"
   init_git_repo "$stable_src"
   cat > "$stable_src/default.nix" <<EOF
-{ localSystem ? { system = "$SYSTEM"; }, config ? {} }:
+{ localSystem ? { }, system ? (localSystem.system or "$SYSTEM"), config ? {} }:
 let
-  pkgs = import "$NIXPKGS_PATH" { inherit localSystem config; };
-in pkgs // {
-  hello = pkgs.writeText "hello-from-stable" "stable-pkg" // {
+  content = "stable-pkg";
+  drv = builtins.derivation {
+    name = "hello-from-stable";
+    inherit system;
+    builder = "builtin:fetchurl";
+    url = "file://\${builtins.toFile "hello-from-stable-src" content}";
+    outputHashMode = "flat";
+    outputHashAlgo = "sha256";
+    outputHash = builtins.hashString "sha256" content;
+    executable = false;
+    unpack = false;
+  };
+in {
+  hello = drv // {
     type = "derivation";
     version = "9.9.9-stable";
   };
@@ -736,6 +747,11 @@ EOF
   git -C "$primary_src" add default.nix
   git -C "$primary_src" commit -q -m "chore: healthy primary nixpkgs"
 
+  local primary_url="git+file://$primary_src"
+  if [ "$fallback" = last_known_good ]; then
+    primary_url="path:$primary_src"
+  fi
+
   local dir="$TMP_ROOT/$fallback-auto-broken-repo"
   init_git_repo "$dir"
   cat > "$dir/flake.nix" <<EOF
@@ -743,7 +759,7 @@ EOF
   inputs = {
     basePkgs.url = "path:$NIXPKGS_PATH";
     nixpkgs = {
-      url = "path:$primary_src";
+      url = "$primary_url";
       flake = false;
     };
     stable = {
@@ -917,6 +933,7 @@ PY2
 auto_discovery_requires_package_coverage() (
   export NIX_CONFIG="${NIX_CONFIG:-}
 substituters =
+extra-substituters =
 fallback = false"
   local unique source
   unique="$(basename "$TMP_ROOT")"
@@ -1086,7 +1103,8 @@ release_cache_requires_local_substitution_and_remote_closure() (
   export NIX_CONFIG="store = local?root=$cache_root/store
 require-sigs = false
 experimental-features = nix-command flakes
-substituters ="
+substituters =
+extra-substituters ="
 
   local unique
   unique="$(basename "$TMP_ROOT")"
@@ -1135,9 +1153,6 @@ EOF
   primary_nar="$(nix hash path "$primary")"
   release_nar="$(nix hash path "$release")"
   nfu_nar="$(nix hash path "$REPO_ROOT/lib")"
-  nix store add-path --name source "$primary" > /dev/null
-  nix store add-path --name source "$release" > /dev/null
-  nix store add-path --name source "$REPO_ROOT/lib" > /dev/null
 
   # Populate the test cache with release's hello, then delete it from the local store.
   local release_out
@@ -1195,15 +1210,23 @@ PY
       url = "github:NixOS/nixpkgs/nixos-unstable";
       flake = false;
     };
+    primaryLocal = {
+      url = "path:$primary";
+      flake = false;
+    };
+    releaseLocal = {
+      url = "path:$release";
+      flake = false;
+    };
     nfu = {
       url = "path:$REPO_ROOT/lib";
       flake = false;
     };
   };
 
-  outputs = { nixpkgs, nfu, ... }@inputs:
+  outputs = { primaryLocal, releaseLocal, nfu, ... }@inputs:
     let
-      pkgs = import nixpkgs {
+      pkgs = import primaryLocal {
         localSystem.system = "$SYSTEM";
         overlays = [
           ((import nfu).mkOverlay {
@@ -1212,11 +1235,7 @@ PY
             fetchTree =
               locked:
               if (locked.rev or null) == "$rev_b" then
-                builtins.fetchTree {
-                  type = "path";
-                  path = "$release";
-                  narHash = locked.narHash;
-                }
+                releaseLocal
               else
                 builtins.fetchTree locked;
           })
@@ -1250,10 +1269,10 @@ order = ["primary", "cache:$cache_url"]
 mode = "explicit"
 include = ["hello"]
 EOF
-  python3 - "$dir/flake.lock" "$dir/nfu.lock" "$dir/.git/nfu/release-cache.json" "$rev_a" "$primary_nar" "$rev_b" "$release_nar" "$REPO_ROOT/lib" "$nfu_nar" <<'PY'
+  python3 - "$dir/flake.lock" "$dir/nfu.lock" "$dir/.git/nfu/release-cache.json" "$rev_a" "$primary_nar" "$rev_b" "$release_nar" "$REPO_ROOT/lib" "$nfu_nar" "$primary" "$release" <<'PY'
 import json, os, sys
 
-flake_path, nfu_path, cache_path, rev_a, nar_a, rev_b, nar_b, nfu_lib_dir, nfu_nar = sys.argv[1:]
+flake_path, nfu_path, cache_path, rev_a, nar_a, rev_b, nar_b, nfu_lib_dir, nfu_nar, primary_dir, release_dir = sys.argv[1:]
 flake = {
     "nodes": {
         "nfu": {
@@ -1272,6 +1291,7 @@ flake = {
         "nixpkgs": {
             "flake": False,
             "locked": {
+                "lastModified": 1,
                 "type": "github",
                 "owner": "NixOS",
                 "repo": "nixpkgs",
@@ -1285,7 +1305,40 @@ flake = {
                 "ref": "nixos-unstable",
             },
         },
-        "root": {"inputs": {"nfu": "nfu", "nixpkgs": "nixpkgs"}},
+        "primaryLocal": {
+            "flake": False,
+            "locked": {
+                "lastModified": 1,
+                "narHash": nar_a,
+                "path": primary_dir,
+                "type": "path",
+            },
+            "original": {
+                "path": primary_dir,
+                "type": "path",
+            },
+        },
+        "releaseLocal": {
+            "flake": False,
+            "locked": {
+                "lastModified": 1,
+                "narHash": nar_b,
+                "path": release_dir,
+                "type": "path",
+            },
+            "original": {
+                "path": release_dir,
+                "type": "path",
+            },
+        },
+        "root": {
+            "inputs": {
+                "nfu": "nfu",
+                "nixpkgs": "nixpkgs",
+                "primaryLocal": "primaryLocal",
+                "releaseLocal": "releaseLocal",
+            }
+        },
     },
     "root": "root",
     "version": 7,
@@ -1365,7 +1418,8 @@ PY
   export NIX_CONFIG="store = local?root=$cache_root/store
 require-sigs = false
 experimental-features = nix-command flakes
-substituters = $cache_url"
+substituters = $cache_url
+extra-substituters ="
 
   local ok_stderr="$cache_root/ok.stderr"
   (cd "$dir" && "$NFU_BIN" update --locked -v --json) > "$cache_root/update.json" 2> "$ok_stderr"
