@@ -13,7 +13,7 @@ use crate::lockfile::{FlakeLock, LockedSource};
 use crate::resolution::{EvalDiag, EvalFailureKind, ReleaseArchivePort};
 use crate::shared::fs_atomic::atomic_write_file;
 
-use super::{check_command_output, format_command, run_process};
+use super::{NetworkCheckMode, check_command_output, format_command, run_process};
 
 const BUCKET: &str = "https://nix-releases.s3.eu-west-1.amazonaws.com";
 const MAX_PAGES: usize = 16;
@@ -157,7 +157,14 @@ fn fetch(worktree: &Path, url: &str) -> Result<String, EvalDiag> {
         url,
     ];
     let output = run_process(worktree, "curl", &args, false)
-        .and_then(|out| check_command_output(|| "curl (nix-releases)".to_owned(), &out, None))
+        .and_then(|out| {
+            check_command_output(
+                || "curl (nix-releases)".to_owned(),
+                &out,
+                None,
+                NetworkCheckMode::OnFailureOnly,
+            )
+        })
         .map_err(|err| {
             EvalDiag::from_nix(
                 &err,
@@ -286,7 +293,14 @@ fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSourc
     let uri = format!("github:{owner}/{repo}/{rev}");
     let args = ["flake", "metadata", "--json", &uri];
     let (json, _) = run_process(worktree, "nix", &args, false)
-        .and_then(|out| check_command_output(|| format_command("nix", &args), &out, None))
+        .and_then(|out| {
+            check_command_output(
+                || format_command("nix", &args),
+                &out,
+                None,
+                NetworkCheckMode::AlsoWarnOnSuccess,
+            )
+        })
         .map_err(|err| {
             EvalDiag::from_nix(
                 &err,

@@ -181,7 +181,12 @@ fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<Value
         args.push(expression);
     }
     let output = run_process(cwd, "nix", &args, false)?;
-    let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
+    let (stdout, _) = check_command_output(
+        || format_command("nix", &args),
+        &output,
+        None,
+        NetworkCheckMode::AlsoWarnOnSuccess,
+    )?;
     serde_json::from_str(&stdout)
         .map_err(|error| parse_failure(&format_command("nix", &args), stdout, error.to_string()))
 }
@@ -190,7 +195,12 @@ impl FlakeInspectorPort for NixCliAdapter {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure> {
         let args = ["flake", "show", "--json", "--no-update-lock-file", "."];
         let output = run_process(cwd, "nix", &args, false)?;
-        let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
+        let (stdout, _) = check_command_output(
+            || format_command("nix", &args),
+            &output,
+            None,
+            NetworkCheckMode::AlsoWarnOnSuccess,
+        )?;
         serde_json::from_str(&stdout).map_err(|error| {
             parse_failure(&format_command("nix", &args), stdout, error.to_string())
         })
@@ -218,8 +228,12 @@ impl FlakeInspectorPort for NixCliAdapter {
             args.extend(inputs.iter().map(String::as_str));
         }
         let output = run_process(cwd, "nix", &args, false)?;
-        let (stdout, stderr) =
-            check_command_output(|| format_command("nix", &args), &output, None)?;
+        let (stdout, stderr) = check_command_output(
+            || format_command("nix", &args),
+            &output,
+            None,
+            NetworkCheckMode::AlsoWarnOnSuccess,
+        )?;
         if let Some(warning) = unmatched_flake_input_warning(&stderr) {
             return Err(NixFailure {
                 kind: NixFailureKind::EvalOrBuildFailure,
@@ -244,7 +258,7 @@ impl FlakeInspectorPort for NixCliAdapter {
     fn check_locked_inputs(&self, cwd: &Path) -> Result<(), NixFailure> {
         let output = run_process(cwd, "nix", &LOCKED_METADATA, false)?;
         let command = || format_command("nix", &LOCKED_METADATA);
-        check_command_output(command, &output, None)
+        check_command_output(command, &output, None, NetworkCheckMode::AlsoWarnOnSuccess)
             .map(|_| ())
             .map_err(|mut error| {
                 if error.stderr.contains("requires lock file changes")
@@ -296,7 +310,12 @@ impl PackageDiscoveryPort for NixCliAdapter {
             spec_attr.as_str(),
         ];
         let output = run_process(cwd, "nix", &args, false)?;
-        let stdout = match check_command_output(|| format_command("nix", &args), &output, None) {
+        let stdout = match check_command_output(
+            || format_command("nix", &args),
+            &output,
+            None,
+            NetworkCheckMode::AlsoWarnOnSuccess,
+        ) {
             Ok((stdout, _)) => stdout,
             Err(error) => {
                 if error.aborts_resolution() {
@@ -339,7 +358,12 @@ impl BuildProbePort for NixCliAdapter {
     fn eval_raw(&self, cwd: &Path, installable: &str) -> Result<String, NixFailure> {
         let args = ["eval", "--raw", "--no-update-lock-file", installable];
         let output = run_process(cwd, "nix", &args, false)?;
-        let (stdout, _) = check_command_output(|| format_command("nix", &args), &output, None)?;
+        let (stdout, _) = check_command_output(
+            || format_command("nix", &args),
+            &output,
+            None,
+            NetworkCheckMode::AlsoWarnOnSuccess,
+        )?;
         Ok(stdout.trim().to_string())
     }
 
@@ -362,8 +386,12 @@ impl BuildProbePort for NixCliAdapter {
         ]);
         args.extend(installables.iter().map(String::as_str));
         let output = run_process(cwd, "nix", &args, false)?;
-        let (stdout, stderr) =
-            check_command_output(|| format_command("nix", &args), &output, None)?;
+        let (stdout, stderr) = check_command_output(
+            || format_command("nix", &args),
+            &output,
+            None,
+            NetworkCheckMode::AlsoWarnOnSuccess,
+        )?;
         let mut plan = parse_dry_run_output(&stderr);
         plan.output_paths = dry_run::requested_output_paths(&stdout);
         Ok(plan)
@@ -412,7 +440,13 @@ impl BuildProbePort for NixCliAdapter {
     fn flake_check(&self, cwd: &Path, stream_output: bool) -> Result<(), NixFailure> {
         let args = ["flake", "check", "--no-update-lock-file"];
         let output = run_process(cwd, "nix", &args, stream_output)?;
-        check_command_output(|| format_command("nix", &args), &output, None).map(|_| ())
+        check_command_output(
+            || format_command("nix", &args),
+            &output,
+            None,
+            NetworkCheckMode::OnFailureOnly,
+        )
+        .map(|_| ())
     }
 
     fn filter_non_trivial_drvs(&self, drvs: &[String]) -> Vec<String> {
@@ -544,17 +578,45 @@ pub(crate) fn ends_with_ascii_ci(haystack: &str, suffix_lower: &str) -> bool {
         .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix_lower.as_bytes()))
 }
 
-fn is_network_error_text(text: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NetworkCheckMode {
+    OnFailureOnly,
+    AlsoWarnOnSuccess,
+}
+
+fn line_matches_network_error(line: &str) -> bool {
     NETWORK_ERROR_PATTERNS
         .iter()
-        .any(|pattern| contains_ascii_ci(text, pattern))
-        || (contains_ascii_ci(text, "substituter") && contains_ascii_ci(text, "failed"))
+        .any(|pattern| contains_ascii_ci(line, pattern))
+        || (contains_ascii_ci(line, "substituter") && contains_ascii_ci(line, "failed"))
+}
+
+fn has_nix_network_diagnostic(stderr: &str, stdout: &str, exit_zero: bool) -> bool {
+    if exit_zero {
+        return stderr.lines().map(str::trim).any(|line| {
+            (starts_with_ascii_ci(line, "warning:") || starts_with_ascii_ci(line, "error:"))
+                && line_matches_network_error(line)
+        });
+    }
+    let stderr_matches = stderr
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.starts_with('>') && line_matches_network_error(line));
+    if stderr_matches {
+        return true;
+    }
+    stderr.trim().is_empty()
+        && stdout
+            .lines()
+            .map(str::trim)
+            .any(|line| !line.starts_with('>') && line_matches_network_error(line))
 }
 
 pub(crate) fn check_command_output(
     command: impl FnOnce() -> String,
     output: &CommandOutput,
     fallback_summary: Option<&str>,
+    network_mode: NetworkCheckMode,
 ) -> Result<(String, String), NixFailure> {
     let stdout = output.stdout_lossy();
     let stderr = output.stderr_lossy();
@@ -572,11 +634,10 @@ pub(crate) fn check_command_output(
             stderr,
         });
     }
-    let network_error = is_network_error_text(&stderr)
-        || is_network_error_text(&stdout)
-        || ((contains_ascii_ci(&stdout, "substituter")
-            || contains_ascii_ci(&stderr, "substituter"))
-            && (contains_ascii_ci(&stdout, "failed") || contains_ascii_ci(&stderr, "failed")));
+    let check_network =
+        !output.status.success() || network_mode == NetworkCheckMode::AlsoWarnOnSuccess;
+    let network_error =
+        check_network && has_nix_network_diagnostic(&stderr, &stdout, output.status.success());
     if network_error {
         let summary = first_meaningful_line(&stderr)
             .or_else(|| first_meaningful_line(&stdout))
@@ -697,9 +758,92 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_network_warning_even_when_command_succeeds() {
-        let stderr = "warning: unable to download 'https://cache.nixos.org/abc.narinfo': Couldn't resolve host name (6)\n";
-        assert!(is_network_error_text(stderr));
+    fn detects_network_warning_only_on_nix_stderr_diagnostics() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let make_output = |code: i32, stdout: &str, stderr: &str| CommandOutput {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+
+        // Exit 0 Nix warning on stderr triggers NetworkInconclusive in AlsoWarnOnSuccess mode.
+        let warn_out = make_output(
+            0,
+            "",
+            "warning: unable to download 'https://cache.nixos.org/abc.narinfo': Couldn't resolve host name (6)\n",
+        );
+        let err = check_command_output(
+            || "nix build --dry-run".to_owned(),
+            &warn_out,
+            None,
+            NetworkCheckMode::AlsoWarnOnSuccess,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, NixFailureKind::NetworkInconclusive);
+
+        // Exit 0 in OnFailureOnly (e.g. build_target / flake_check) ignores stderr/stdout logs.
+        let ok_build = make_output(
+            0,
+            "http error 500\nsubstituter failed\n",
+            "> test_connection_timed_out ... ok\nwarning: http error 500\n",
+        );
+        assert!(
+            check_command_output(
+                || "nix flake check".to_owned(),
+                &ok_build,
+                None,
+                NetworkCheckMode::OnFailureOnly,
+            )
+            .is_ok()
+        );
+
+        // Exit 0 in AlsoWarnOnSuccess ignores stdout, builder `>` lines, and split-line `substituter`/`failed`.
+        let ok_eval = make_output(
+            0,
+            "{\"desc\":\"http error 500 failed to connect substituter failed\"}",
+            "> running test_failed_to_connect\nsubstituter info\nbuild failed\n",
+        );
+        assert!(
+            check_command_output(
+                || "nix eval --json".to_owned(),
+                &ok_eval,
+                None,
+                NetworkCheckMode::AlsoWarnOnSuccess,
+            )
+            .is_ok()
+        );
+
+        // Exit 1 with builder test failure containing network substring is NOT NetworkInconclusive,
+        // while a real Nix error on stderr IS NetworkInconclusive.
+        let test_fail = make_output(
+            1,
+            "",
+            "error: builder for '/nix/store/x.drv' failed with exit code 1\n> E ConnectionError: failed to connect\n",
+        );
+        let err_det = check_command_output(
+            || "nix flake check".to_owned(),
+            &test_fail,
+            None,
+            NetworkCheckMode::OnFailureOnly,
+        )
+        .unwrap_err();
+        assert_eq!(err_det.kind, NixFailureKind::EvalOrBuildFailure);
+
+        let real_net = make_output(
+            1,
+            "",
+            "error: unable to download 'https://cache.nixos.org/a'\n",
+        );
+        let err_net = check_command_output(
+            || "nix build".to_owned(),
+            &real_net,
+            None,
+            NetworkCheckMode::OnFailureOnly,
+        )
+        .unwrap_err();
+        assert_eq!(err_net.kind, NixFailureKind::NetworkInconclusive);
     }
 
     #[test]

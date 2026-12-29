@@ -5,7 +5,10 @@ use serde_json::{Map, Value};
 
 use crate::resolution::{BuildProbePort, NixFailure, NixFailureKind};
 
-use super::{NixCliAdapter, check_command_output, contains_ascii_ci, format_command, run_process};
+use super::{
+    NetworkCheckMode, NixCliAdapter, check_command_output, contains_ascii_ci, format_command,
+    run_process,
+};
 
 const DEFAULT_REMOTE_CACHE: &str = "https://cache.nixos.org";
 
@@ -100,6 +103,7 @@ fn probe_recursive_fast_path(
             || crate::policy::redact_cache_url_in(&format_command("nix", &args), url),
             &out,
             Some(&fallback),
+            NetworkCheckMode::AlsoWarnOnSuccess,
         ) {
             redact_failure(&mut error, url);
             if error.kind != NixFailureKind::EvalOrBuildFailure
@@ -239,6 +243,7 @@ fn query_and_memoize_paths(
         || crate::policy::redact_cache_url_in(&format_command("nix", &args), store_url),
         &out,
         Some(&fallback),
+        NetworkCheckMode::AlsoWarnOnSuccess,
     ) {
         Ok((stdout, _)) => parse_path_info_output(&stdout, &args, store_url)?,
         Err(mut error) => {

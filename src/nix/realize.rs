@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::resolution::{BuildOutput, NixFailure};
 
-use super::{check_command_output, format_command, run_process};
+use super::{NetworkCheckMode, check_command_output, format_command, run_process};
 
 pub(super) fn build_target(
     cwd: &Path,
@@ -16,7 +16,12 @@ pub(super) fn build_target(
     let output_link = path_arg(temporary_out_link)?;
     let (bin, args) = target_invocation(build_command, installable, output_link, verbose)?;
     let output = run_process(cwd, &bin, &args, verbose)?;
-    check_command_output(|| format_command(&bin, &args), &output, None)?;
+    check_command_output(
+        || format_command(&bin, &args),
+        &output,
+        None,
+        NetworkCheckMode::AlsoWarnOnSuccess,
+    )?;
     read_output_links(temporary_out_link)
 }
 
@@ -47,7 +52,12 @@ pub(super) fn realize_packages(
     }
     args.extend(installables.iter().map(String::as_str));
     let output = run_process(cwd, "nix", &args, verbose)?;
-    check_command_output(|| format_command("nix", &args), &output, None)?;
+    check_command_output(
+        || format_command("nix", &args),
+        &output,
+        None,
+        NetworkCheckMode::OnFailureOnly,
+    )?;
     read_output_links(temporary_out_link).map(|_| ())
 }
 
@@ -89,7 +99,12 @@ pub(super) fn publish_output_links(
             "--indirect",
         ];
         let publication = run_process(cwd, "nix-store", &args, false).and_then(|result| {
-            check_command_output(|| format_command("nix-store", &args), &result, None)
+            check_command_output(
+                || format_command("nix-store", &args),
+                &result,
+                None,
+                NetworkCheckMode::OnFailureOnly,
+            )
         });
         if let Err(mut error) = publication {
             if index > 0 {
