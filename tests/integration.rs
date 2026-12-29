@@ -615,14 +615,16 @@ exit 1
     }
 
     fn nfu_command(&self, args: &[&str]) -> Command {
-        let bin = env!("CARGO_BIN_EXE_nfu");
+        let mut command = self.command(env!("CARGO_BIN_EXE_nfu"));
+        command.args(args);
+        command
+    }
+
+    fn command(&self, bin: &str) -> Command {
         let old_path = std::env::var("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", self.bin_dir.display(), old_path);
         let mut command = Command::new(bin);
-        command
-            .current_dir(&self.repo_dir)
-            .env("PATH", new_path)
-            .args(args);
+        command.current_dir(&self.repo_dir).env("PATH", new_path);
         command
     }
 
@@ -1819,27 +1821,27 @@ fn init_discovers_opaque_home_configurations_and_honors_umask() {
     assert_eq!(report["baselineValidated"], false);
     assert!(report["discoveryWarning"].is_null());
 
-    // Verify permissions on newly created files honor umask (not stuck at 0600).
-    fs::remove_file(h.repo_dir.join("nfu.toml")).unwrap();
-    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
-    let out = h.run_nfu(&["init", "--target", "user@host", "--mode", "explicit"]);
-    assert!(out.status.success());
-    let mode_toml = fs::metadata(h.repo_dir.join("nfu.toml"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    let mode_lock = fs::metadata(h.repo_dir.join("nfu.lock"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode_toml, mode_lock);
-    assert_ne!(
-        mode_toml & 0o044,
-        0,
-        "expected readable mode, got {mode_toml:o}"
-    );
+    for (mask, mode) in [("022", 0o644), ("077", 0o600)] {
+        for file in ["nfu.toml", "nfu.lock"] {
+            fs::remove_file(h.repo_dir.join(file)).unwrap();
+        }
+        let mut command = h.command("sh");
+        command.args([
+            "-c",
+            r#"umask "$1" && exec "$2" init --target user@host --mode explicit"#,
+            "sh",
+            mask,
+            env!("CARGO_BIN_EXE_nfu"),
+        ]);
+        success(command.output().unwrap());
+        for file in ["nfu.toml", "nfu.lock"] {
+            let actual = fs::metadata(h.repo_dir.join(file))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(actual & 0o777, mode, "{file} under umask {mask}");
+        }
+    }
 }
 
 #[test]

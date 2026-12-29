@@ -67,14 +67,20 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|error| FsError::new("create directory", parent, error))?;
 
-    let target_permissions = match fs::metadata(dest) {
-        Ok(metadata) => Some(metadata.permissions()),
+    let target_permissions = match fs::symlink_metadata(dest) {
+        Ok(metadata) => metadata.is_file().then(|| metadata.permissions()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(FsError::new("inspect existing destination", dest, error)),
     };
 
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".nfu.tmp.")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".nfu.tmp.");
+    if target_permissions.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        // Let the kernel apply the process umask at creation on every Unix host.
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder
         .tempfile_in(parent)
         .map_err(|error| FsError::new("create temporary file in", parent, error))?;
     temporary
@@ -85,40 +91,19 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &str) -> Result<(), FsErro
         .sync_all()
         .map_err(|error| FsError::new("sync temporary file", temporary.path(), error))?;
 
-    let permissions = target_permissions.unwrap_or_else(default_new_file_permissions);
-    temporary
-        .as_file()
-        .set_permissions(permissions)
-        .map_err(|error| FsError::new("set temporary file permissions", temporary.path(), error))?;
+    if let Some(permissions) = target_permissions {
+        temporary
+            .as_file()
+            .set_permissions(permissions)
+            .map_err(|error| {
+                FsError::new("set temporary file permissions", temporary.path(), error)
+            })?;
+    }
 
     temporary
         .persist(dest)
         .map_err(|error| FsError::new("replace atomically", dest, error.error))?;
     Ok(())
-}
-
-fn default_new_file_permissions() -> fs::Permissions {
-    use std::os::unix::fs::PermissionsExt;
-    let umask = read_process_umask().unwrap_or(0o022);
-    fs::Permissions::from_mode(0o666 & !umask)
-}
-
-#[cfg(target_os = "linux")]
-fn read_process_umask() -> Option<u32> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(raw) = line.strip_prefix("Umask:") {
-            return u32::from_str_radix(raw.trim(), 8).ok();
-        }
-    }
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-const fn read_process_umask() -> Option<u32> {
-    // Non-Linux Unix targets (e.g. Darwin) do not expose `/proc/self/status`;
-    // fall back to the conventional `0o022` umask without mutating process-global state.
-    None
 }
 
 /// Returns the BLAKE3 hash for an existing file.
@@ -157,11 +142,6 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let expected_new = 0o666 & !read_process_umask().unwrap_or(0o022);
-            assert_eq!(
-                fs::metadata(&path).expect("metadata").permissions().mode() & 0o777,
-                expected_new
-            );
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod 640");
         }
 
@@ -170,6 +150,20 @@ mod tests {
         let updated = fs::metadata(&path).expect("updated metadata").permissions();
 
         assert_eq!(original, updated);
+    }
+
+    #[test]
+    fn replacing_a_symlink_does_not_inherit_the_referent_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
+        fs::write(&target, "original").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&target, &link).unwrap();
+        atomic_write_file(&link, "replacement").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(fs::metadata(&link).unwrap().permissions().mode() & 0o111, 0);
     }
 
     #[test]
