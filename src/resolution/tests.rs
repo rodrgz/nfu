@@ -491,6 +491,63 @@ fn evaluate_with_releases(
 }
 
 #[test]
+fn combined_check_runs_only_with_overrides_and_lists_them_when_the_cause_is_unknown() {
+    let config = config();
+    let target = config.select_target(None).unwrap();
+    let mut eval = CandidateEvalResult {
+        policy: config.fallback_policy(),
+        packages: ["p", "q", "r"]
+            .map(|attr| named_package(attr, false))
+            .to_vec(),
+        verified_primary_packages: Default::default(),
+        selected_overrides: BTreeMap::new(),
+        planned_local_builds: Vec::new(),
+        notes: Vec::new(),
+    };
+    // TestNix panics on a dry run that it has no answer for.
+    let nix = TestNix::default();
+    verify_combined_binaries(&nix, Path::new("/worktree"), target, &eval).unwrap();
+
+    for attr in ["q", "r"] {
+        eval.selected_overrides.insert(
+            attr.to_owned(),
+            OverrideEntry {
+                source: OverrideSource::Input {
+                    input: "nixpkgs-stable".to_owned(),
+                },
+                reason: OverrideReason::CacheMiss,
+                detail: String::new(),
+                candidate_nixpkgs_rev: None,
+            },
+        );
+    }
+    // The port answers "affected" for every override when it cannot tell, and
+    // for none when the package depends on neither.
+    for affected_drvs in [None, Some(HashSet::new())] {
+        let nix = TestNix {
+            dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
+            affected_drvs,
+            ..Default::default()
+        };
+        let diag =
+            verify_combined_binaries(&nix, Path::new("/worktree"), target, &eval).unwrap_err();
+        assert!(
+            diag.headline.starts_with(
+                "package 'p' would need a local build with at least one of the overrides of 'q' (nixpkgs-stable), 'r' (nixpkgs-stable) applied"
+            ),
+            "{}",
+            diag.headline
+        );
+        assert!(
+            diag.headline
+                .ends_with("or stop managing 'p' or the overridden package"),
+            "{}",
+            diag.headline
+        );
+    }
+}
+
+#[test]
 fn primary_passes_without_overrides() {
     let nix = TestNix {
         dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),

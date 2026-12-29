@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry, diff_transitions_with_evidence};
 use crate::policy::{RepoConfig, TargetConfig};
-use crate::resolution::CandidateEvalResult;
+use crate::resolution::{CandidateEvalResult, verify_combined_binaries};
 use crate::shared::signal::check_interrupted;
 
 use super::plan::{
@@ -396,6 +396,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     };
                     self.map_nix_failure("update", &target.name, prefix, &err)
                 })?;
+            verify_combined_binaries(self.nix, wt.path(), target, &eval)
+                .map_err(|diag| self.map_eval_diag("update", &target.name, &diag))?;
         } else if candidate.verbose {
             self.verbose("Active overrides unchanged; skipping full target dry-run.");
         }

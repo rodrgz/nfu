@@ -471,6 +471,9 @@ case "$sub" in
         if [ "$src" = primary ] && [ -f "$STATE_DIR/primary-dry-run" ]; then
           . "$STATE_DIR/primary-dry-run"
         fi
+        if [ "$src" != primary ] && [ -f "$STATE_DIR/override-dry-run" ]; then
+          . "$STATE_DIR/override-dry-run"
+        fi
       fi
       if [ "$src" = "stable" ] && [ -f "$STATE_DIR/secondary-network-error" ]; then
         echo "error: unable to download stable cache data: Couldn't resolve host name" >&2

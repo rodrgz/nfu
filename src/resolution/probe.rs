@@ -8,8 +8,8 @@ use crate::policy::{
 };
 
 use super::{
-    BuildProbePort, EvalDiag, EvalFailureKind, NixFailure, NixFailureKind, NixToolchainPort,
-    PackageDiscoveryPort,
+    BuildProbePort, CandidateEvalResult, EvalDiag, EvalFailureKind, NixFailure, NixFailureKind,
+    NixToolchainPort, PackageDiscoveryPort,
 };
 
 pub(super) enum ProbeOutcome {
@@ -387,6 +387,130 @@ pub(crate) struct LockedPackages<'a> {
     pub(crate) verbose: bool,
 }
 
+/// Whether `build` accepts a local build of this package when it has no
+/// override.
+fn may_build_locally(policy: &EffectivePolicy, package: &ManagedPackage) -> bool {
+    !policy.fallback.enable
+        || package.allow_local_build
+        || policy.fallback_steps().contains(&FallbackStep::Build)
+}
+
+/// Fails when a package that `build` requires as a binary would be built with
+/// all overrides applied. Each package is probed alone before that, so only
+/// this check sees an override that changes the packages depending on it.
+///
+/// The lock in `cwd` must hold the selected overrides.
+pub(crate) fn verify_combined_binaries(
+    nix: &dyn BuildProbePort,
+    cwd: &Path,
+    target: &TargetConfig,
+    eval: &CandidateEvalResult,
+) -> Result<(), EvalDiag> {
+    let overrides = &eval.selected_overrides;
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    let nix_error = |error: NixFailure| {
+        EvalDiag::from_nix(
+            &error,
+            "network error checking the packages with the overrides applied",
+            "could not check the packages with the overrides applied",
+            EvalFailureKind::Other,
+        )
+    };
+    let installables = |package: &ManagedPackage| {
+        package_probe_installables(target, package)
+            .map_err(|error| EvalDiag::from_error(error, EvalFailureKind::LocalModule))
+    };
+    let local_builds = |installables: &[String]| {
+        let plan = nix
+            .dry_run_installables(cwd, installables)
+            .map_err(nix_error)?;
+        let builds = nix.filter_non_trivial_drvs(&plan.will_be_built);
+        Ok::<_, EvalDiag>((builds, plan.raw_stderr))
+    };
+
+    let required: Vec<_> = eval
+        .packages
+        .iter()
+        .filter(|package| {
+            overrides.contains_key(&package.attr) || !may_build_locally(&eval.policy, package)
+        })
+        .collect();
+    let mut batch = Vec::new();
+    for package in &required {
+        batch.extend(installables(package)?);
+    }
+    if local_builds(&batch)?.0.is_empty() {
+        return Ok(());
+    }
+
+    // Only a failure needs to know which package it is.
+    for package in required {
+        let own = installables(package)?;
+        let (builds, log) = local_builds(&own)?;
+        if builds.is_empty() {
+            continue;
+        }
+        let drv_path = |installable: &String| {
+            nix.eval_raw(cwd, &format!("{installable}.drvPath"))
+                .map(|path| path.trim().to_owned())
+                .map_err(nix_error)
+        };
+        let mut causes: Vec<&String> = overrides.keys().collect();
+        let mut one_of = "";
+        if causes.len() > 1 {
+            let dependents = own.iter().map(drv_path).collect::<Result<Vec<_>, _>>()?;
+            let mut used = Vec::new();
+            for attr in overrides.keys() {
+                let installable = target
+                    .pkg_installable(attr)
+                    .map_err(|error| EvalDiag::from_error(error, EvalFailureKind::LocalModule))?;
+                let dependency = [drv_path(&installable)?];
+                if !nix
+                    .affected_package_drvs(&dependents, &dependency)
+                    .is_empty()
+                {
+                    used.push(attr);
+                }
+            }
+            // The port also reports what it cannot prove, so an answer that
+            // names every override or none says nothing.
+            if used.is_empty() || used.len() == causes.len() {
+                one_of = "at least one of ";
+            } else {
+                causes = used;
+            }
+        }
+        let named = causes
+            .iter()
+            .map(|attr| {
+                let source = overrides
+                    .get(*attr)
+                    .map(|entry| entry.source.display_label())
+                    .unwrap_or_default();
+                format!("'{attr}' ({source})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (noun, other) = match causes.as_slice() {
+            [only] => ("the override of", format!("'{only}'")),
+            _ => ("the overrides of", "the overridden package".to_owned()),
+        };
+        let headline = format!(
+            "package '{attr}' would need a local build with {one_of}{noun} {named} applied ({drvs}); set allow_local_build for '{attr}', or stop managing '{attr}' or {other}",
+            attr = package.attr,
+            drvs = drv_short_names(&builds, 4),
+        );
+        return Err(EvalDiag {
+            log: format!("{headline}\n{log}"),
+            headline,
+            kind: EvalFailureKind::Other,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_locked_packages(
     nix: &dyn NixToolchainPort,
     context: LockedPackages<'_>,
@@ -435,14 +559,9 @@ pub(crate) fn validate_locked_packages(
         }
     }
 
-    let allow_primary_build = !context.policy.fallback.enable
-        || context
-            .policy
-            .fallback_steps()
-            .contains(&FallbackStep::Build);
     for (index, package) in packages.iter_mut().enumerate() {
         let entry = context.overrides.get(&package.attr);
-        let binary_only = entry.is_some() || !(allow_primary_build || package.allow_local_build);
+        let binary_only = entry.is_some() || !may_build_locally(context.policy, package);
         let label = format!("package '{}'", package.attr);
         let base = context
             .target

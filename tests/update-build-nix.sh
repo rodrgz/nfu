@@ -14,7 +14,7 @@ run_groups() {
   # Every case in run_case() belongs to one group.
   local groups=(
     "update_allows_ifd_by_default build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
-    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance"
+    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
     "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
     # Slow: it waits for Nix to retry downloads.
@@ -1669,6 +1669,106 @@ store = local?root=$root/store-down"
   echo "retried_downloads_pass_and_failed_caches_abort ok"
 )
 
+# p depends on q. q and r are cache misses on primary, so both take a fallback,
+# and p would then have to be built against the fallback q.
+update_refuses_overrides_that_rebuild_dependents() (
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local root="$TMP_ROOT/dependents" unique channel
+  unique="$(date +%s%N)-$$"
+  # Not Git repositories, as for any other path: input.
+  for channel in primary stable; do
+    mkdir -p "$root/$channel"
+    cat > "$root/$channel/default.nix" <<EOF
+{ localSystem ? { }, system ? (localSystem.system or "$SYSTEM"), config ? { }, overlays ? [ ] }:
+let
+  drv = pname: extra: builtins.derivation ({
+    name = "$unique-$channel-\${pname}";
+    inherit system;
+    builder = "/bin/sh";
+    args = [ "-c" "echo ok > \$out" ];
+  } // extra) // { version = "1.0-$channel"; };
+  base = self: {
+    path = ./.;
+    stdenv.hostPlatform.system = system;
+    inherit config;
+    q = drv "q" { };
+    r = drv "r" { };
+    p = drv "p" { dep = self.q; };
+  };
+  self = builtins.foldl' (prev: overlay: prev // overlay self prev) (base self) overlays;
+in self
+EOF
+  done
+  nix build --no-link --file "$root/primary/default.nix" p r
+  nix build --no-link --file "$root/stable/default.nix" q r
+  nix store delete \
+    "$(nix eval --raw --file "$root/primary/default.nix" q.outPath)" \
+    "$(nix eval --raw --file "$root/primary/default.nix" r.outPath)" >/dev/null 2>&1
+
+  local dir="$root/repo"
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs = { url = "path:$root/primary"; flake = false; };
+  inputs.stable = { url = "path:$root/stable"; flake = false; };
+  inputs.nfu.url = "path:$REPO_SOURCE";
+  outputs = { nixpkgs, nfu, ... }@inputs:
+    let
+      pkgs = import nixpkgs {
+        overlays = [ (nfu.lib.mkOverlay { inherit inputs; lockFile = ./nfu.lock; }) ];
+      };
+    in {
+      packages.$SYSTEM = { inherit (pkgs) p q r; default = pkgs.p; };
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+[inputs]
+primary = "nixpkgs"
+secondary = "stable"
+[targets.default]
+type = "flake-attr"
+attr = "packages.$SYSTEM.default"
+pkgs_attr = "packages.$SYSTEM"
+checks = false
+[fallback]
+order = ["primary", "secondary"]
+[packages]
+include = ["p", "q", "r"]
+EOF
+  printf '{"version":1,"overrides":{}}\n' > "$dir/nfu.lock"
+  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  (cd "$dir" && nix flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: dependents fixture"
+
+  local args rc
+  for args in "--dry-run" ""; do
+    rc=0
+    # shellcheck disable=SC2086
+    (cd "$dir" && "$NFU_BIN" update $args) >"$root/update.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ] || ! grep -qF "package 'p' would need a local build with the override of 'q' (stable) applied" "$root/update.log"; then
+      echo "update $args should have refused to rebuild p, got exit $rc:" >&2
+      cat "$root/update.log" >&2
+      return 1
+    fi
+    grep -qF "stop managing 'p' or 'q'" "$root/update.log"
+    git -C "$dir" diff --quiet
+  done
+
+  # One of the ways out that the message offers.
+  printf '[packages.policy.p]\nallow_local_build = true\n' >> "$dir/nfu.toml"
+  git -C "$dir" commit -q -am "chore: allow building p"
+  (cd "$dir" && "$NFU_BIN" update && "$NFU_BIN" build) >"$root/update.log" 2>&1 || {
+    cat "$root/update.log" >&2
+    return 1
+  }
+  grep -qF '"r"' "$dir/nfu.lock"
+
+  echo "update_refuses_overrides_that_rebuild_dependents ok"
+)
+
 run_case() {
   local name="$1"
   case "$name" in
@@ -1704,6 +1804,9 @@ run_case() {
       ;;
     retried_downloads_pass_and_failed_caches_abort)
       retried_downloads_pass_and_failed_caches_abort
+      ;;
+    update_refuses_overrides_that_rebuild_dependents)
+      update_refuses_overrides_that_rebuild_dependents
       ;;
     path_last_known_good)
       auto_discovery_preserves_broken_primary_package_override last_known_good

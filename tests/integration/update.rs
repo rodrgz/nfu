@@ -363,6 +363,59 @@ fn update_reports_pending_build_validation() {
 }
 
 #[test]
+fn update_refuses_an_override_that_rebuilds_a_dependent_package() {
+    let h = TestHarness::new("override-rebuilds-dependent");
+    rewrite_config(&h, |config| {
+        config.replace(
+            "include = [\"qutebrowser\"]",
+            "include = [\"hello\", \"qutebrowser\"]",
+        )
+    });
+    h.git(&["commit", "-am", "test: manage a dependent package"]);
+    h.set_next_flake_lock("rev-A", "sha256-A=", "other-A");
+    h.set_state("rule-rev-A:primary", "cache-miss");
+    // With the override of qutebrowser applied, hello would be built.
+    h.set_state(
+        "override-dry-run",
+        r#"case "$all_args" in *.pkgs.hello*)
+  echo "these 1 derivations will be built:" >&2
+  echo "  /nix/store/66666666666666666666666666666666-hello.drv" >&2
+  exit 0
+esac
+"#,
+    );
+    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+
+    for args in [&["update", "--dry-run"][..], &["update"]] {
+        let stderr = failure(h.run_nfu(args), 1);
+        assert!(
+            stderr.contains(
+                "package 'hello' would need a local build with the override of 'qutebrowser' (nixpkgs-stable) applied (hello)"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "set allow_local_build for 'hello', or stop managing 'hello' or 'qutebrowser'"
+            ),
+            "{stderr}"
+        );
+        assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+    }
+
+    // A later `build` step lets `build` compile the primary package.
+    rewrite_config(&h, |config| {
+        config.replace(
+            "[fallback]\nenable = true",
+            "[fallback]\nenable = true\norder = [\"primary\", \"secondary\", \"build\"]",
+        )
+    });
+    h.git(&["commit", "-am", "test: allow builds"]);
+    let report = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(report["activeOverrides"].as_object().unwrap().len(), 1);
+}
+
+#[test]
 fn successful_update_clears_stale_failure_diagnostic_and_rollback_recovers_deleted_flake_lock() {
     let h = TestHarness::new("diag-and-deleted-lock");
 

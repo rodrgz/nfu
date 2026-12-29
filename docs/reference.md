@@ -459,6 +459,14 @@ revision's own defaults, so a setting you wrote with the same value as the
 default of your primary `nixpkgs` isn't passed on. Your overlays don't apply
 to it.
 
+An override also changes the packages that depend on it: the overlaid package
+set builds them against the fallback, and no cache may hold that combination.
+When there are overrides, `update` checks the managed packages again with all
+of them applied. It fails if one that `build` needs as a binary would be built,
+and names it and the override. Allow a local build of that package, for
+example with `allow_local_build = true`, or stop managing one of the two.
+Packages that you don't manage aren't checked.
+
 For multiple hosts, add a `[targets.NAME]` table and a matching overlay for
 each host. **The first multi-target update clears old global overrides.**
 Prepare every target before building any of them. A later edit to either
