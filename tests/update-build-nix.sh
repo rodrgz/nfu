@@ -15,7 +15,16 @@ if [ -z "${NFU_BIN:-}" ]; then
 fi
 
 SYSTEM="$(nix eval --impure --raw --expr builtins.currentSystem)"
-NIXPKGS_PATH="$(nix eval --impure --raw --expr "(builtins.getFlake (toString \"$REPO_ROOT\")).inputs.nixpkgs.outPath")"
+
+# A bare path makes Nix copy the whole directory, target/ and .git included, into
+# the store. shallow=1 because CI checkouts have no history.
+REPO_FLAKE="git+file://$REPO_ROOT?shallow=1"
+REPO_SOURCE="$(nix eval --impure --raw --expr "(builtins.getFlake \"$REPO_FLAKE\").outPath")"
+if [ -e "$REPO_SOURCE/.git" ] || [ -e "$REPO_SOURCE/target" ]; then
+  echo "the repository source in the store has untracked content: $REPO_SOURCE" >&2
+  exit 1
+fi
+NIXPKGS_PATH="$(nix eval --impure --raw --expr "(builtins.getFlake \"$REPO_FLAKE\").inputs.nixpkgs.outPath")"
 
 init_git_repo() {
   local dir="$1"
@@ -558,7 +567,7 @@ EOF
       url = "path:$stable_src";
       flake = false;
     };
-    nfu.url = "path:$REPO_ROOT";
+    nfu.url = "path:$REPO_SOURCE";
   };
 
   outputs = { nixpkgs, nfu, ... }@inputs:
