@@ -1354,32 +1354,143 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
         )
     };
 
-    // 1. Primary & 1/10 still fail, reaches 2/10 -> reuses without probing 2/10 or combined verify.
+    // 1. Primary & 1/10 still fail; 2/10 is re-probed (remote cache checked) and kept,
+    //    restoring worktree_lock to the active override without running combined verify.
     let releases_reuse = TestReleaseArchive {
         entries: vec![Ok(locked_rev("release-1")), Ok(locked_rev("release-2"))],
         ..Default::default()
     };
     let nix_reuse = TestNix {
-        dry_runs: RefCell::new(VecDeque::from([cache_miss(), Ok(DryRunPlan::default())])),
-        revisions: RefCell::new(VecDeque::from(["release-1".into()])),
-        remote: RefCell::new(VecDeque::from([false])),
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from(["release-1".into(), "release-2".into()])),
+        remote: RefCell::new(VecDeque::from([false, true])),
         ..Default::default()
     };
-    let reused = run_reprobe(
-        &nix_reuse,
-        &releases_reuse,
-        &TestHistory::default(),
+    let reused_writes = RefCell::new(Vec::new());
+    let reused = reprobe_cached_overrides_in_worktree(
+        &EvaluationContext {
+            nix: &nix_reuse,
+            releases: &releases_reuse,
+            history: &TestHistory::default(),
+            observer: &TestObserver,
+            worktree: Path::new("/worktree"),
+            config: &cfg,
+            target: &target,
+            candidate_flake_lock: &candidate_flake_lock,
+            worktree_lock: NfuLock::empty(),
+            write_lock: &|lock| {
+                reused_writes.borrow_mut().push(lock.clone());
+                Ok(())
+            },
+            discover_baseline: &|_| unreachable!(),
+            verbose: false,
+        },
+        &policy,
+        &packages,
         &initial.selected_overrides,
+        &[],
     )
     .unwrap();
     assert!(!reused.selections_changed);
-    assert_eq!(nix_reuse.eval_rev_calls.get(), 1);
-    assert_eq!(nix_reuse.dry_run_calls.get(), 2);
+    assert_eq!(nix_reuse.eval_rev_calls.get(), 2);
+    assert_eq!(nix_reuse.dry_run_calls.get(), 3);
     assert!(reused.eval.verified_primary_packages.contains("hello"));
     assert_eq!(
         reused.eval.selected_overrides["qutebrowser"].source,
         initial.selected_overrides["qutebrowser"].source
     );
+    assert!(
+        reused_writes
+            .borrow()
+            .last()
+            .unwrap()
+            .effective_overrides("host")
+            .contains_key("qutebrowser"),
+        "worktree nfu.lock must be restored after probing when selections_changed == false"
+    );
+
+    // 1b. Active release-2 loses a dependency on the remote cache -> switches to release-3.
+    let releases_lost = TestReleaseArchive {
+        entries: vec![
+            Ok(locked_rev("release-1")),
+            Ok(locked_rev("release-2")),
+            Ok(locked_rev("release-3")),
+        ],
+        ..Default::default()
+    };
+    let nix_lost = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+            Ok(DryRunPlan::default()),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from([
+            "release-1".into(),
+            "release-2".into(),
+            "release-3".into(),
+            "release-3".into(),
+        ])),
+        remote: RefCell::new(VecDeque::from([false, false, true])),
+        ..Default::default()
+    };
+    let switched_away = run_reprobe(
+        &nix_lost,
+        &releases_lost,
+        &TestHistory::default(),
+        &initial.selected_overrides,
+    )
+    .unwrap();
+    assert!(switched_away.selections_changed);
+    assert!(matches!(
+        &switched_away.eval.selected_overrides["qutebrowser"].source,
+        OverrideSource::Release { locked } if locked.rev() == Some("release-3")
+    ));
+
+    // 1c. Remote cache query fails inconclusively during fast-path revalidation -> returns Err.
+    let releases_net = TestReleaseArchive {
+        entries: vec![Ok(locked_rev("release-1")), Ok(locked_rev("release-2"))],
+        ..Default::default()
+    };
+    let nix_net = TestNix {
+        dry_runs: RefCell::new(VecDeque::from([
+            cache_miss(),
+            Ok(DryRunPlan::default()),
+            Ok(DryRunPlan::default()),
+        ])),
+        revisions: RefCell::new(VecDeque::from(["release-1".into(), "release-2".into()])),
+        remote: RefCell::new(VecDeque::from([false])),
+        ..Default::default()
+    };
+    // Empty remote queue triggers panic in TestNix unless we return Err via missing_remote_path;
+    // simulate network error on eval_raw of release-2 instead.
+    let mut net_responses = BTreeMap::new();
+    net_responses.insert(
+        ".#nixosConfigurations.host.pkgs.qutebrowser.passthru.nfuRevision".to_string(),
+        VecDeque::from([
+            Ok("release-1".into()),
+            Err(failure(NixFailureKind::NetworkInconclusive)),
+        ]),
+    );
+    let nix_net_err = TestNix {
+        dry_runs: nix_net.dry_runs,
+        raw_responses: RefCell::new(net_responses),
+        remote: RefCell::new(VecDeque::from([false])),
+        ..Default::default()
+    };
+    let net_err = run_reprobe(
+        &nix_net_err,
+        &releases_net,
+        &TestHistory::default(),
+        &initial.selected_overrides,
+    )
+    .err()
+    .expect("inconclusive network error must abort fast-path");
+    assert_eq!(net_err.kind, EvalFailureKind::Network);
 
     // 2. 1/10 recovers -> switches to release-1 and runs combined verification.
     let releases_switch = TestReleaseArchive {
@@ -1406,10 +1517,14 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
         OverrideSource::Release { locked } if locked.rev() == Some("release-1")
     ));
 
-    // 3. Primary recovers -> override removed, 0 release/history lookups.
+    // 3. Primary recovers -> override removed, 0 release/history lookups, and pkg.version refreshed.
     let releases_clear = TestReleaseArchive::default();
     let nix_clear = TestNix {
         dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
+        raw_responses: RefCell::new(BTreeMap::from([(
+            ".#nixosConfigurations.host.pkgs.qutebrowser.version".to_string(),
+            VecDeque::from([Ok("3.8.0-primary".into())]),
+        )])),
         ..Default::default()
     };
     let cleared = run_reprobe(
@@ -1427,6 +1542,7 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
             .verified_primary_packages
             .contains("qutebrowser")
     );
+    assert_eq!(cleared.eval.packages[1].version, "3.8.0-primary");
     assert_eq!(releases_clear.calls.get(), 0);
     assert_eq!(nix_clear.dry_run_calls.get(), 1);
 

@@ -277,7 +277,7 @@ See the [command summary](../README.md#commands) for everyday use. The former `p
 
 ### Local state
 
-`nfu` uses `.git/nfu/run.lock` to prevent concurrent writes. It stores checkout-local dry-run previews in `<checkout-git-dir>/nfu/preview.json`, checkout-local update fast-path metadata in `<checkout-git-dir>/nfu/last-update.json` (bypassed by `nfu update --locked` and `nfu update --dry-run`), shared release archive cache entries in `.git/nfu/release-cache.json`, validation history in `.git/nfu/history.jsonl`, and failure diagnostics in `.git/nfu/last-failure.log`. It never creates Git commits, stages files in the repository index, or writes Git refs.
+`nfu` uses `.git/nfu/run.lock` to prevent concurrent writes. It stores checkout-local dry-run previews in `<checkout-git-dir>/nfu/preview.json`, checkout-local update fast-path metadata in `<checkout-git-dir>/nfu/last-update.json` (bypassed by `nfu update --locked` and `nfu update --dry-run`; when inputs, tracked source, configuration, and Nix settings are unchanged, healthy primary packages skip re-probing while active fallbacks are always revalidated against their caches — run `nfu update --locked` to re-probe all packages from scratch), shared release archive cache entries in `.git/nfu/release-cache.json`, validation history in `.git/nfu/history.jsonl`, and failure diagnostics in `.git/nfu/last-failure.log`. It never creates Git commits, stages files in the repository index, or writes Git refs.
 
 ## Recovery
 

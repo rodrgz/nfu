@@ -4519,6 +4519,29 @@ fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
             .any(|c| c.contains("system.build.toplevel"))
     );
 
+    // When 1/10 (bbbbbbbbbbbb) loses a dependency in cache, fast-path revalidates and switches back to 2/10 (cccccccccccc).
+    h.clear_state("allow-bbbb");
+    h.clear_state("nix-calls");
+    let switched_back = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(switched_back["transitions"][0]["kind"], "switched");
+    assert_eq!(
+        switched_back["transitions"][0]["to"],
+        "release (cccccccccccc)"
+    );
+    assert!(
+        nix_calls(&h)
+            .iter()
+            .any(|c| c.contains("system.build.toplevel"))
+    );
+
+    // An inconclusive remote cache query during fast-path revalidation aborts without modifying locks.
+    let locks_before_net = (h.read_flake_lock(), h.read_nfu_lock());
+    h.set_state("inconclusive", "1");
+    let net_fail = h.run_nfu(&["update", "--json"]);
+    assert_eq!(net_fail.status.code(), Some(1));
+    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks_before_net);
+    h.clear_state("inconclusive");
+
     // When primary recovers, targeted re-probe removes the override and validates toplevel.
     h.clear_state(&format!("rule-{}:primary", "a".repeat(40)));
     h.clear_state("nix-calls");

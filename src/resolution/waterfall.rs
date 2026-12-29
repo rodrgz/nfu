@@ -223,25 +223,28 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
             continue;
         }
         check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Interrupted))?;
-        resolver.resolve_package_with_reuse(
-            pkg,
-            cached_overrides.get(&pkg.attr),
-            &mut selections,
-        )?;
+        resolver.resolve_package(pkg, &mut selections)?;
     }
+
+    worktree_lock.set_overrides_for_target(
+        &context.target.name,
+        context.config.is_multi_target(),
+        selections.overrides.clone(),
+    );
+    (context.write_lock)(&worktree_lock)?;
 
     let selections_changed =
         !NfuLock::semantic_overrides_eq(cached_overrides, &selections.overrides)
             || selections.planned_local_builds != cached_planned_local_builds;
 
     if selections_changed {
-        worktree_lock.set_overrides_for_target(
-            &context.target.name,
-            context.config.is_multi_target(),
-            selections.overrides.clone(),
-        );
-        (context.write_lock)(&worktree_lock)?;
         verify_combined_lock_and_versions(context, &mut packages, &selections.overrides)?;
+        refresh_recovered_primary_versions(
+            context,
+            &mut packages,
+            cached_overrides,
+            &selections.overrides,
+        )?;
     }
 
     if context.verbose
@@ -539,15 +542,6 @@ impl PackageResolver<'_> {
         pkg: &ManagedPackage,
         selections: &mut PackageSelections,
     ) -> Result<(), EvalDiag> {
-        self.resolve_package_with_reuse(pkg, None, selections)
-    }
-
-    fn resolve_package_with_reuse(
-        &self,
-        pkg: &ManagedPackage,
-        reuse_if_unchanged: Option<&OverrideEntry>,
-        selections: &mut PackageSelections,
-    ) -> Result<(), EvalDiag> {
         let context = self.context;
         let policy = self.policy;
         let batch = self.batch;
@@ -618,12 +612,10 @@ impl PackageResolver<'_> {
             primary_reason,
             primary_detail,
             failure_log,
-            reuse_if_unchanged,
             selections,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn probe_fallback_steps(
         &self,
         pkg: &ManagedPackage,
@@ -631,7 +623,6 @@ impl PackageResolver<'_> {
         primary_reason: OverrideReason,
         primary_detail: String,
         mut failure_log: String,
-        reuse_if_unchanged: Option<&OverrideEntry>,
         selections: &mut PackageSelections,
     ) -> Result<(), EvalDiag> {
         let context = self.context;
@@ -671,19 +662,6 @@ impl PackageResolver<'_> {
                     detail: details.join("; "),
                     candidate_nixpkgs_rev: self.candidate_primary_rev.map(str::to_owned),
                 });
-                if let (Some(previous), Some(candidate)) =
-                    (reuse_if_unchanged, probe_entry.as_ref())
-                    && previous.source == candidate.source
-                {
-                    if context.verbose {
-                        context.observer.emit(RunEvent::Verbose(&format!(
-                            "  -> '{}' kept unchanged via {label} (reused)",
-                            pkg.attr
-                        )));
-                    }
-                    selections.record(&pkg.attr, &ProbeOutcome::Passed, Some(candidate.clone()));
-                    return Ok(());
-                }
                 self.write_probe_override(
                     probe_entry.clone().map(|entry| (pkg.attr.clone(), entry)),
                 )?;
@@ -853,6 +831,35 @@ fn verify_combined_lock_and_versions(
                 ));
             }
             Err(_) => pkg.version.clear(),
+        }
+    }
+    Ok(())
+}
+
+fn refresh_recovered_primary_versions(
+    context: &EvaluationContext<'_>,
+    packages: &mut [ManagedPackage],
+    cached_overrides: &BTreeMap<String, OverrideEntry>,
+    selected_overrides: &BTreeMap<String, OverrideEntry>,
+) -> Result<(), EvalDiag> {
+    for pkg in packages {
+        if cached_overrides.contains_key(&pkg.attr) && !selected_overrides.contains_key(&pkg.attr) {
+            let base = package_installable(context.target, &pkg.attr)?;
+            match context
+                .nix
+                .eval_raw(context.worktree, &format!("{base}.version"))
+            {
+                Ok(version) => pkg.version = version,
+                Err(e) if e.aborts_resolution() => {
+                    return Err(EvalDiag::from_nix(
+                        &e,
+                        "reading package version",
+                        "",
+                        EvalFailureKind::Other,
+                    ));
+                }
+                Err(_) => pkg.version.clear(),
+            }
         }
     }
     Ok(())
