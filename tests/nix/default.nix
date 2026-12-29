@@ -364,6 +364,22 @@ let
     ];
   };
 
+  # A package that does not evaluate, with a check attribute that does.
+  brokenBaseDiscovered = nfuLib.discoverExplicit {
+    pkgs = {
+      app = {
+        type = "derivation";
+        drvPath = throw "app does not evaluate";
+      };
+      app-unwrapped = {
+        type = "derivation";
+        drvPath = "/nix/store/00000000000000000000000000000000-app-unwrapped.drv";
+      };
+    };
+    include = [ "app" ];
+    policy.app.checkAttr = "app-unwrapped";
+  };
+
   helloTarget =
     (lib.evalModules {
       modules = [
@@ -973,6 +989,10 @@ in
         && (builtins.head explicitDiscovered).evalOk == true
         && (builtins.head explicitDiscovered).allowLocalBuild == false;
       message = "discoverExplicit must resolve hello with evalOk=true and allowLocalBuild=false";
+    }
+    {
+      condition = (builtins.head brokenBaseDiscovered).evalOk == false;
+      message = "evalOk must be false when the package fails to evaluate, whatever its check attribute does";
     }
     {
       condition =

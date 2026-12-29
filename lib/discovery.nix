@@ -273,9 +273,11 @@ let
           attr;
       baseRes = builtins.tryEval (getAttrPath attr pkgs);
       checkRes = builtins.tryEval (getAttrPath checkAttr pkgs);
+      # A dry run evaluates both attributes, so both have to evaluate.
       evalOk =
         baseRes.success
         && baseRes.value != null
+        && (safeDrvPath baseRes.value) != null
         && checkRes.success
         && checkRes.value != null
         && (safeDrvPath checkRes.value) != null;
