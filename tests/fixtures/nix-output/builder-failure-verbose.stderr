@@ -1,0 +1,16 @@
+this derivation will be built:
+  /nix/store/wszzsgsrw5kynxg5l98ckwy6pqz49zbl-nfu-fixture-verbose.drv
+building '/nix/store/wszzsgsrw5kynxg5l98ckwy6pqz49zbl-nfu-fixture-verbose.drv'...
+nfu-fixture-verbose> compiling
+nfu-fixture-verbose> mirror did not answer; retrying in 5 s
+nfu-fixture-verbose> giving up
+error: Cannot build '/nix/store/wszzsgsrw5kynxg5l98ckwy6pqz49zbl-nfu-fixture-verbose.drv'.
+       Reason: builder failed with exit code 1.
+       Output paths:
+         /nix/store/3smz55klk5l4ccxhdqx851fjmmcn957g-nfu-fixture-verbose
+       Last 3 log lines:
+       > compiling
+       > mirror did not answer; retrying in 5 s
+       > giving up
+       For full logs, run:
+         nix log /nix/store/wszzsgsrw5kynxg5l98ckwy6pqz49zbl-nfu-fixture-verbose.drv

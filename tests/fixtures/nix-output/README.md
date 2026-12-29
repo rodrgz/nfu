@@ -6,7 +6,8 @@ paths. Re-record from a real run when Nix changes its messages; do not edit by h
 
 Each command was `nix build --dry-run --log-format raw` against a throwaway store,
 except `cache-failed-exit-1`, which also used a cache that only fails on narinfo,
-and `builder-failure`, a real `nix build` of a derivation whose builder exits 1.
+and the two `builder-failure` files, real `nix build` runs of a derivation whose
+builder exits 1.
 
 | File | Exit | Situation |
 | --- | --- | --- |
@@ -19,4 +20,5 @@ and `builder-failure`, a real `nix build` of a derivation whose builder exits 1.
 | `http-401.stderr` | 1 | The cache refuses the request |
 | `daemon-unreachable.stderr` | 1 | Nothing listens on the daemon socket |
 | `disk-full.stderr` | 1 | The store is on a full disk |
-| `builder-failure.stderr` | 1 | A builder fails; its log mentions a retry |
+| `builder-failure.stderr` | 1 | A builder fails; its log quotes a retry note |
+| `builder-failure-verbose.stderr` | 1 | The same with `-L`; its log says "retrying in" |

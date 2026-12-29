@@ -657,9 +657,11 @@ fn without_retried_messages(stderr: &str) -> String {
             head = Some(kept.len());
         }
         kept.push(line);
-        // A builder's log lines start with `>`; Nix did not write what they say.
+        // Nix writes `; retrying in N ms (attempt I/M)`. A builder can print
+        // anything: lines Nix quotes start with `>`, live ones with its name.
         if !text.starts_with('>')
             && text.contains("; retrying in ")
+            && text.contains(" ms (attempt ")
             && let Some(start) = head.take()
         {
             kept.truncate(start);
@@ -1018,7 +1020,7 @@ mod tests {
 
     #[test]
     fn a_recovered_download_does_not_explain_a_later_failure() {
-        // The builder log also says "retrying in", which Nix did not write.
+        // The builder log also quotes a retry note, which is not Nix's own.
         let stderr = [
             nix_output!("retry-recovered-multi-line"),
             nix_output!("builder-failure"),
@@ -1032,6 +1034,19 @@ mod tests {
             failure.summary
         );
         assert_eq!(failure.stderr, stderr);
+    }
+
+    #[test]
+    fn a_builder_that_mentions_a_retry_does_not_hide_a_dead_cache() {
+        let stderr = [
+            nix_output!("cache-failed-exit-0"),
+            nix_output!("builder-failure-verbose"),
+        ]
+        .concat();
+        assert_eq!(
+            classify(1, &stderr),
+            Err(NixFailureKind::NetworkInconclusive)
+        );
     }
 
     #[test]
