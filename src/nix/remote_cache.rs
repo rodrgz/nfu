@@ -97,12 +97,11 @@ fn probe_recursive_fast_path(
         let fallback = format!("remote binary cache '{safe_url}' query failed");
         let out = run_store_query(cwd, &args, url)?;
         if let Err(mut error) = check_command_output(
-            || format_command("nix", &args).replace(url, &safe_url),
+            || crate::policy::redact_cache_url_in(&format_command("nix", &args), url),
             &out,
             Some(&fallback),
         ) {
-            error.stderr = error.stderr.replace(url, &safe_url);
-            error.summary = error.summary.replace(url, &safe_url);
+            redact_failure(&mut error, url);
             if error.kind != NixFailureKind::EvalOrBuildFailure
                 || (urls.len() == 1 && !is_missing_path_error(&error.stderr))
             {
@@ -198,16 +197,20 @@ fn split_cache_closure_bfs(
     Ok(None)
 }
 
+fn redact_failure(error: &mut NixFailure, raw_url: &str) {
+    error.command = crate::policy::redact_cache_url_in(&error.command, raw_url);
+    error.summary = crate::policy::redact_cache_url_in(&error.summary, raw_url);
+    error.stderr = crate::policy::redact_cache_url_in(&error.stderr, raw_url);
+    error.stdout = crate::policy::redact_cache_url_in(&error.stdout, raw_url);
+}
+
 fn run_store_query(
     cwd: &Path,
     args: &[&str],
     url: &str,
 ) -> Result<crate::shared::process::CommandOutput, NixFailure> {
     run_process(cwd, "nix", args, false).map_err(|mut error| {
-        let safe = crate::policy::redacted_cache(url);
-        error.command = error.command.replace(url, &safe);
-        error.summary = error.summary.replace(url, &safe);
-        error.stderr = error.stderr.replace(url, &safe);
+        redact_failure(&mut error, url);
         error
     })
 }
@@ -233,14 +236,13 @@ fn query_and_memoize_paths(
     let display = crate::policy::redacted_cache(store_url);
     let fallback = format!("remote binary cache '{display}' query failed");
     let parsed = match check_command_output(
-        || format_command("nix", &args).replace(store_url, &display),
+        || crate::policy::redact_cache_url_in(&format_command("nix", &args), store_url),
         &out,
         Some(&fallback),
     ) {
-        Ok((stdout, _)) => parse_path_info(&stdout).unwrap_or_default(),
+        Ok((stdout, _)) => parse_path_info_output(&stdout, &args, store_url)?,
         Err(mut error) => {
-            error.stderr = error.stderr.replace(store_url, &display);
-            error.summary = error.summary.replace(store_url, &display);
+            redact_failure(&mut error, store_url);
             if error.kind == NixFailureKind::NetworkInconclusive {
                 return Err(error);
             }
@@ -286,6 +288,24 @@ fn is_missing_path_error(stderr: &str) -> bool {
     MISSING_PATH_PATTERNS
         .iter()
         .any(|pattern| contains_ascii_ci(stderr, pattern))
+}
+
+fn parse_path_info_output(
+    stdout: &str,
+    args: &[&str],
+    store_url: &str,
+) -> Result<BTreeMap<String, Vec<String>>, NixFailure> {
+    if let Some(parsed) = parse_path_info(stdout) {
+        return Ok(parsed);
+    }
+    let display = crate::policy::redacted_cache(store_url);
+    let mut error = NixFailure::validation(
+        format_command("nix", args),
+        format!("remote binary cache '{display}' returned invalid path-info JSON"),
+    );
+    error.stdout = stdout.to_owned();
+    redact_failure(&mut error, store_url);
+    Err(error)
 }
 
 fn parse_path_info(stdout: &str) -> Option<BTreeMap<String, Vec<String>>> {
@@ -446,5 +466,42 @@ mod tests {
         );
         cache.insert("/nix/store/base".to_string(), Some(Vec::new()));
         assert!(uncached_paths(&memo, "https://cache.example", &paths).is_empty());
+    }
+
+    #[test]
+    fn redact_failure_strips_credentials_and_tokens_from_all_fields_including_stdout() {
+        let raw_url = "https://alice:secret@cache.example.org/nix?token=topsecret#frag";
+        let mut failure = NixFailure {
+            kind: NixFailureKind::NetworkInconclusive,
+            command: format!("nix path-info --store {raw_url} /nix/store/abc"),
+            exit_code: Some(1),
+            stdout: "detail: https://alice:secret@cache.example.org/nix/nix-cache-info?token=topsecret".to_string(),
+            stderr: "warning: unable to download 'https://alice:secret@cache.example.org/nix/abc.narinfo?token=topsecret#frag': HTTP error 403".to_string(),
+            summary: "unable to download https://alice:secret@cache.example.org/nix/abc.narinfo?token=topsecret".to_string(),
+        };
+        redact_failure(&mut failure, raw_url);
+        for field in [
+            &failure.command,
+            &failure.summary,
+            &failure.stderr,
+            &failure.stdout,
+        ] {
+            for secret in ["alice", "secret", "topsecret", "frag"] {
+                assert!(!field.contains(secret), "field {field:?} leaked {secret}");
+            }
+        }
+    }
+
+    #[test]
+    fn exit_zero_invalid_path_info_json_returns_redacted_validation_error() {
+        let raw_url = "https://alice:secret@cache.example.org?token=topsecret";
+        let args = ["path-info", "--json", "--store", raw_url, "/nix/store/abc"];
+        let err = parse_path_info_output("not-valid-json", &args, raw_url)
+            .expect_err("invalid JSON on exit 0 must error");
+        assert!(err.summary.contains("invalid path-info JSON"), "{err}");
+        for secret in ["alice", "secret", "topsecret"] {
+            assert!(!err.command.contains(secret));
+            assert!(!err.summary.contains(secret));
+        }
     }
 }

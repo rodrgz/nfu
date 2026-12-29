@@ -162,6 +162,65 @@ pub(crate) fn redacted_cache(url: &str) -> String {
     )
 }
 
+#[must_use]
+pub(crate) fn redact_cache_url_in(text: &str, raw_url: &str) -> String {
+    let safe_url = redacted_cache(raw_url);
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let rel = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        let url_start = pos + rel;
+        out.push_str(&text[pos..url_start]);
+
+        let after_start = &text[url_start..];
+        let token_len = after_start
+            .bytes()
+            .position(|b| {
+                !b.is_ascii_graphic()
+                    || matches!(
+                        b,
+                        b'\''
+                            | b'"'
+                            | b'<'
+                            | b'>'
+                            | b'`'
+                            | b'('
+                            | b')'
+                            | b'{'
+                            | b'}'
+                            | b'|'
+                            | b'^'
+                            | b'\\'
+                    )
+            })
+            .unwrap_or(after_start.len());
+        let found = &after_start[..token_len];
+        if found == raw_url || found.contains(['@', '?', '#']) {
+            out.push_str(&redacted_cache(found));
+        } else {
+            out.push_str(found);
+        }
+        pos = url_start + token_len;
+    }
+
+    if out.contains(raw_url) {
+        out.replace(raw_url, &safe_url)
+    } else {
+        out
+    }
+}
+
 // Binary caches must be remote HTTP(S) stores, never a local Nix store.
 fn valid_cache(url: &str) -> bool {
     let Some(("http" | "https", rest)) = url.split_once("://") else {
@@ -267,6 +326,20 @@ mod tests {
         for secret in ["alice", "super-secret", "topsecret", "frag"] {
             assert!(!display.contains(secret), "display leaked {secret}");
             assert!(!debug.contains(secret), "debug leaked {secret}");
+        }
+    }
+
+    #[test]
+    fn redact_cache_url_in_sanitizes_derived_nix_request_paths_and_tokens() {
+        let raw = "https://alice:super-secret@cache.example.org:8443/nix?token=topsecret#frag";
+        let text = "warning: unable to download 'https://alice:super-secret@cache.example.org:8443/nix/abc123.narinfo?token=topsecret#frag': HTTP error 403";
+        let sanitized = redact_cache_url_in(text, raw);
+        assert_eq!(
+            sanitized,
+            "warning: unable to download 'https://cache.example.org:8443': HTTP error 403"
+        );
+        for secret in ["alice", "super-secret", "topsecret", "frag"] {
+            assert!(!sanitized.contains(secret), "leaked {secret}");
         }
     }
 

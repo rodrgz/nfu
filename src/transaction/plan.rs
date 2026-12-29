@@ -145,7 +145,14 @@ pub(super) struct SavedPreview {
 }
 
 impl SavedPreview {
-    pub(super) fn new(fingerprint: PreviewFingerprint, candidate: PreparedUpdate) -> Self {
+    pub(super) fn new(fingerprint: PreviewFingerprint, mut candidate: PreparedUpdate) -> Self {
+        if candidate
+            .update_cache
+            .as_ref()
+            .is_some_and(|cache| cache.policy.has_sensitive_cache_urls())
+        {
+            candidate.update_cache = None;
+        }
         Self {
             version: VERSION,
             fingerprint,
@@ -154,7 +161,15 @@ impl SavedPreview {
     }
 
     pub(super) fn parse(raw: &str) -> Option<Self> {
-        let preview: Self = serde_json::from_str(raw).ok()?;
+        let mut preview: Self = serde_json::from_str(raw).ok()?;
+        if preview
+            .candidate
+            .update_cache
+            .as_ref()
+            .is_some_and(|cache| cache.policy.has_sensitive_cache_urls())
+        {
+            preview.candidate.update_cache = None;
+        }
         let candidate = &preview.candidate;
         if preview.version != VERSION
             || candidate.report.action != RunAction::Update

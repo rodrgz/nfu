@@ -146,8 +146,10 @@ impl EffectivePolicy {
     }
 
     pub(crate) fn has_sensitive_cache_urls(&self) -> bool {
-        self.fallback_steps()
+        self.fallback
+            .order
             .iter()
+            .flatten()
             .any(|step| matches!(step, FallbackStep::Cache(url) if url.has_sensitive_components()))
     }
 }
@@ -537,6 +539,18 @@ attr = "nixosConfigurations.host"
         ]))
         .expect("valid package payload");
         assert_eq!(packages[0].check_attr, "hello");
+    }
+
+    #[test]
+    fn has_sensitive_cache_urls_checks_order_even_when_fallback_disabled() {
+        let cfg = config(
+            "enable = false\norder = ['primary', 'cache:https://user:secret@cache.example.org?token=tok']",
+        )
+        .unwrap();
+        let policy = cfg.fallback_policy();
+        assert!(!policy.fallback.enable);
+        assert_eq!(policy.fallback_steps(), [Primary]);
+        assert!(policy.has_sensitive_cache_urls());
     }
 
     #[test]

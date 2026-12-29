@@ -4641,3 +4641,44 @@ fn rollback_preserves_locks_when_git_show_fails_and_handles_historically_missing
         "{\n  \"overrides\": {},\n  \"version\": 1\n}\n"
     );
 }
+
+#[test]
+fn sensitive_cache_url_never_persists_in_preview_or_update_cache_even_with_fallback_disabled() {
+    for enable in ["false", "true"] {
+        let h = TestHarness::new(&format!("sensitive-cache-enable-{enable}"));
+        let secret_url =
+            "https://alice:MARKER-SECRET@cache.example.invalid/unused?token=MARKER-TOKEN";
+        rewrite_config(&h, |cfg| {
+            cfg.replace(
+                "[fallback]\nenable = true",
+                &format!(
+                    "[fallback]\nenable = {enable}\norder = [\"primary\", \"cache:{secret_url}\"]"
+                ),
+            )
+        });
+        h.git(&["commit", "-am", "test: configure sensitive cache url"]);
+
+        let dry = json_success(h.run_nfu(&["update", "--locked", "--dry-run", "--json"]));
+        assert_eq!(dry["phase"], "preview");
+        let preview_path = h.repo_dir.join(".git/nfu/preview.json");
+        let preview_raw = fs::read_to_string(&preview_path).unwrap();
+        for marker in ["MARKER-SECRET", "MARKER-TOKEN", "alice"] {
+            assert!(
+                !preview_raw.contains(marker),
+                "preview.json leaked {marker}"
+            );
+        }
+
+        let upd = json_success(h.run_nfu(&["update", "--locked", "--json"]));
+        assert_eq!(upd["phase"], "prepared");
+        let cache_path = h.repo_dir.join(".git/nfu/last-update.json");
+        if let Ok(cache_raw) = fs::read_to_string(&cache_path) {
+            for marker in ["MARKER-SECRET", "MARKER-TOKEN", "alice"] {
+                assert!(
+                    !cache_raw.contains(marker),
+                    "last-update.json leaked {marker}"
+                );
+            }
+        }
+    }
+}
