@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -55,31 +55,45 @@ fn verbose_build_in_pipe_preserves_network_diagnostic_and_aborts_fallback() {
     );
 }
 
-fn open_pty_pair() -> (File, OwnedFd) {
-    // SAFETY: `posix_openpt`, `grantpt`, `unlockpt`, `ptsname`, and `open` are
-    // standard POSIX PTY calls; we check every return code before wrapping the
-    // resulting raw file descriptors in RAII `File` / `OwnedFd` handles.
-    unsafe {
-        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-        assert!(master >= 0, "posix_openpt failed");
-        let master_file = File::from_raw_fd(master);
-        assert_eq!(libc::grantpt(master_file.as_raw_fd()), 0, "grantpt failed");
-        assert_eq!(
-            libc::unlockpt(master_file.as_raw_fd()),
-            0,
-            "unlockpt failed"
-        );
-        let name_ptr = libc::ptsname(master_file.as_raw_fd());
-        assert!(!name_ptr.is_null(), "ptsname returned null");
-        let slave = libc::open(name_ptr, libc::O_RDWR | libc::O_NOCTTY);
-        assert!(slave >= 0, "open slave PTY failed");
-        assert_eq!(libc::isatty(slave), 1, "slave fd must be a tty");
-        (master_file, OwnedFd::from_raw_fd(slave))
+fn open_pty_pair() -> io::Result<(File, OwnedFd)> {
+    let mut master = -1;
+    let mut slave = -1;
+    // SAFETY: the two output pointers are distinct and writable. Null pointers
+    // request no terminal name, termios settings, or window size.
+    let result = unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: success transfers ownership of two newly opened descriptors.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    configure_pty_pair(master, slave)
+}
+
+fn configure_pty_pair(master: OwnedFd, slave: OwnedFd) -> io::Result<(File, OwnedFd)> {
+    for fd in [&master, &slave] {
+        // SAFETY: fd is open for this call and F_SETFD takes one integer argument.
+        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: slave is an owned, open descriptor for the duration of the call.
+    if unsafe { libc::isatty(slave.as_raw_fd()) } != 1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((File::from(master), slave))
 }
 
 fn spawn_with_pty(mut command: Command) -> (std::process::Child, thread::JoinHandle<Vec<u8>>) {
-    let (mut master, slave) = open_pty_pair();
+    let (mut master, slave) = open_pty_pair().expect("open and configure PTY");
     let slave_in = slave.try_clone().unwrap();
     let slave_out = slave.try_clone().unwrap();
     command
@@ -110,6 +124,61 @@ fn run_in_pty(command: Command) -> (ExitStatus, Vec<u8>) {
     let status = child.wait().expect("wait PTY child");
     let output = reader.join().expect("join PTY reader");
     (status, output)
+}
+
+#[test]
+fn parallel_pty_pairs_keep_each_stream_separate() {
+    const COUNT: usize = 8;
+    let barrier = std::sync::Barrier::new(COUNT);
+    thread::scope(|scope| {
+        for index in 0..COUNT {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                use std::io::Write as _;
+
+                barrier.wait();
+                let (mut master, slave) = open_pty_pair().unwrap();
+                let marker = format!("pty-{index}");
+                let mut slave = File::from(slave);
+                slave.write_all(marker.as_bytes()).unwrap();
+                let mut pollfd = libc::pollfd {
+                    fd: master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pollfd is a live record for the master's owned descriptor.
+                let ready = unsafe { libc::poll(&raw mut pollfd, 1, 2_000) };
+                if ready > 0 && pollfd.revents & libc::POLLIN != 0 {
+                    let mut bytes = [0; 32];
+                    let count = master.read(&mut bytes).unwrap();
+                    assert_eq!(&bytes[..count], marker.as_bytes());
+                } else {
+                    panic!(
+                        "PTY {index} did not receive its marker: {ready}, {}",
+                        pollfd.revents
+                    );
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn pty_configuration_failure_closes_both_descriptors() {
+    use std::os::unix::net::UnixStream;
+
+    let (master, mut master_peer) = UnixStream::pair().unwrap();
+    let (slave, mut slave_peer) = UnixStream::pair().unwrap();
+    assert_eq!(
+        configure_pty_pair(master.into(), slave.into())
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENOTTY),
+    );
+    for peer in [&mut master_peer, &mut slave_peer] {
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
 }
 
 #[test]
