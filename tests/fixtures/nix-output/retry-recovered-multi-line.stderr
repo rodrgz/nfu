@@ -1,0 +1,9 @@
+warning: unable to download 'http://127.0.0.1:8080/ys12pa71l5n00km3jy9hcxa4sk0v32bp.narinfo': HTTP error 503
+
+response body:
+
+<html>
+<p>Service Unavailable</p>
+</html>; retrying in 4435 ms (attempt 1/2)
+this derivation will be built:
+  /nix/store/3yms4z4lf9jys07w6x4lnz55dc6hlk0z-nfu-fixture-retry-body.drv

@@ -1,0 +1,6 @@
+disabling binary cache 'http://127.0.0.1:8080' for 60 seconds
+error: unable to download 'http://127.0.0.1:8080/acv3a177myib2sb8k00qa5ysja0lbshm.narinfo': HTTP error 401
+
+       response body:
+
+       {"message":"denied"}

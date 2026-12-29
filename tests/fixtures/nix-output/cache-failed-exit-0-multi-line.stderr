@@ -1,0 +1,17 @@
+warning: unable to download 'http://127.0.0.1:8080/nix-cache-info': HTTP error 503
+
+response body:
+
+<html>
+<p>Service Unavailable</p>
+</html>; retrying in 1490 ms (attempt 1/2)
+disabling binary cache 'http://127.0.0.1:8080' for 60 seconds
+warning: unable to download 'http://127.0.0.1:8080/nix-cache-info': HTTP error 503
+
+         response body:
+
+         <html>
+         <p>Service Unavailable</p>
+         </html>
+this derivation will be built:
+  /nix/store/60l0kz3jz7y29rad333yxak6hd9xhc4g-nfu-fixture-dead-body.drv

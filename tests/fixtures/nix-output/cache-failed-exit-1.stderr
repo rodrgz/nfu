@@ -1,0 +1,15 @@
+warning: unable to download 'http://127.0.0.1:8080/id8r5vhaldgapvvlqqmx7wkamfyi8w08.narinfo': HTTP error 503
+
+response body:
+
+<html>
+<p>Service Unavailable</p>
+</html>; retrying in 2091 ms (attempt 1/2)
+disabling binary cache 'http://127.0.0.1:8080' for 60 seconds
+error: unable to download 'http://127.0.0.1:8080/id8r5vhaldgapvvlqqmx7wkamfyi8w08.narinfo': HTTP error 503
+
+       response body:
+
+       <html>
+       <p>Service Unavailable</p>
+       </html>

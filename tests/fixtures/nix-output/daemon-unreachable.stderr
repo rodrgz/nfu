@@ -1,0 +1,20 @@
+error:
+       … while selecting an attribute
+         at «nix-internal»/derivation-internal.nix:50:17:
+           49|       outPath = strict.${outputName};
+           50|       drvPath = strict.drvPath;
+             |                 ^
+           51|       type = "derivation";
+
+       … while calling the 'derivationStrict' builtin
+         at «nix-internal»/derivation-internal.nix:36:12:
+           35|
+           36|   strict = derivationStrict drvAttrs;
+             |            ^
+           37|
+
+       … while evaluating derivation 'nfu-fixture-daemon'
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: cannot connect to socket at "/nix/var/nix/daemon-socket/socket": Connection refused

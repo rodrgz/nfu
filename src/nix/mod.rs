@@ -860,6 +860,60 @@ mod tests {
         assert_eq!(err_net.kind, NixFailureKind::NetworkInconclusive);
     }
 
+    /// Classifies a real Nix run recorded under `tests/fixtures/nix-output`.
+    fn classify(code: i32, stderr: &str) -> Result<(), NixFailureKind> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let output = CommandOutput {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        check_command_output(
+            || "nix build --dry-run".to_owned(),
+            &output,
+            None,
+            NetworkCheckMode::AlsoWarnOnSuccess,
+        )
+        .map(|_| ())
+        .map_err(|error| error.kind)
+    }
+
+    macro_rules! nix_output {
+        ($name:literal) => {
+            include_str!(concat!(
+                "../../tests/fixtures/nix-output/",
+                $name,
+                ".stderr"
+            ))
+        };
+    }
+
+    #[test]
+    fn reads_the_build_plan_from_real_nix_output() {
+        let stderr = nix_output!("build-plan");
+        assert_eq!(classify(0, stderr), Ok(()));
+        let plan = parse_dry_run_output(stderr);
+        assert_eq!(plan.will_be_built.len(), 1, "{stderr}");
+        assert!(plan.will_be_built[0].ends_with("-nfu-fixture-plan.drv"));
+    }
+
+    #[test]
+    fn treats_real_cache_failures_as_inconclusive() {
+        for (code, stderr) in [
+            (0, nix_output!("cache-failed-exit-0")),
+            (0, nix_output!("cache-failed-exit-0-multi-line")),
+            (1, nix_output!("cache-failed-exit-1")),
+            (1, nix_output!("http-401")),
+        ] {
+            assert_eq!(
+                classify(code, stderr),
+                Err(NixFailureKind::NetworkInconclusive),
+                "{stderr}"
+            );
+        }
+    }
+
     #[test]
     fn escapes_embedded_nix_source() {
         let escaped = nix_string("a\"b\\c\n${value}");

@@ -1,0 +1,5 @@
+warning: unable to download 'http://127.0.0.1:8080/nix-cache-info': HTTP error 503; retrying in 4008 ms (attempt 1/2)
+disabling binary cache 'http://127.0.0.1:8080' for 60 seconds
+warning: unable to download 'http://127.0.0.1:8080/nix-cache-info': HTTP error 503
+this derivation will be built:
+  /nix/store/dplqxzdjl8q6l8fwmb7zfyrrrnsny332-nfu-fixture-dead.drv

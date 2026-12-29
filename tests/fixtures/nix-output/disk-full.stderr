@@ -1,0 +1,1 @@
+error: setting journal mode: database or disk is full, database or disk is full (in '/nix/var/nix/db/db.sqlite')

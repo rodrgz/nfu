@@ -1,0 +1,20 @@
+# Recorded Nix output
+
+Real stderr from Nix 2.36.1 on x86_64-linux, used to test how nfu classifies it.
+Local ports and paths are replaced with `127.0.0.1:8080` and the default `/nix/var`
+paths. Re-record from a real run when Nix changes its messages; do not edit by hand.
+
+Each command was `nix build --dry-run --log-format raw` against a throwaway store,
+except `cache-failed-exit-1`, which also used a cache that only fails on narinfo.
+
+| File | Exit | Situation |
+| --- | --- | --- |
+| `build-plan.stderr` | 0 | One derivation to build |
+| `retry-recovered-single-line.stderr` | 0 | HTTP 503 once, then success |
+| `retry-recovered-multi-line.stderr` | 0 | The same, with a response body |
+| `cache-failed-exit-0.stderr` | 0 | The cache never answers `nix-cache-info` |
+| `cache-failed-exit-0-multi-line.stderr` | 0 | The same, with a response body |
+| `cache-failed-exit-1.stderr` | 1 | The cache never answers a narinfo request |
+| `http-401.stderr` | 1 | The cache refuses the request |
+| `daemon-unreachable.stderr` | 1 | Nothing listens on the daemon socket |
+| `disk-full.stderr` | 1 | The store is on a full disk |
