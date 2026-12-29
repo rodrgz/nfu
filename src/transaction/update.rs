@@ -1,7 +1,6 @@
 use std::time::Instant;
 
 use crate::lockfile::{FlakeLock, NfuLock, diff_transitions_with_evidence};
-use crate::nix::discovery_fingerprint;
 use crate::policy::{RepoConfig, TargetConfig};
 use crate::shared::signal::check_interrupted;
 
@@ -239,7 +238,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         let flake_digest = digest(&flake_lock);
         let config_digest = digest(raw_config);
-        let nfu_build = discovery_fingerprint();
+        let nfu_build = self.nix.discovery_fingerprint();
         let mut computed_env: Option<(String, String)> = None;
 
         if let Some((cached, base_nfu)) = saved_cache {

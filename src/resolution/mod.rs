@@ -105,6 +105,7 @@ pub(crate) trait FlakeInspectorPort {
 }
 
 pub(crate) trait PackageDiscoveryPort {
+    fn discovery_fingerprint(&self) -> String;
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure>;
     fn try_eval_module_spec(
         &self,

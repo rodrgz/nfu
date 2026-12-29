@@ -1993,6 +1993,17 @@ fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
     );
     let queries = fs::read_to_string(h.state_dir.join("queries")).unwrap();
     assert_eq!(queries.lines().count(), 2);
+    let limits = "--option connect-timeout 15 --option stalled-download-timeout 60";
+    assert!(queries.lines().all(|line| line.contains(limits)));
+    let calls = nix_calls(&h);
+    assert!(
+        calls
+            .iter()
+            .any(|line| line.starts_with("flake metadata") && line.contains(limits))
+    );
+    assert!(calls.iter().all(|line| !line.contains(limits)
+        || line.starts_with("flake metadata")
+        || line.starts_with("path-info")));
     assert!(queries.lines().next().unwrap().contains("bbbbbbbbbbbb"));
     let update = h.run_nfu(&["update"]);
     assert!(

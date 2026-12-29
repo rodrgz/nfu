@@ -95,7 +95,9 @@ fn probe_recursive_fast_path(
             }
         }
 
-        let args = ["path-info", "--recursive", "--store", url, out_path];
+        let mut args = vec!["path-info", "--recursive"];
+        args.extend(super::REMOTE_METADATA_OPTIONS);
+        args.extend(["--store", url, out_path]);
         let safe_url = crate::policy::redacted_cache(url);
         let fallback = format!("remote binary cache '{safe_url}' query failed");
         let out = run_store_query(cwd, &args, url)?;
@@ -272,11 +274,14 @@ fn build_path_info_args<'a>(
     paths: &'a [String],
     use_json_format: bool,
 ) -> Vec<&'a str> {
-    let mut args = Vec::with_capacity(4 + usize::from(use_json_format) * 2 + paths.len());
+    let mut args = Vec::with_capacity(
+        4 + super::REMOTE_METADATA_OPTIONS.len() + usize::from(use_json_format) * 2 + paths.len(),
+    );
     args.extend(["path-info", "--json"]);
     if use_json_format {
         args.extend(["--json-format", "1"]);
     }
+    args.extend(super::REMOTE_METADATA_OPTIONS);
     args.extend(["--store", store_url]);
     args.extend(paths.iter().map(String::as_str));
     args

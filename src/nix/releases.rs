@@ -291,7 +291,9 @@ fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSourc
         ));
     };
     let uri = format!("github:{owner}/{repo}/{rev}");
-    let args = ["flake", "metadata", "--json", &uri];
+    let mut args = vec!["flake", "metadata", "--json"];
+    args.extend(super::REMOTE_METADATA_OPTIONS);
+    args.push(&uri);
     let (json, _) = run_process(worktree, "nix", &args, false)
         .and_then(|out| {
             check_command_output(

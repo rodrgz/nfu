@@ -66,13 +66,15 @@ impl Default for NixCliAdapter {
     }
 }
 
-pub(crate) fn discovery_fingerprint() -> String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(b"\0");
-    hash.update(discovery::DISCOVERY_NIX.as_bytes());
-    hash.finalize().to_hex().to_string()
-}
+// Only remote metadata probes use these Nix network settings. Builds may run IFD.
+const REMOTE_METADATA_OPTIONS: [&str; 6] = [
+    "--option",
+    "connect-timeout",
+    "15",
+    "--option",
+    "stalled-download-timeout",
+    "60",
+];
 
 fn strip_access_tokens_from_config_json(stdout: &[u8]) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<Value>(stdout) else {
@@ -272,6 +274,14 @@ impl FlakeInspectorPort for NixCliAdapter {
 }
 
 impl PackageDiscoveryPort for NixCliAdapter {
+    fn discovery_fingerprint(&self) -> String {
+        let mut hash = blake3::Hasher::new();
+        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+        hash.update(b"\0");
+        hash.update(discovery::DISCOVERY_NIX.as_bytes());
+        hash.finalize().to_hex().to_string()
+    }
+
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
         if let Some(pkgs_root) = target.pkgs_attr_root() {
             let value = eval_json(cwd, &pkgs_root, Some("builtins.isAttrs"))?;

@@ -60,6 +60,10 @@ impl FlakeInspectorPort for TestNix {
 }
 
 impl PackageDiscoveryPort for TestNix {
+    fn discovery_fingerprint(&self) -> String {
+        "test-discovery".into()
+    }
+
     fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
         self.preflight_calls.set(self.preflight_calls.get() + 1);
         self.preflight_results
@@ -1203,6 +1207,10 @@ attr = "nixosConfigurations.host"
         seen_include: RefCell<Vec<String>>,
     }
     impl PackageDiscoveryPort for SpyDiscoveryNix {
+        fn discovery_fingerprint(&self) -> String {
+            "test-discovery".into()
+        }
+
         fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
             Ok(())
         }
@@ -1852,6 +1860,10 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
     }
 
     impl PackageDiscoveryPort for AutoDiscoveryNix {
+        fn discovery_fingerprint(&self) -> String {
+            "test-discovery".into()
+        }
+
         fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
             Ok(())
         }

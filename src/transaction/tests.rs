@@ -464,6 +464,10 @@ impl FlakeInspectorPort for MockNix<'_> {
 }
 
 impl PackageDiscoveryPort for MockNix<'_> {
+    fn discovery_fingerprint(&self) -> String {
+        "test-discovery".into()
+    }
+
     fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> NixResult<()> {
         Ok(())
     }
