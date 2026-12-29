@@ -4384,6 +4384,52 @@ fn update_fast_path_skips_probes_when_unchanged_without_overrides_across_build_a
 }
 
 #[test]
+fn update_summarizes_fallbacks_and_keeps_verbose_and_json_details() {
+    let h = archive_fixture();
+    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+
+    let preview = success(h.run_nfu(&["update", "--dry-run"]));
+    assert!(
+        preview.contains(
+            "[opened] qutebrowser  primary -> release (cccccccccccc)  primary: cache miss"
+        ),
+        "{preview}"
+    );
+    assert!(!preview.contains("requires local build"), "{preview}");
+    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+
+    let prepared = success(h.run_nfu(&["update"]));
+    assert!(
+        prepared.contains(
+            "[opened] qutebrowser  primary -> release (cccccccccccc)  primary: cache miss"
+        ),
+        "{prepared}"
+    );
+    assert!(!prepared.contains("requires local build"), "{prepared}");
+
+    let locked = success(h.run_nfu(&["update", "--locked"]));
+    assert!(
+        locked.contains("[kept] qutebrowser  release (cccccccccccc)  primary: cache miss"),
+        "{locked}"
+    );
+    assert!(!locked.contains("requires local build"), "{locked}");
+
+    let verbose = success(h.run_nfu(&["-v", "update", "--locked"]));
+    let json = json_success(h.run_nfu(&["update", "--locked", "--json"]));
+    let verbose_json = json_success(h.run_nfu(&["update", "--locked", "-v", "--json"]));
+    assert_eq!(json, verbose_json);
+    let detail = json["transitions"][0]["reason"].as_str().unwrap();
+    assert!(
+        detail.contains("requires local build") && detail.contains("; "),
+        "{detail}"
+    );
+    assert!(
+        verbose.contains(&format!("    detail: {detail}\n")),
+        "{verbose}"
+    );
+}
+
+#[test]
 fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
     let h = archive_fixture();
     rewrite_config(&h, |cfg| {
@@ -4410,9 +4456,12 @@ fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
     let second_human = success(h.run_nfu(&["update", "-v"]));
     let expected_rev = "cccccccccccc";
     assert!(
-        second_human.contains(&format!("[kept] qutebrowser (release ({expected_rev})):")),
+        second_human.contains(&format!(
+            "[kept] qutebrowser  release ({expected_rev})  primary: cache miss"
+        )),
         "{second_human}"
     );
+    assert!(second_human.contains("    detail: "), "{second_human}");
     assert!(
         !second_human.contains(&format!(
             "release ({expected_rev}) -> release ({expected_rev})"

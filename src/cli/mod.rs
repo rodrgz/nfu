@@ -180,7 +180,7 @@ fn dispatch_command(
             if json {
                 to_pretty_json(&report)
             } else {
-                Ok(format_run_human(&report))
+                Ok(format_run_human(&report, verbose))
             }
         }
         Commands::Build {

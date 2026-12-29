@@ -100,7 +100,7 @@ pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
     out
 }
 
-pub(super) fn format_run_human(r: &RunReport) -> String {
+pub(super) fn format_run_human(r: &RunReport, verbose: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -130,31 +130,64 @@ pub(super) fn format_run_human(r: &RunReport) -> String {
         );
     } else {
         let _ = writeln!(out, "{BOLD}Overrides:{BOLD:#}");
+        let kind_width = r
+            .transitions
+            .iter()
+            .map(|t| t.kind.as_str().len())
+            .max()
+            .unwrap_or(0);
+        let package_width = r
+            .transitions
+            .iter()
+            .map(|t| t.package.chars().count())
+            .max()
+            .unwrap_or(0);
         for t in &r.transitions {
             let badge_style = match t.kind {
                 TransitionKind::Opened | TransitionKind::Switched => YELLOW,
                 TransitionKind::Kept => CYAN,
                 TransitionKind::Removed => GREEN,
             };
-            if t.kind == TransitionKind::Kept && t.from == t.to {
-                let _ = writeln!(
-                    out,
-                    "  {badge_style}[{}]{badge_style:#} {BOLD}{}{BOLD:#} ({}): {}",
-                    t.kind.as_str(),
-                    t.package,
-                    t.to,
-                    t.reason
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  {badge_style}[{}]{badge_style:#} {BOLD}{}{BOLD:#} ({} -> {}): {}",
-                    t.kind.as_str(),
-                    t.package,
-                    t.from,
-                    t.to,
-                    t.reason
-                );
+            let kind = t.kind.as_str();
+            let kind_padding = kind_width - kind.len();
+            let _ = write!(
+                out,
+                "  {badge_style}[{kind}]{badge_style:#} {padding:kind_padding$}{BOLD}{:<package_width$}{BOLD:#}  ",
+                t.package,
+                padding = ""
+            );
+            match t.kind {
+                TransitionKind::Kept => {
+                    let _ = write!(out, "{}", t.to);
+                }
+                TransitionKind::Opened | TransitionKind::Switched | TransitionKind::Removed => {
+                    let _ = write!(out, "{} -> {}", t.from, t.to);
+                }
+            }
+
+            if t.kind == TransitionKind::Removed {
+                let _ = writeln!(out, "  {}", t.reason);
+                continue;
+            }
+
+            let active = r.active_overrides.get(&t.package);
+            match active {
+                Some(entry) => {
+                    let _ = writeln!(
+                        out,
+                        "  primary: {}",
+                        entry.reason.display_label().to_ascii_lowercase()
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "  primary: reason unavailable");
+                }
+            }
+            if verbose
+                && active.is_none_or(|entry| !entry.detail.is_empty())
+                && !t.reason.is_empty()
+            {
+                let _ = writeln!(out, "    {DIM}detail: {}{DIM:#}", t.reason);
             }
         }
     }
@@ -229,13 +262,33 @@ pub(super) fn format_rollback_human(r: &RollbackReport) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::lockfile::{OverrideEntry, OverrideReason, OverrideSource, OverrideTransition};
+    use crate::lockfile::{
+        LockedSource, OverrideEntry, OverrideReason, OverrideSource, OverrideTransition,
+    };
     use crate::transaction::{RunAction, RunPhase};
 
     use super::*;
 
     #[test]
-    fn run_report_formats_kept_without_redundant_arrow() {
+    fn run_report_summarizes_transitions_and_shows_details_only_when_verbose() {
+        let long_detail = "nixpkgs requires local build (python3.14-pykeepass-4.2.0, qutebrowser-3.7.0); nixos-unstable 08188e72276848880a783b2a36619fe3766f3173 1/10 (cdaea047fcab) cache:https://cache.nixos.org requires local build (qutebrowser-3.7.0)";
+        let release = |rev: &str| OverrideSource::Release {
+            locked: LockedSource {
+                fields: BTreeMap::from([
+                    ("type".into(), "github".into()),
+                    ("owner".into(), "NixOS".into()),
+                    ("repo".into(), "nixpkgs".into()),
+                    ("rev".into(), rev.into()),
+                    ("narHash".into(), "sha256-example".into()),
+                ]),
+            },
+        };
+        let entry = |source, reason, detail: &str| OverrideEntry {
+            source,
+            reason,
+            detail: detail.to_owned(),
+            candidate_nixpkgs_rev: None,
+        };
         let report = RunReport {
             action: RunAction::Update,
             phase: RunPhase::Prepared,
@@ -247,31 +300,65 @@ mod tests {
                     kind: TransitionKind::Opened,
                     from: "primary".to_string(),
                     to: "nixpkgs-stable".to_string(),
-                    reason: "cache miss".to_string(),
+                    reason: "Eval failure".to_string(),
                 },
                 OverrideTransition {
                     package: "qutebrowser".to_string(),
                     kind: TransitionKind::Kept,
                     from: "release (23bf3288d87f)".to_string(),
                     to: "release (23bf3288d87f)".to_string(),
-                    reason: "requires local build".to_string(),
+                    reason: long_detail.to_string(),
                 },
                 OverrideTransition {
                     package: "git".to_string(),
                     kind: TransitionKind::Switched,
                     from: "release (111111111111)".to_string(),
                     to: "release (222222222222)".to_string(),
-                    reason: "newer release".to_string(),
+                    reason: "nixpkgs failed to build; previous release also failed".to_string(),
                 },
                 OverrideTransition {
                     package: "ripgrep".to_string(),
                     kind: TransitionKind::Removed,
                     from: "nixpkgs-stable".to_string(),
                     to: "primary".to_string(),
-                    reason: "primary package passed".to_string(),
+                    reason: "override removed (fallback disabled)".to_string(),
+                },
+                OverrideTransition {
+                    package: "missing".to_string(),
+                    kind: TransitionKind::Kept,
+                    from: "nixpkgs-stable".to_string(),
+                    to: "nixpkgs-stable".to_string(),
+                    reason: "legacy; diagnostic".to_string(),
                 },
             ],
-            active_overrides: BTreeMap::new(),
+            active_overrides: BTreeMap::from([
+                (
+                    "hello".to_string(),
+                    entry(
+                        OverrideSource::Input {
+                            input: "nixpkgs-stable".to_string(),
+                        },
+                        OverrideReason::EvalFailure,
+                        "",
+                    ),
+                ),
+                (
+                    "qutebrowser".to_string(),
+                    entry(
+                        release("23bf3288d87f"),
+                        OverrideReason::CacheMiss,
+                        long_detail,
+                    ),
+                ),
+                (
+                    "git".to_string(),
+                    entry(
+                        release("222222222222"),
+                        OverrideReason::BuildFailure,
+                        "nixpkgs failed to build; previous release also failed",
+                    ),
+                ),
+            ]),
             flake_lock_changed: false,
             nfu_lock_changed: false,
             planned_local_builds: Vec::new(),
@@ -279,22 +366,36 @@ mod tests {
             notes: Vec::new(),
         };
 
-        let human = anstream::adapter::strip_str(&format_run_human(&report)).to_string();
-        assert!(human.contains("[opened] hello (primary -> nixpkgs-stable): cache miss"));
-        assert!(
-            human.contains("[kept] qutebrowser (release (23bf3288d87f)): requires local build")
+        let human = anstream::adapter::strip_str(&format_run_human(&report, false)).to_string();
+        assert_eq!(
+            human,
+            concat!(
+                "Action: update (prepared, target: host)\n",
+                "Inputs: unchanged\n",
+                "Overrides:\n",
+                "  [opened]   hello        primary -> nixpkgs-stable  primary: eval failure\n",
+                "  [kept]     qutebrowser  release (23bf3288d87f)  primary: cache miss\n",
+                "  [switched] git          release (111111111111) -> release (222222222222)  primary: build failure\n",
+                "  [removed]  ripgrep      nixpkgs-stable -> primary  override removed (fallback disabled)\n",
+                "  [kept]     missing      nixpkgs-stable  primary: reason unavailable\n",
+            )
         );
-        assert!(!human.contains("release (23bf3288d87f) -> release (23bf3288d87f)"));
+
+        let verbose = anstream::adapter::strip_str(&format_run_human(&report, true)).to_string();
+        assert!(verbose.contains(&format!("    detail: {long_detail}\n")));
         assert!(
-            human.contains("[switched] git (release (111111111111) -> release (222222222222))")
+            verbose.contains("    detail: nixpkgs failed to build; previous release also failed\n")
         );
-        assert!(human.contains("[removed] ripgrep (nixpkgs-stable -> primary)"));
+        assert!(verbose.contains("    detail: legacy; diagnostic\n"));
+        assert!(!verbose.contains("    detail: override removed"));
+        assert!(!verbose.contains("    detail: Eval failure"));
 
         let json: serde_json::Value =
             serde_json::from_str(&to_pretty_json(&report).unwrap()).unwrap();
         assert_eq!(json["transitions"][1]["kind"], "kept");
         assert_eq!(json["transitions"][1]["from"], "release (23bf3288d87f)");
         assert_eq!(json["transitions"][1]["to"], "release (23bf3288d87f)");
+        assert_eq!(json["transitions"][1]["reason"], long_detail);
     }
 
     #[test]
