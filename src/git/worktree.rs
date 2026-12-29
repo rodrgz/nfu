@@ -335,10 +335,16 @@ pub(super) fn remove_abandoned(repo_root: &Path) {
     else {
         return;
     };
-    for path in list
-        .split('\0')
-        .filter_map(|field| field.strip_prefix("worktree "))
-    {
+    // An empty field ends each worktree's record.
+    for record in list.split("\0\0") {
+        let mut fields = record.split('\0');
+        let Some(path) = fields.find_map(|field| field.strip_prefix("worktree ")) else {
+            continue;
+        };
+        // nfu only adds detached worktrees; one on a branch is the user's.
+        if !fields.any(|field| field == "detached") {
+            continue;
+        }
         let worktree = Path::new(path);
         let Some(parent) = worktree.parent() else {
             continue;
@@ -353,7 +359,8 @@ pub(super) fn remove_abandoned(repo_root: &Path) {
         // Forced twice: a run killed during `worktree add` leaves a lock.
         let args = ["worktree", "remove", "--force", "--force", path];
         if super::run_git_checked(repo_root, &args).is_ok() {
-            let _ = fs::remove_dir_all(parent);
+            // Only if empty: nfu puts nothing else there.
+            let _ = fs::remove_dir(parent);
         }
     }
 }

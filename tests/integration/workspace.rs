@@ -184,8 +184,23 @@ fn only_abandoned_nfu_worktrees_are_removed() {
     ];
     let missing = add("unplugged");
     fs::remove_dir_all(&missing).unwrap();
+    // The name alone does not make a worktree nfu's: it only adds detached ones.
+    let branch = h.root.join("nfu-worktree-parser/wt");
+    h.git(&["worktree", "add", "-b", "feature", branch.to_str().unwrap()]);
+    fs::write(branch.join("notes"), "uncommitted").unwrap();
+    // nfu puts nothing but the worktree in its temporary directory.
+    let shared = add("nfu-worktree-shared/wt");
+    let beside = shared.parent().unwrap().join("notes");
+    fs::write(&beside, "mine").unwrap();
 
     success(h.run_nfu(&["update"]));
+
+    assert_eq!(
+        fs::read_to_string(branch.join("notes")).unwrap(),
+        "uncommitted"
+    );
+    assert!(!shared.exists());
+    assert_eq!(fs::read_to_string(beside).unwrap(), "mine");
 
     let list = h.git(&["worktree", "list", "--porcelain"]);
     assert!(!list.contains("nfu-worktree-deleted"), "{list}");
