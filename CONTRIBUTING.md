@@ -34,15 +34,18 @@ nix flake check
 ```
 
 The Rust CLI tests use a stub for `nix`. For the end-to-end tests with real
-Nix, use Bash and Python 3.11 or newer.
+Nix, use Bash and Python 3.11 or newer. Without arguments the script runs every
+case in parallel groups; pass case names from its `run_case()` to run only
+those.
 
 ```bash
 package="$(nix build --no-link --print-out-paths .#nfu)"
 NFU_BIN="$package/bin/nfu" bash tests/update-build-nix.sh
 ```
 
-The [CI workflow](.github/workflows/ci.yml) also checks the minimum Rust
-version and runs selected tests with Miri.
+The [CI workflow](.github/workflows/ci.yml) runs these checks and the
+real-Nix tests. It also checks the minimum Rust version and runs selected
+tests with Miri.
 
 ## Submit a change
 

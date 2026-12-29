@@ -5,14 +5,42 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  nix:
+    name: Nix checks and real-Nix tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.36.1/install
+          install_sha256: 70747cfedea7aa9306e0aed7344736d95602c7c85578a2d4b5f23e9a3f1bcd36
+      # Some tests build in a throwaway store, whose sandbox needs unprivileged
+      # user namespaces. Ubuntu runners restrict them with AppArmor.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Check Nix formatting
+        run: git ls-files -z '*.nix' | xargs -0 nix develop -c nixfmt --check
+      - name: Run nix flake check
+        run: nix flake check -L
+      - name: Exercise update and build with real Nix
+        run: |
+          package="$(nix build --no-link --print-out-paths .#nfu)"
+          NFU_BIN="$package/bin/nfu" bash tests/update-build-nix.sh
+
   rust-checks:
     name: Rust fmt, clippy, tests, docs
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - name: Check formatting
         run: cargo fmt --all --check
@@ -30,9 +58,10 @@ jobs:
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.89.0"
       - name: Check MSRV compatibility
@@ -41,8 +70,9 @@ jobs:
   miri:
     name: Miri (nightly)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install nightly toolchain with Miri
         run: |
           rustup toolchain install nightly --component miri

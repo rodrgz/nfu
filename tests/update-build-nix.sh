@@ -1,18 +1,62 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Usage: update-build-nix.sh [case...]
+# Without case names, runs every case in parallel groups.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -z "${NFU_BIN:-}" ]; then
+  cargo build --locked --quiet --manifest-path "$REPO_ROOT/Cargo.toml"
+  NFU_BIN="$REPO_ROOT/target/debug/nfu"
+fi
+
+# Runs each group of cases in its own run of this script.
+run_groups() {
+  # Every case in run_case() belongs to one group.
+  local groups=(
+    "update_allows_ifd_by_default build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
+    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance"
+    "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
+    "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
+    # Slow: it waits for Nix to retry downloads.
+    "retried_downloads_pass_and_failed_caches_abort"
+  )
+  local failed=0 i cases
+  # Not local: the traps outlive this function.
+  pids=()
+  logs="$(mktemp -d "${TMPDIR:-/tmp}/nfu-real-nix-logs.XXXXXX")"
+  # Each group gets its own process group, so that interrupting this script can
+  # stop all of them.
+  set -m
+  trap 'for i in "${pids[@]}"; do kill -TERM -- "-$i" 2>/dev/null || true; done; wait; exit 130' INT TERM HUP
+  trap 'rm -rf "$logs"' EXIT
+  for i in "${!groups[@]}"; do
+    read -ra cases <<<"${groups[i]}"
+    NFU_BIN="$NFU_BIN" bash "${BASH_SOURCE[0]}" "${cases[@]}" >"$logs/$i" 2>&1 </dev/null &
+    pids+=("$!")
+  done
+  for i in "${!groups[@]}"; do
+    if wait "${pids[i]}"; then
+      echo "passed: ${groups[i]}"
+    else
+      failed=1
+      echo "FAILED: ${groups[i]}" >&2
+      cat "$logs/$i" >&2
+    fi
+  done
+  return "$failed"
+}
+
+if [ "$#" -eq 0 ]; then
+  run_groups
+  exit
+fi
+
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nfu-real-nix.XXXXXX")"
 cleanup() {
   chmod -R u+w "$TMP_ROOT" 2>/dev/null || true
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
-
-if [ -z "${NFU_BIN:-}" ]; then
-  cargo build --locked --quiet --manifest-path "$REPO_ROOT/Cargo.toml"
-  NFU_BIN="$REPO_ROOT/target/debug/nfu"
-fi
 
 SYSTEM="$(nix eval --impure --raw --expr builtins.currentSystem)"
 
@@ -1674,22 +1718,6 @@ run_case() {
   esac
 }
 
-if [ "$#" -gt 0 ]; then
-  for case_name in "$@"; do
-    run_case "$case_name"
-  done
-else
-  update_allows_ifd_by_default
-  build_rejects_stale_pin_graph
-  default_build_preserves_result_link
-  output_links_follow_nix_naming
-  standalone_example_workflow
-  workflow_reference_documents_commands
-  worktree_matches_nix_with_bracket_filenames
-  build_verifies_input_override_provenance
-  run_case auto_discovery_preserves_broken_primary_package_override
-  run_case auto_discovery_requires_package_coverage
-  run_case release_cache_requires_local_substitution_and_remote_closure
-  run_case path_last_known_good
-  run_case retried_downloads_pass_and_failed_caches_abort
-fi
+for case_name in "$@"; do
+  run_case "$case_name"
+done
