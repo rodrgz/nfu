@@ -113,9 +113,23 @@ pub(crate) fn run_command_with_mode(
     command
         .current_dir(cwd)
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.process_group(0);
+    // A new session has no controlling terminal, so git or ssh fails at once
+    // instead of waiting on a prompt that nfu never shows. The child also leads
+    // the process group that is killed with it. Stdin must be null as well: an
+    // inherited terminal could become the new session's controlling terminal.
+    // SAFETY: setsid is async-signal-safe and the closure touches no memory
+    // shared with the parent.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 
     let mut child = SupervisedChild {
         child: command.spawn().map_err(|source| ProcessError::Spawn {

@@ -51,6 +51,18 @@ const NETWORK_ERROR_PATTERNS: &[&str] = &[
     "substituter returned",
 ];
 
+/// What git and ssh print when they wanted to prompt and had no terminal.
+const PROMPT_PATTERNS: &[&str] = &[
+    "could not read username",
+    "could not read password",
+    "terminal prompts disabled",
+    "permission denied (publickey",
+    "host key verification failed",
+    "read_passphrase:",
+];
+
+const PROMPT_HINT: &str = "nfu never prompts for credentials: load your SSH key into ssh-agent, configure a Git credential helper, or set 'access-tokens' for Nix";
+
 #[derive(Debug)]
 pub(crate) struct NixCliAdapter {
     pub(crate) remote_cache_memo: RefCell<RemoteCacheMemo>,
@@ -678,6 +690,19 @@ pub(crate) fn check_command_output(
             stderr,
         });
     }
+    let with_prompt_hint = |mut summary: String| {
+        let wanted_prompt = !output.status.success()
+            && stderr.lines().map(str::trim).any(|line| {
+                !line.starts_with('>')
+                    && PROMPT_PATTERNS
+                        .iter()
+                        .any(|pattern| contains_ascii_ci(line, pattern))
+            });
+        if wanted_prompt {
+            let _ = write!(summary, " ({PROMPT_HINT})");
+        }
+        summary
+    };
     let check_network =
         !output.status.success() || network_mode == NetworkCheckMode::AlsoWarnOnSuccess;
     let network_error =
@@ -691,9 +716,9 @@ pub(crate) fn check_command_output(
             kind: NixFailureKind::NetworkInconclusive,
             command: command(),
             exit_code: output.status.code(),
+            summary: with_prompt_hint(summary),
             stdout,
             stderr,
-            summary,
         });
     }
     if !output.status.success() {
@@ -705,9 +730,9 @@ pub(crate) fn check_command_output(
             kind: NixFailureKind::EvalOrBuildFailure,
             command: command(),
             exit_code: output.status.code(),
+            summary: with_prompt_hint(summary),
             stdout,
             stderr,
-            summary,
         });
     }
     Ok((stdout, stderr))

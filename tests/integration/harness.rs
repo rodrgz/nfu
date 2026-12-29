@@ -184,6 +184,15 @@ case "$sub" in
           git ls-files --error-unmatch -- staged-module.nix >/dev/null 2>&1 || exit 44
           [ "$(cat staged-module.nix)" = "staged-content" ] || exit 45
         fi
+        if [ -f "$STATE_DIR/prompt-update" ]; then
+          # Ask on the terminal, as git and ssh do, and fail as git does without one.
+          if ! (exec < /dev/tty) 2>/dev/null; then
+            echo "fatal: could not read Username for 'https://example.org': No such device or address" >&2
+            echo "error: Failed to fetch git repository 'https://example.org/private'" >&2
+            exit 1
+          fi
+          read -r answer < /dev/tty
+        fi
         if [ "$(read_flag block-update)" = "1" ]; then
           printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
           exec sleep 60

@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -117,6 +118,51 @@ fn spawn_with_pty(mut command: Command) -> (std::process::Child, thread::JoinHan
         buf
     });
     (child, reader)
+}
+
+/// Like `spawn_with_pty`, but the PTY is also the controlling terminal, as
+/// under a shell. Only then do background readers of the terminal get stopped.
+fn spawn_with_controlling_terminal(
+    mut command: Command,
+) -> (std::process::Child, thread::JoinHandle<Vec<u8>>) {
+    // SAFETY: setsid and ioctl are async-signal-safe. Stdin is already the PTY
+    // when the closure runs.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    spawn_with_pty(command)
+}
+
+#[test]
+fn a_credential_prompt_fails_at_once_with_guidance() {
+    let h = TestHarness::new("credential-prompt");
+    h.set_state("prompt-update", "1");
+    let (mut child, reader) = spawn_with_controlling_terminal(h.nfu_command(&["update"]));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            // Interrupt so that nfu removes its worktree and the stopped child.
+            let _ = Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status();
+            let _ = child.wait();
+            panic!("nfu waited for a prompt that nobody can see");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let output = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{output}");
+    assert!(
+        output.contains("could not read Username") || output.contains("Failed to fetch"),
+        "{output}"
+    );
+    assert!(output.contains("ssh-agent"), "{output}");
+    assert!(output.contains("access-tokens"), "{output}");
 }
 
 fn run_in_pty(command: Command) -> (ExitStatus, Vec<u8>) {

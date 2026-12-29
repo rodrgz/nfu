@@ -162,6 +162,11 @@ object. Errors go to stderr. Use `-h` or `--help` for any command and
 `nfu --version` or `nfu -V` for the version. Global `-v` or `--verbose` works
 before or after the command. JSON mode disables live output.
 
+`nfu` never asks for a password or passphrase. The commands it runs have no
+terminal and no standard input, so a prompt fails at once instead of waiting.
+For a private input, load your SSH key into `ssh-agent`, configure a Git
+credential helper, or set `access-tokens` in your Nix configuration.
+
 | Command | Useful JSON fields |
 | --- | --- |
 | `update` | `phase` (`preview` or `prepared`), `inputDiffs`, `transitions`, `activeOverrides`, `plannedLocalBuilds`, `previewReused` |
@@ -191,6 +196,8 @@ on your `PATH`. The Nix module equivalent is `programs.nfu.buildCommand`.
 
 `nfu` expands `{target}` to the installable and controls the output link and
 lock flags. It uses standard `nix build` when you omit `-v` or use `--json`.
+The command has no standard input and no controlling terminal, so it can't
+prompt, for example for a `sudo` password.
 
 Builds and evaluations can run as long as their direct subprocess is alive.
 After it exits, `nfu` waits up to five seconds for stdout and stderr to
