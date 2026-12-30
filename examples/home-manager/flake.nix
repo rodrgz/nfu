@@ -38,18 +38,24 @@
         inherit pkgs;
         modules = [
           nfu.homeManagerModules.default
-          {
-            home.username = "user";
-            home.homeDirectory = "/home/user";
-            home.stateVersion = "25.05";
+          (
+            # Take packages from this `pkgs`: automatic discovery leaves out
+            # what comes from the one in the `let` above.
+            { pkgs, ... }:
+            {
+              home.username = "user";
+              home.homeDirectory = "/home/user";
+              home.stateVersion = "25.05";
+              home.packages = [ pkgs.ripgrep ];
 
-            programs.nfu = {
-              enable = true;
-              packages = {
-                mode = "auto";
+              programs.nfu = {
+                enable = true;
+                packages = {
+                  mode = "auto";
+                };
               };
-            };
-          }
+            }
+          )
         ];
       };
     };

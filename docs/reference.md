@@ -343,6 +343,10 @@ Package checks use `<attr>.pkgs` on system and Home Manager targets. Set
   `home-manager.useGlobalPkgs = true` when embedding it in NixOS or
   nix-darwin. Hosts without Home Manager can use explicit mode.
 
+Automatic discovery recognizes packages taken from the module's `pkgs`
+argument. With `pkgs` from a `let` in `flake.nix`, the same package is left out
+without a warning; list it in `include`.
+
 Automatic discovery uses package metadata and can skip customized packages.
 It doesn't scan `environment.systemPackages`. Use `include` for extra packages
 and `exclude` to filter automatic discovery. An explicit inclusion wins
