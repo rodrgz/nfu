@@ -436,6 +436,9 @@ the CLI and expose policy settings to `nfu`.
 
 The linked examples show how to integrate the modules into an existing
 configuration. They expect the `nfu.lock` created by [`init`](#initialization).
+The `lockFile`, `target` and `applyOverlay` options exist only in the NixOS and
+nix-darwin modules. With Home Manager, pass `lockFile` and `target` to
+`nfu.lib.mkOverlay`, which with `nfu.lib.readLock` is all that `nfu.lib` offers.
 
 If you already applied the overlay as in the [README](../README.md),
 leave `applyOverlay` at its default of `false`. For automatic registration

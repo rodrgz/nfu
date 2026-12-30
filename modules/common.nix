@@ -50,18 +50,6 @@ in
       description = "The nfu CLI package to install.";
     };
 
-    lockFile = mkOption {
-      type = types.nullOr (types.either types.path types.str);
-      default = null;
-      description = "Path to nfu.lock relative to the flake or as a Nix path.";
-    };
-
-    target = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-      description = "Optional target name for target-scoped nfu.lock overrides.";
-    };
-
     buildCommand = mkOption {
       type = types.nullOr (types.either types.str (types.listOf types.str));
       default = null;

@@ -7,6 +7,8 @@
 let
   inherit (pkgs) lib;
   nfuLib = self.lib;
+  lockLib = import ../../lib/lock.nix { };
+  discoveryLib = import ../../lib/discovery.nix (import ../../lib/channel-pkgs.nix);
   system = pkgs.stdenv.hostPlatform.system;
 
   mkCheck =
@@ -83,7 +85,7 @@ let
 
   emptyOverlay = nfuLib.mkOverlay {
     inputs = { };
-    lockFile = nfuLib.emptyLock;
+    lockFile = lockLib.emptyLock;
   };
 
   stableLock = {
@@ -411,7 +413,7 @@ let
     ];
   };
 
-  cudaDiscovered = nfuLib.discoverFromTarget {
+  cudaDiscovered = discoveryLib.discoverFromTarget {
     target =
       (lib.evalModules {
         modules = [
@@ -434,7 +436,7 @@ let
     primaryInput = nixpkgs.outPath;
   };
 
-  explicitDiscovered = nfuLib.discoverExplicit {
+  explicitDiscovered = discoveryLib.discoverExplicit {
     inherit pkgs;
     include = [
       "hello"
@@ -443,7 +445,7 @@ let
   };
 
   # A package that does not evaluate, with a check attribute that does.
-  brokenBaseDiscovered = nfuLib.discoverExplicit {
+  brokenBaseDiscovered = discoveryLib.discoverExplicit {
     pkgs = {
       app = {
         type = "derivation";
@@ -479,7 +481,7 @@ let
 
   discoverHello =
     mode: policy:
-    nfuLib.discoverFromTarget {
+    discoveryLib.discoverFromTarget {
       target = helloTarget;
       inherit mode policy;
       include = [ "hello" ];
@@ -589,28 +591,28 @@ let
       pkgs = syntheticFhsPkgs;
     };
 
-  autoFhsNullPolicy = nfuLib.discoverFromTarget {
+  autoFhsNullPolicy = discoveryLib.discoverFromTarget {
     target = syntheticFhsTarget;
     mode = "auto";
     policy.fhsApp = {
       checkAttr = null;
     };
   };
-  autoFhsOverridePolicy = nfuLib.discoverFromTarget {
+  autoFhsOverridePolicy = discoveryLib.discoverFromTarget {
     target = syntheticFhsTarget;
     mode = "auto";
     policy.fhsApp = {
       checkAttr = "fhsApp";
     };
   };
-  autoFhsManualCheckPolicy = nfuLib.discoverFromTarget {
+  autoFhsManualCheckPolicy = discoveryLib.discoverFromTarget {
     target = syntheticFhsTarget;
     mode = "auto";
     policy.fhsApp = {
       checkAttr = "other";
     };
   };
-  syntheticBrokenReport = nfuLib.discoverFromTargetReport {
+  syntheticBrokenReport = discoveryLib.discoverFromTargetReport {
     target =
       (lib.evalModules {
         modules = [
@@ -637,13 +639,13 @@ let
       };
     mode = "auto";
   };
-  syntheticHealthyReport = nfuLib.discoverFromTargetReport {
+  syntheticHealthyReport = discoveryLib.discoverFromTargetReport {
     target = syntheticFhsTarget;
     mode = "auto";
   };
   syntheticReport =
     config:
-    nfuLib.discoverFromTargetReport {
+    discoveryLib.discoverFromTargetReport {
       target = {
         inherit config;
         pkgs = syntheticFhsPkgs;
@@ -682,7 +684,7 @@ in
 
   nfu-lib-lock = mkCheck "nfu-lib-lock" [
     {
-      condition = (nfuLib.readLock nfuLib.emptyLock).version == 1;
+      condition = (nfuLib.readLock lockLib.emptyLock).version == 1;
       message = "emptyLock must parse as version 1";
     }
     {
@@ -716,7 +718,7 @@ in
     {
       condition =
         !(builtins.tryEval (
-          nfuLib.sanitizeLocked "foo" {
+          lockLib.sanitizeLocked "foo" {
             type = "github";
             owner = "NixOS";
             repo = "nixpkgs";
@@ -728,7 +730,7 @@ in
     {
       condition =
         !(builtins.tryEval (
-          nfuLib.sanitizeLocked "foo" {
+          lockLib.sanitizeLocked "foo" {
             type = "tarball";
             narHash = "sha256-test=";
           }
@@ -1062,6 +1064,20 @@ in
           }
         && builtins.elem nfuPackage evalHomeModule.config.home.packages;
       message = "homeManagerModules.default must export _internal.spec and install nfu in home.packages";
+    }
+    {
+      condition =
+        !(evalHomeModule.options.programs.nfu ? lockFile)
+        && !(evalHomeModule.options.programs.nfu ? target);
+      message = "homeManagerModules.default must not offer options that it would ignore";
+    }
+    {
+      condition =
+        builtins.attrNames nfuLib == [
+          "mkOverlay"
+          "readLock"
+        ];
+      message = "nfu.lib must export only mkOverlay and readLock";
     }
     {
       condition =

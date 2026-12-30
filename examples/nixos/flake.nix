@@ -32,7 +32,6 @@
 
             programs.nfu = {
               enable = true;
-              lockFile = ./nfu.lock;
               inputs = {
                 primary = "nixpkgs";
                 secondary = "nixpkgs-stable";

@@ -44,7 +44,6 @@
 
             programs.nfu = {
               enable = true;
-              lockFile = ./nfu.lock;
               packages = {
                 mode = "auto";
               };

@@ -12,14 +12,28 @@ in
 {
   imports = [ (import ./common.nix nfuPackages) ];
 
-  options.programs.nfu.applyOverlay = lib.mkOption {
-    type = lib.types.bool;
-    default = false;
-    description = ''
-      Automatically register nfu.lib.mkOverlay in nixpkgs.overlays.
-      Requires lockFile to be set and flake inputs to be available via specialArgs.
-      Leave false when composing nfu.lib.mkOverlay in flake.nix overlays.
-    '';
+  options.programs.nfu = {
+    applyOverlay = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Automatically register nfu.lib.mkOverlay in nixpkgs.overlays.
+        Requires lockFile to be set and flake inputs to be available via specialArgs.
+        Leave false when composing nfu.lib.mkOverlay in flake.nix overlays.
+      '';
+    };
+
+    lockFile = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
+      default = null;
+      description = "Path to nfu.lock for applyOverlay, relative to the flake or as a Nix path.";
+    };
+
+    target = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Target whose nfu.lock overrides applyOverlay applies.";
+    };
   };
 
   config = lib.mkIf cfg.enable (
