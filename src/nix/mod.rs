@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fmt::Write as _;
@@ -71,19 +71,9 @@ const PROMPT_PATTERNS: &[&str] = &[
 
 const PROMPT_HINT: &str = "nfu never prompts for credentials: load your SSH key into ssh-agent, configure a Git credential helper, or set 'access-tokens' for Nix";
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct NixCliAdapter {
     pub(crate) remote_cache_memo: RefCell<RemoteCacheMemo>,
-    pub(crate) supports_json_format: Cell<bool>,
-}
-
-impl Default for NixCliAdapter {
-    fn default() -> Self {
-        Self {
-            remote_cache_memo: RefCell::default(),
-            supports_json_format: Cell::new(true),
-        }
-    }
 }
 
 // Only remote metadata probes use these Nix network settings. Builds may run IFD.
@@ -501,9 +491,9 @@ impl BuildProbePort for NixCliAdapter {
         &self,
         cwd: &Path,
         installable: &str,
-        store_urls: &[String],
+        store_url: &str,
     ) -> Result<Option<String>, NixFailure> {
-        remote_cache::missing_remote_path(self, cwd, installable, store_urls)
+        remote_cache::missing_remote_path(self, cwd, installable, store_url)
     }
 
     fn build_target(

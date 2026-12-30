@@ -544,10 +544,6 @@ case "$sub" in
       read_flag effective-nix-config '{{"system":{{"value":"fixture"}}}}'
       exit 0
     fi
-    if [ "$sub2" = "show" ] && [ "$key" = "substituters" ]; then
-      printf 'https://cache.nixos.org https://custom.cachix.org\n'
-      exit 0
-    fi
     exit 0
     ;;
   path-info)
@@ -555,42 +551,14 @@ case "$sub" in
     if [ -f "$STATE_DIR/archive" ]; then
       echo "$*" >> "$STATE_DIR/queries"
       if [ -f "$STATE_DIR/inconclusive" ]; then echo "error: failed to connect" >&2; exit 1; fi
-      if [ ! -f "$STATE_DIR/allow-bbbb" ] && echo "$*" | grep -q 'bbbbbbbbbbbb'; then
+      if echo "$*" | grep -q 'https://empty.example' ||
+        {{ [ ! -f "$STATE_DIR/allow-bbbb" ] && echo "$*" | grep -q 'bbbbbbbbbbbb'; }}; then
         echo "error: path '/nix/store/python3.14-pykeepass-4.2.0' is not valid" >&2
         exit 1
       fi
     fi
     if echo "$all_args" | grep -q -- "--recursive"; then
-      # Simulate split closure: neither cache alone has the full recursive closure for rev-SPLIT:primary.
-      if echo "$all_args" | grep -q "out-rev-SPLIT-primary-qutebrowser"; then
-        exit 1
-      fi
-      if echo "$all_args" | grep -q "out-rev-MISS-primary-qutebrowser"; then
-        exit 1
-      fi
       exit 0
-    fi
-    if echo "$all_args" | grep -q -- "--json"; then
-      if echo "$all_args" | grep -q "https://custom.cachix.org"; then
-        if echo "$all_args" | grep -q "out-rev-SPLIT-primary-qutebrowser"; then
-          printf '{{"/nix/store/out-rev-SPLIT-primary-qutebrowser":{{"references":["/nix/store/base-glibc"]}}}}\n'
-          exit 0
-        fi
-        if echo "$all_args" | grep -q "out-rev-MISS-primary-qutebrowser"; then
-          printf '{{"/nix/store/out-rev-MISS-primary-qutebrowser":{{"references":["/nix/store/missing-dep"]}}}}\n'
-          exit 0
-        fi
-        printf '{{}}\n'
-        exit 0
-      fi
-      if echo "$all_args" | grep -q "https://cache.nixos.org"; then
-        if echo "$all_args" | grep -q "/nix/store/base-glibc"; then
-          printf '{{"/nix/store/base-glibc":{{"references":[]}}}}\n'
-          exit 0
-        fi
-        printf '{{}}\n'
-        exit 0
-      fi
     fi
     exit 1
     ;;

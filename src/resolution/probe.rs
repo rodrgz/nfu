@@ -132,12 +132,11 @@ impl ProbeContext<'_> {
         let Some(url) = cache else {
             return Ok(ProbeOutcome::Passed);
         };
-        let caches = [url.as_str().to_string()];
         let display = url.redacted();
         for installable in installables {
             match self
                 .nix
-                .missing_remote_path(self.wt_path, installable, &caches)
+                .missing_remote_path(self.wt_path, installable, url.as_str())
             {
                 Ok(None) => {}
                 Ok(Some(missing)) => {

@@ -1,6 +1,6 @@
 use std::fs;
 
-use super::harness::{archive_fixture, history_path, nix_calls, success};
+use super::harness::{archive_fixture, history_path, nix_calls, rewrite_config, success};
 
 #[test]
 fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
@@ -67,6 +67,21 @@ fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
         reused.contains("last-known-good") && reused.contains(&"c".repeat(40)),
         "{reused}"
     );
+}
+
+#[test]
+fn a_release_that_one_cache_misses_is_looked_up_in_the_next() {
+    let h = archive_fixture();
+    rewrite_config(&h, |config| {
+        config.replace(
+            r#""cache:https://cache.nixos.org""#,
+            r#""cache:https://empty.example", "cache:https://cache.nixos.org""#,
+        )
+    });
+    h.git(&["commit", "-am", "test: use two caches"]);
+    success(h.run_nfu(&["update"]));
+    let lock = h.read_nfu_lock();
+    assert!(lock.contains(&"c".repeat(40)), "{lock}");
 }
 
 #[test]

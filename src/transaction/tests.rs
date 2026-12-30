@@ -578,7 +578,7 @@ impl BuildProbePort for MockNix<'_> {
             .unwrap_or_else(|| Ok(DryRunPlan::default()))
     }
 
-    fn missing_remote_path(&self, _: &Path, _: &str, _: &[String]) -> NixResult<Option<String>> {
+    fn missing_remote_path(&self, _: &Path, _: &str, _: &str) -> NixResult<Option<String>> {
         Ok(None)
     }
 

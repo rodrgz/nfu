@@ -209,7 +209,7 @@ pub(crate) trait BuildProbePort {
         &self,
         cwd: &Path,
         installable: &str,
-        store_urls: &[String],
+        store_url: &str,
     ) -> Result<Option<String>, NixFailure>;
     fn build_target(
         &self,
