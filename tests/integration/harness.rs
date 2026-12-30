@@ -43,6 +43,12 @@ impl TestHarness {
         fs::create_dir_all(&repo_dir).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
+        // The temporary directory of macOS is behind a symlink, and git
+        // reports resolved paths.
+        let root = fs::canonicalize(root).unwrap();
+        let repo_dir = root.join("repo");
+        let bin_dir = root.join("fake-bin");
+        let state_dir = root.join("fake-state");
 
         let harness = Self {
             root,
@@ -140,6 +146,9 @@ read_flag() {{
 # What the candidate under test does: `broken`, `type-error` or `dry-run-fails`,
 # set for each source that qb_override_source can name.
 candidate() {{ read_flag "candidate-$(qb_override_source)"; }}
+
+# `sed -i` takes other arguments on macOS.
+rewrite_lock() {{ sed "$1" flake.lock > "$STATE_DIR/rewritten.lock" && cp "$STATE_DIR/rewritten.lock" flake.lock; }}
 
 # The recorded answer of real Nix, without the brackets of its list.
 recorded() {{ sed 's/^\[//; s/\]$//' "{inspect_fixtures}/$1.json"; }}
@@ -257,9 +266,9 @@ case "$sub" in
           shift # --
           for inp in "$@"; do
             if [ "$inp" = "nixpkgs" ] || [ "$inp" = "dep" ]; then
-              sed -i 's/"rev": "rev-init"/"rev": "rev-1"/g; s/"narHash": "sha256-init="/"narHash": "sha256-1="/g' flake.lock
+              rewrite_lock 's/"rev": "rev-init"/"rev": "rev-1"/g; s/"narHash": "sha256-init="/"narHash": "sha256-1="/g'
             elif [ "$inp" = "other" ]; then
-              sed -i 's/"rev": "other-init"/"rev": "other-2"/g; s/"narHash": "sha256-other-init="/"narHash": "sha256-other-2="/g' flake.lock
+              rewrite_lock 's/"rev": "other-init"/"rev": "other-2"/g; s/"narHash": "sha256-other-init="/"narHash": "sha256-other-2="/g'
             fi
           done
           exit 0

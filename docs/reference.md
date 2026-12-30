@@ -11,6 +11,10 @@
   [local state](#local-state), and [lock format](#override-lock-format)
 - [Troubleshooting and rollback](#recovery)
 
+`nfu` needs Git and Nix 2.34.9 or later with `nix-command` and `flakes`
+enabled. CI tests it with Nix 2.34.9 and 2.36.1 on x86-64 Linux, and runs the
+test suite, without a real Nix, on macOS.
+
 ## Commands
 
 Run `nfu` inside a Git repository with `flake.nix` at the root. From outside

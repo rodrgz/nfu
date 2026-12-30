@@ -10,15 +10,25 @@ permissions:
 
 jobs:
   nix:
-    name: Nix checks and real-Nix tests
+    name: Nix checks and real-Nix tests (Nix ${{ matrix.nix }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and the newest supported Nix. README.md and
+        # docs/reference.md name both.
+        include:
+          - nix: 2.34.9
+            installer_sha256: a03ce2e9eaf4ea1560260b9a93e311dbaf589d28fb5c9318f8d9e768ee6339d8
+          - nix: 2.36.1
+            installer_sha256: 70747cfedea7aa9306e0aed7344736d95602c7c85578a2d4b5f23e9a3f1bcd36
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
-          install_url: https://releases.nixos.org/nix/nix-2.36.1/install
-          install_sha256: 70747cfedea7aa9306e0aed7344736d95602c7c85578a2d4b5f23e9a3f1bcd36
+          install_url: https://releases.nixos.org/nix/nix-${{ matrix.nix }}/install
+          install_sha256: ${{ matrix.installer_sha256 }}
       # Some tests build in a throwaway store, whose sandbox needs unprivileged
       # user namespaces. Ubuntu runners restrict them with AppArmor.
       - name: Allow unprivileged user namespaces
@@ -54,6 +64,20 @@ jobs:
         env:
           CARGO_BUILD_WARNINGS: deny
         run: cargo doc --no-deps --locked
+
+  # The integration tests use a fake `nix`, so this covers nfu's own code and
+  # its use of git and the shell, not Nix on macOS.
+  macos:
+    name: Rust tests on macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Run unit, integration, and doc tests
+        run: cargo test --locked
 
   msrv:
     name: MSRV (1.89)

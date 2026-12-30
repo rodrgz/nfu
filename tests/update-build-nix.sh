@@ -8,6 +8,8 @@ if [ -z "${NFU_BIN:-}" ]; then
   cargo build --locked --quiet --manifest-path "$REPO_ROOT/Cargo.toml"
   NFU_BIN="$REPO_ROOT/target/debug/nfu"
 fi
+# Which Nix the cases run with: the first one on PATH.
+nix --version
 
 # Runs each group of cases in its own run of this script.
 run_groups() {
@@ -1353,7 +1355,6 @@ flake = {
         "nfu": {
             "flake": False,
             "locked": {
-                "lastModified": 1,
                 "narHash": nfu_nar,
                 "path": nfu_lib_dir,
                 "type": "path",
@@ -1366,7 +1367,6 @@ flake = {
         "nixpkgs": {
             "flake": False,
             "locked": {
-                "lastModified": 1,
                 "type": "github",
                 "owner": "NixOS",
                 "repo": "nixpkgs",
@@ -1383,7 +1383,6 @@ flake = {
         "primaryLocal": {
             "flake": False,
             "locked": {
-                "lastModified": 1,
                 "narHash": nar_a,
                 "path": primary_dir,
                 "type": "path",
@@ -1396,7 +1395,6 @@ flake = {
         "releaseLocal": {
             "flake": False,
             "locked": {
-                "lastModified": 1,
                 "narHash": nar_b,
                 "path": release_dir,
                 "type": "path",
