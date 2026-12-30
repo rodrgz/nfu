@@ -1,7 +1,6 @@
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
-use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -10,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid};
 use thiserror::Error;
 
 use super::failure::FailureKind;
@@ -112,12 +113,7 @@ pub(crate) fn run_command(
     // SAFETY: setsid is async-signal-safe and the closure touches no memory
     // shared with the parent.
     unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        command.pre_exec(|| Ok(setsid().map(drop)?));
     }
 
     let mut child = SupervisedChild {
@@ -227,28 +223,23 @@ struct CancellablePipe<R> {
     cancelled: Arc<AtomicBool>,
 }
 
-impl<R: Read + AsRawFd> Read for CancellablePipe<R> {
+impl<R: Read + AsFd> Read for CancellablePipe<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: i64::from(POLL_MS) * 1_000_000,
+        };
         while !self.cancelled.load(Ordering::Relaxed) {
-            let mut fd = libc::pollfd {
-                fd: self.stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: fd describes our sole read end of the pipe and the
-            // pointer is valid for one pollfd for the duration of the call.
-            let ready = unsafe { libc::poll(&raw mut fd, 1, i32::from(POLL_MS)) };
-            match ready {
-                -1 => return Err(io::Error::last_os_error()),
-                0 => (),
-                _ => return self.stream.read(buf),
+            let mut fds = [PollFd::new(&self.stream, PollFlags::IN)];
+            if poll(&mut fds, Some(&timeout))? > 0 {
+                return self.stream.read(buf);
             }
         }
         Ok(0)
     }
 }
 
-fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
+fn spawn_reader<R: Read + AsFd + Send + 'static>(
     stream: Option<R>,
     kind: StreamKind,
     tee: bool,
@@ -354,30 +345,18 @@ struct SupervisedChild {
 }
 
 impl SupervisedChild {
+    /// Whether the child exited. It stays unreaped, which keeps its PID.
     fn exited(&mut self) -> io::Result<bool> {
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         loop {
-            // Initialize for platforms that leave siginfo unchanged when no
-            // child status is ready. WNOWAIT retains the leader's PID.
-            let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
-            // SAFETY: info points to writable storage for one siginfo_t. P_PID
-            // observes only this direct child, and WNOWAIT does not reap it.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.child.id() as libc::id_t,
-                    info.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result == 0 {
-                // SAFETY: the buffer was zero initialized and waitid succeeded.
-                return Ok(unsafe { info.assume_init() }.si_signo == libc::SIGCHLD);
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                // ECHILD means the kernel can no longer confirm ownership.
-                self.owns_pid = false;
-                return Err(error);
+            match waitid(WaitId::Pid(Pid::from_child(&self.child)), options) {
+                Ok(status) => return Ok(status.is_some()),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => {
+                    // ECHILD means the kernel can no longer confirm ownership.
+                    self.owns_pid = false;
+                    return Err(error.into());
+                }
             }
         }
     }
@@ -395,15 +374,8 @@ impl Drop for SupervisedChild {
             signal::clear_active_group();
             return;
         }
-        if let Ok(pid) = libc::pid_t::try_from(self.child.id())
-            && pid > 1
-        {
-            // SAFETY: the private group's leader is still our unreaped child.
-            // A negative PID below -1 selects only that process group.
-            unsafe {
-                let _ = libc::kill(-pid, libc::SIGKILL);
-            }
-        }
+        // The private group's leader is still our unreaped child.
+        let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
         signal::clear_active_group();
         let _ = self.child.kill();
         let _ = self.child.wait();

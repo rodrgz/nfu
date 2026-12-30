@@ -3,6 +3,7 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use libc::c_int;
+use rustix::process::{Pid, Signal, kill_process_group};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::low_level;
 use thiserror::Error;
@@ -46,13 +47,9 @@ fn on_signal(signal: c_int) {
     {
         return;
     }
-    let group = ACTIVE_GROUP.load(Ordering::SeqCst);
-    if group > 1 {
-        // SAFETY: a negative PID below -1 selects only that process group, whose
-        // leader is our child and is not reaped while the group is recorded.
-        unsafe {
-            let _ = libc::kill(-group, libc::SIGKILL);
-        }
+    // The leader is our child and is not reaped while the group is recorded.
+    if let Some(group) = Pid::from_raw(ACTIVE_GROUP.load(Ordering::SeqCst)) {
+        let _ = kill_process_group(group, Signal::KILL);
     }
     low_level::exit(exit_status(signal));
 }
