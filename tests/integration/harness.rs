@@ -179,10 +179,7 @@ inspect_one() {{
   if [ -f "$STATE_DIR/ignore-overlay" ]; then
     input=ignored; nar_hash=ignored; revision=ignored
   fi
-  drv=/nix/store/11111111111111111111111111111111-pkg.drv
-  recorded evaluates | sed "s|\"drvPath\":\"[^\"]*\"|\"drvPath\":\"$drv\"|; \
-    s|\"checkDrvPath\":\"[^\"]*\"|\"checkDrvPath\":\"$drv\"|; \
-    s|\"version\":\"[^\"]*\"|\"version\":\"$version\"|; \
+  recorded evaluates | sed "s|\"version\":\"[^\"]*\"|\"version\":\"$version\"|; \
     s|\"nfuInput\":\"[^\"]*\"|\"nfuInput\":\"$input\"|; \
     s|\"nfuRevision\":\"[^\"]*\"|\"nfuRevision\":\"$revision\"|; \
     s|\"nfuNarHash\":\"[^\"]*\"|\"nfuNarHash\":\"$nar_hash\"|"

@@ -16,7 +16,6 @@ let
       result = builtins.tryEval value;
     in
     if result.success && builtins.isString result.value then result.value else "";
-  drvPath = path: builtins.unsafeDiscardStringContext (find path).drvPath;
   inspect =
     { base, check }:
     if !evaluates base then
@@ -25,8 +24,6 @@ let
       { failed = "check"; }
     else
       {
-        drvPath = drvPath base;
-        checkDrvPath = drvPath check;
         version = text ((find base).version or "");
         # The markers that nfu.lib.mkOverlay leaves on what it replaces.
         nfuInput = text ((find base).passthru.nfuInput or "");

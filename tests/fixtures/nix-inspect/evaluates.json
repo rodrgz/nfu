@@ -1,1 +1,1 @@
-[{"checkDrvPath":"/nix/store/971z0v9bpkkaim3sp4vp2b6nk0dyd88s-hello-2.12.3.drv","drvPath":"/nix/store/971z0v9bpkkaim3sp4vp2b6nk0dyd88s-hello-2.12.3.drv","nfuInput":"nixpkgs-stable","nfuNarHash":"","nfuRevision":"","version":"2.12.3"}]
+[{"nfuInput":"nixpkgs-stable","nfuNarHash":"","nfuRevision":"","version":"2.12.3"}]
