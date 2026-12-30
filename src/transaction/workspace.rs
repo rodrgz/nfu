@@ -48,12 +48,6 @@ impl GitError {
 
 type Result<T> = std::result::Result<T, GitError>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TrackedFileChange {
-    MirrorFromWorktree(PathBuf),
-    RemoveFromIndex(PathBuf),
-}
-
 pub(crate) trait DiagnosticStorePort {
     fn existing_path(&self) -> Option<PathBuf>;
     fn write(&self, content: &str) -> std::result::Result<PathBuf, FsError>;
@@ -81,7 +75,6 @@ pub(crate) trait WorktreeHandle {
     fn path(&self) -> &Path;
     fn ensure_tracked_in_worktree(&self, path: &str) -> Result<()>;
     fn check_file_path(&self, relative_path: &Path) -> Result<()>;
-    fn source_fingerprint(&self, lock_file: &str) -> Result<String>;
     fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String>;
 }
 
@@ -119,7 +112,6 @@ pub(crate) trait GitWorkspacePort {
     fn has_commits(&self) -> Result<bool>;
     fn has_submodules(&self) -> Result<bool>;
     fn is_file_dirty(&self, path: &str) -> Result<bool>;
-    fn dirty_tracked_files(&self) -> Result<Vec<TrackedFileChange>>;
     /// The checkout's counterpart of `WorktreeHandle::tracked_tree_fingerprint`:
     /// both give the same digest for the same tracked files.
     fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String>;
@@ -134,11 +126,9 @@ pub(crate) trait GitWorkspacePort {
     ) -> Result<()>;
     fn verify_snapshot(&self, snapshot: &Self::Snapshot, lock_file: &str) -> Result<()>;
     fn create_worktree(&self, commit: &str) -> Result<Self::Worktree>;
-    fn overlay_local_tracked_changes(
-        &self,
-        worktree: &Self::Worktree,
-        changes: &[TrackedFileChange],
-    ) -> Result<()>;
+    /// Fills the worktree with the tracked files of the checkout, as they are
+    /// on disk.
+    fn copy_tracked_files(&self, worktree: &Self::Worktree) -> Result<()>;
     fn show_file_at(&self, commit: &str, path: &str) -> Result<Option<String>>;
     /// The commits that changed any of `paths`, newest first.
     fn commits_touching(&self, paths: &[&str]) -> Result<Vec<String>>;

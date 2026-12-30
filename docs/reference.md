@@ -651,9 +651,9 @@ pinned inputs and overrides. `nfu` leaves `nix-channel` profiles alone.
 
 ## Validation, receipts, and NixOS workflow
 
-`update` and `build` use temporary Git worktrees based on `HEAD`. They mirror
-tracked edits and staged files, including new files added with `git add`.
-Stage any new source files your flake needs. The CLI leaves your index and
+`update` and `build` use temporary Git worktrees at `HEAD` that get the tracked
+files as they are on disk, including new files added with `git add`. Stage any
+new source files your flake needs. The CLI leaves your index and
 branch untouched. It never commits changes or activates a system.
 
 Git hooks don't run in a temporary worktree, and submodules aren't checked out

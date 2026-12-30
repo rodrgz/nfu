@@ -18,9 +18,7 @@ use crate::shared::fs_atomic::FsError;
 
 use super::build::build_history_record;
 use super::promote::write_lock_pair;
-use super::workspace::{
-    DiagnosticStorePort, GitError, GitWorkspacePort, TrackedFileChange, WorktreeHandle,
-};
+use super::workspace::{DiagnosticStorePort, GitError, GitWorkspacePort, WorktreeHandle};
 use super::{
     BuildOptions, InitOptions, Result, RollbackMode, RollbackOptions, RollbackOutcomeMode,
     RollbackReport, RunPhase, TransactionDeps, TransactionError, UpdateOptions,
@@ -86,10 +84,6 @@ impl WorktreeHandle for MemoryWorktree {
 
     fn check_file_path(&self, _: &Path) -> std::result::Result<(), GitError> {
         Ok(())
-    }
-
-    fn source_fingerprint(&self, _: &str) -> GitResult<String> {
-        Ok("source".to_owned())
     }
 
     fn tracked_tree_fingerprint(&self, _: &str) -> GitResult<String> {
@@ -207,15 +201,6 @@ impl GitWorkspacePort for MemoryWorkspace {
         Ok(false)
     }
 
-    fn dirty_tracked_files(&self) -> GitResult<Vec<TrackedFileChange>> {
-        Ok(self
-            .dirty_files
-            .iter()
-            .cloned()
-            .map(TrackedFileChange::MirrorFromWorktree)
-            .collect())
-    }
-
     fn is_file_dirty(&self, path: &str) -> GitResult<bool> {
         Ok(self
             .dirty_files
@@ -268,24 +253,12 @@ impl GitWorkspacePort for MemoryWorkspace {
         })
     }
 
-    fn overlay_local_tracked_changes(
-        &self,
-        worktree: &Self::Worktree,
-        changes: &[TrackedFileChange],
-    ) -> GitResult<()> {
+    fn copy_tracked_files(&self, worktree: &Self::Worktree) -> GitResult<()> {
         let mut files = self.files.borrow_mut();
-        for change in changes {
-            match change {
-                TrackedFileChange::RemoveFromIndex(rel) => {
-                    let dst = worktree.path().join(rel).to_str().unwrap().to_string();
-                    files.remove(&dst);
-                }
-                TrackedFileChange::MirrorFromWorktree(rel) => {
-                    if let Some(content) = files.get(&format!("/base/{}", rel.display())).cloned() {
-                        let dst = worktree.path().join(rel).to_str().unwrap().to_string();
-                        files.insert(dst, content);
-                    }
-                }
+        for rel in &self.dirty_files {
+            if let Some(content) = files.get(&format!("/base/{}", rel.display())).cloned() {
+                let dst = worktree.path().join(rel).to_str().unwrap().to_string();
+                files.insert(dst, content);
             }
         }
         Ok(())

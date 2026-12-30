@@ -431,6 +431,22 @@ fn cyclic_follows_in_flake_lock_fails_cleanly_without_worktree_leak() {
 }
 
 #[test]
+fn a_tracked_directory_that_became_a_link_can_be_updated_and_built() {
+    let h = TestHarness::new("directory-to-link");
+    let directory = h.repo_dir.join("modules/shell");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("default.nix"), "{}").unwrap();
+    h.git(&["add", "modules"]);
+    h.git(&["commit", "-m", "chore: add a module"]);
+    fs::rename(&directory, h.repo_dir.join("shell")).unwrap();
+    symlink("../shell", &directory).unwrap();
+    h.git(&["add", "modules", "shell"]);
+
+    json_success(h.run_nfu(&["update", "--dry-run", "--json"]));
+    json_success(h.run_nfu(&["build", "--json"]));
+}
+
+#[test]
 fn worktree_tracks_untracked_lock_file_while_respecting_index_and_symlinks() {
     let h = TestHarness::new("untracked-lock-mirror");
     fs::write(h.repo_dir.join("local.nix"), "still-on-disk").unwrap();
@@ -455,8 +471,8 @@ fn worktree_tracks_untracked_lock_file_while_respecting_index_and_symlinks() {
 }
 
 #[test]
-fn worktree_git_diff_failure_aborts_leaving_locks_untouched() {
-    let h = TestHarness::new("git-diff-fail");
+fn an_unreadable_index_aborts_leaving_locks_untouched() {
+    let h = TestHarness::new("unreadable-index");
     let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
     let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
 
@@ -471,7 +487,7 @@ fn worktree_git_diff_failure_aborts_leaving_locks_untouched() {
         assert_eq!(out.status.code(), Some(1), "{cmd:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("git diff") && stderr.contains("failed"),
+            stderr.contains("git ls-files") && stderr.contains("failed"),
             "{cmd:?}: {stderr}"
         );
         assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);

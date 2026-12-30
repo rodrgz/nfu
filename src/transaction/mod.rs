@@ -442,8 +442,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         if verbose {
             self.verbose(format!("worktree: {}", wt.path().display()));
         }
-        let dirty_files = self.repo.dirty_tracked_files()?;
-        self.repo.overlay_local_tracked_changes(&wt, &dirty_files)?;
+        self.repo.copy_tracked_files(&wt)?;
         self.refuse_submodule_flake(wt.path())?;
         workspace::check_worktree_file_paths(&wt, lock_file)?;
         for (relative, content) in [("flake.lock", &locks.flake), (lock_file, &locks.nfu)] {

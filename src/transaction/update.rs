@@ -74,7 +74,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 head: base_head.to_owned(),
                 flake_lock: locks.flake.as_deref().map(digest),
                 override_lock: locks.nfu.as_deref().map(digest),
-                source: wt.source_fingerprint(&config.lock_file)?,
+                source: wt.tracked_tree_fingerprint(&config.lock_file)?,
                 configuration: digest(&raw_config),
                 target: opts.target.clone(),
                 inputs,

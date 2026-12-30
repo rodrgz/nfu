@@ -34,12 +34,12 @@ A command that changes state first takes the run lock in the Git common
 directory, then removes worktrees that interrupted runs left behind.
 
 `update` and `build` take a snapshot of `HEAD` and both locks, create a
-detached worktree, and copy the tracked edits into it. Hooks don't run there,
-and submodules aren't checked out. Before writing to the checkout, `update`
-verifies the snapshot and `nfu.toml`, so that a concurrent edit stops the run.
-`build` doesn't: its receipt names the `flake.lock`, the target's overrides and
-the tracked files of the worktree, which stay true whatever happens to the
-checkout.
+detached worktree, and copy the tracked files into it as they are on disk.
+Hooks don't run there, and submodules aren't checked out. Before writing to
+the checkout, `update` verifies the snapshot and `nfu.toml`, so that a
+concurrent edit stops the run. `build` doesn't: its receipt names the
+`flake.lock`, the target's overrides and the tracked files of the worktree,
+which stay true whatever happens to the checkout.
 
 `update` never records a validation. `build` never refreshes inputs or picks a
 new fallback. `nfu` never commits, activates a system, or changes the Git

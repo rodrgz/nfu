@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use crate::shared::fs_atomic::{self, FsError};
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
 use crate::shared::run_lock::RunLock;
 use crate::shared::signal;
-use crate::transaction::workspace::{GitError, GitWorkspacePort, TrackedFileChange};
+use crate::transaction::workspace::{GitError, GitWorkspacePort};
 
 mod diagnostics;
 mod worktree;
@@ -248,50 +248,6 @@ impl GitWorkspacePort for GitCliAdapter {
         Ok(dirty)
     }
 
-    fn dirty_tracked_files(&self) -> Result<Vec<TrackedFileChange>, GitError> {
-        let cached_args = [
-            "diff",
-            "--cached",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            "--",
-        ];
-        let cached_output = self.run_git(&cached_args)?;
-        if !cached_output.status.success() {
-            return Err(command_failed(&cached_args, &cached_output));
-        }
-        let worktree_args = ["diff", "--no-renames", "--name-status", "-z", "--"];
-        let worktree_output = self.run_git(&worktree_args)?;
-        if !worktree_output.status.success() {
-            return Err(command_failed(&worktree_args, &worktree_output));
-        }
-
-        let mut changes = BTreeMap::new();
-        for (status, path) in parse_name_status_z(&cached_output.stdout)? {
-            let change = if status.as_slice() == b"D" {
-                TrackedFileChange::RemoveFromIndex(path.clone())
-            } else {
-                TrackedFileChange::MirrorFromWorktree(path.clone())
-            };
-            changes.insert(path, change);
-        }
-        for (_, path) in parse_name_status_z(&worktree_output.stdout)? {
-            changes.insert(path.clone(), TrackedFileChange::MirrorFromWorktree(path));
-        }
-
-        let mut removals = Vec::new();
-        let mut mirrors = Vec::new();
-        for change in changes.into_values() {
-            match change {
-                TrackedFileChange::RemoveFromIndex(_) => removals.push(change),
-                TrackedFileChange::MirrorFromWorktree(_) => mirrors.push(change),
-            }
-        }
-        removals.extend(mirrors);
-        Ok(removals)
-    }
-
     fn show_file_at(
         &self,
         revision: &str,
@@ -349,6 +305,7 @@ impl GitWorkspacePort for GitCliAdapter {
             "worktree",
             "add",
             "--detach",
+            "--no-checkout",
             &path_string,
             commit_ref,
         ]);
@@ -371,7 +328,9 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 
     fn has_submodules(&self) -> Result<bool, GitError> {
-        Ok(!gitlinks(&self.root)?.is_empty())
+        Ok(tracked_files(&self.root)?
+            .values()
+            .any(|&submodule| submodule))
     }
 
     fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String, GitError> {
@@ -431,44 +390,14 @@ impl GitWorkspacePort for GitCliAdapter {
         Ok(())
     }
 
-    fn overlay_local_tracked_changes(
-        &self,
-        worktree: &WorktreeGuard,
-        changes: &[TrackedFileChange],
-    ) -> Result<(), GitError> {
-        worktree.overlay_local_tracked_changes(&self.root, changes)
+    fn copy_tracked_files(&self, worktree: &WorktreeGuard) -> Result<(), GitError> {
+        worktree.copy_tracked_files(&self.root)
     }
 }
 
-fn parse_name_status_z(stdout: &[u8]) -> Result<Vec<(Vec<u8>, PathBuf)>, GitError> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let mut entries = Vec::new();
-    let mut parts = stdout.split(|byte| *byte == 0);
-    while let Some(status) = parts.next() {
-        if status.is_empty() {
-            continue;
-        }
-        let Some(path) = parts.next() else {
-            return Err(GitError::Message(
-                "unexpected git diff --name-status -z output: missing path".into(),
-            ));
-        };
-        if path.is_empty() {
-            return Err(GitError::Message(
-                "unexpected git diff --name-status -z output: empty path".into(),
-            ));
-        }
-        entries.push((
-            status.to_vec(),
-            PathBuf::from(std::ffi::OsStr::from_bytes(path)),
-        ));
-    }
-    Ok(entries)
-}
-
-/// Paths that the index records as submodules.
-fn gitlinks(repository: &Path) -> Result<HashSet<PathBuf>, GitError> {
+/// Paths that the index records, each with whether it is a submodule. A path in
+/// a merge conflict has several records.
+fn tracked_files(repository: &Path) -> Result<BTreeMap<PathBuf, bool>, GitError> {
     use std::os::unix::ffi::OsStrExt;
 
     let args = ["ls-files", "-z", "--stage"];
@@ -476,12 +405,13 @@ fn gitlinks(repository: &Path) -> Result<HashSet<PathBuf>, GitError> {
     if !output.status.success() {
         return Err(command_failed(&args, &output));
     }
-    Ok(output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|record| record.starts_with(b"160000 "))
-        .filter_map(|record| record.split(|byte| *byte == b'\t').nth(1))
-        .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    let records = output.stdout.split(|byte| *byte == 0);
+    Ok(records
+        .filter_map(|record| {
+            let path = record.splitn(2, |byte| *byte == b'\t').nth(1)?;
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
+            Some((path, record.starts_with(b"160000 ")))
+        })
         .collect())
 }
 
@@ -527,7 +457,10 @@ fn map_process_error(error: ProcessError) -> GitError {
 mod tests {
     use super::*;
     use crate::transaction::workspace::WorktreeHandle;
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn init_git_repo() -> (tempfile::TempDir, GitCliAdapter) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -547,62 +480,6 @@ mod tests {
         run_git_checked(root, &["commit", "-m", "init"]).unwrap();
         let adapter = GitCliAdapter::from_dir(root).expect("git adapter");
         (dir, adapter)
-    }
-
-    #[test]
-    fn dirty_tracked_files_classifies_index_removals_and_worktree_edits() {
-        let (dir, adapter) = init_git_repo();
-        let root = dir.path();
-
-        // git rm --cached keeps file on disk (`D ` / `??`).
-        run_git_checked(root, &["rm", "--cached", "local.nix"]).unwrap();
-        assert!(root.join("local.nix").exists());
-
-        // AM: staged new file then modified on disk.
-        fs::write(root.join("added.nix"), "\"staged\"\n").unwrap();
-        run_git_checked(root, &["add", "added.nix"]).unwrap();
-        fs::write(root.join("added.nix"), "\"edited\"\n").unwrap();
-
-        // AD: staged new file then deleted from disk.
-        fs::write(root.join("deleted.nix"), "\"temp\"\n").unwrap();
-        run_git_checked(root, &["add", "deleted.nix"]).unwrap();
-        fs::remove_file(root.join("deleted.nix")).unwrap();
-
-        // git mv old.nix new.nix.
-        run_git_checked(root, &["mv", "old.nix", "new.nix"]).unwrap();
-
-        // Unstaged modification on tracked file (` M`).
-        fs::write(root.join("tracked.nix"), "\"unstaged\"\n").unwrap();
-
-        let changes = adapter.dirty_tracked_files().expect("dirty changes");
-        assert_eq!(
-            changes,
-            vec![
-                TrackedFileChange::RemoveFromIndex(PathBuf::from("local.nix")),
-                TrackedFileChange::RemoveFromIndex(PathBuf::from("old.nix")),
-                TrackedFileChange::MirrorFromWorktree(PathBuf::from("added.nix")),
-                TrackedFileChange::MirrorFromWorktree(PathBuf::from("deleted.nix")),
-                TrackedFileChange::MirrorFromWorktree(PathBuf::from("new.nix")),
-                TrackedFileChange::MirrorFromWorktree(PathBuf::from("tracked.nix")),
-            ]
-        );
-    }
-
-    #[test]
-    fn dirty_tracked_files_returns_command_failed_on_git_error() {
-        let (dir, adapter) = init_git_repo();
-        // Corrupt the Git index so `git diff --cached` fails with exit 128.
-        fs::write(dir.path().join(".git/index"), b"not-a-git-index").unwrap();
-        let err = adapter
-            .dirty_tracked_files()
-            .expect_err("corrupt index must fail");
-        assert!(
-            matches!(
-                err,
-                GitError::CommandFailed { status, .. } if status.code() == Some(128)
-            ),
-            "expected GitError::CommandFailed(128), got: {err:?}"
-        );
     }
 
     #[test]
@@ -665,188 +542,267 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn tracked_tree_fingerprint_survives_lock_commits_and_detects_source_edits() {
+    type Edit = fn(&Path);
+
+    fn git(root: &Path, args: &[&str]) {
+        run_git_checked(root, args).expect("git");
+    }
+
+    fn write(root: &Path, path: &str, content: &str) {
+        fs::write(root.join(path), content).expect("write");
+    }
+
+    fn link(root: &Path, path: &str, target: &str) {
+        let _ = fs::remove_file(root.join(path));
+        symlink(target, root.join(path)).expect("symlink");
+    }
+
+    fn set_executable(root: &Path) {
+        let mode = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(root.join("tracked.nix"), mode).expect("chmod");
+    }
+
+    fn add_submodule(root: &Path) {
+        let library = init_git_repo().0;
+        let url = library.path().to_str().expect("UTF-8 path");
+        let allow = "protocol.file.allow=always";
+        git(root, &["-c", allow, "submodule", "add", "-q", url, "sub"]);
+        git(root, &["commit", "-qm", "submodule"]);
+    }
+
+    /// Sends `*.up` files through a clean filter that Git can't undo.
+    fn add_clean_filter(root: &Path) {
+        git(root, &["config", "filter.upper.clean", "tr a-z A-Z"]);
+        write(root, ".gitattributes", "*.up filter=upper\n");
+        write(root, "word.up", "quiet\n");
+        git(root, &["add", ".gitattributes", "word.up"]);
+        git(root, &["commit", "-qm", "filtered"]);
+    }
+
+    fn replace_directory_with_file(root: &Path) {
+        fs::remove_dir_all(root.join("modules/shell")).expect("remove directory");
+        write(root, "modules/shell", "1\n");
+    }
+
+    fn replace_directory_with_link(root: &Path) {
+        fs::rename(root.join("modules/shell"), root.join("moved")).expect("rename");
+        link(root, "modules/shell", "../moved");
+    }
+
+    fn replace_file_with_directory(root: &Path) {
+        fs::remove_file(root.join("tracked.nix")).expect("remove file");
+        fs::create_dir(root.join("tracked.nix")).expect("create directory");
+        write(root, "tracked.nix/inner.nix", "1\n");
+    }
+
+    fn conflict(root: &Path) {
+        git(root, &["checkout", "-qb", "other"]);
+        write(root, "tracked.nix", "theirs\n");
+        git(root, &["commit", "-qam", "theirs"]);
+        git(root, &["checkout", "-q", "main"]);
+        write(root, "tracked.nix", "ours\n");
+        git(root, &["commit", "-qam", "ours"]);
+        let merge = run_git(root, &["merge", "-q", "other"]).expect("git merge");
+        assert!(!merge.status.success(), "the merge must conflict");
+    }
+
+    /// A committed flake with both locks, a link and a directory.
+    fn committed_flake() -> (tempfile::TempDir, GitCliAdapter) {
         let (dir, adapter) = init_git_repo();
         let root = dir.path();
-        fs::write(root.join("flake.lock"), "{\"v\":1}\n").unwrap();
-        fs::write(root.join("nfu.lock"), "{\"overrides\":{},\"version\":1}\n").unwrap();
-        std::os::unix::fs::symlink("tracked.nix", root.join("link.nix")).unwrap();
-        run_git_checked(root, &["add", "flake.lock", "nfu.lock", "link.nix"]).unwrap();
-        run_git_checked(root, &["commit", "-m", "add locks"]).unwrap();
+        fs::create_dir_all(root.join("modules/shell")).unwrap();
+        write(root, "modules/shell/default.nix", "1\n");
+        write(root, "modules/shell/extra.nix", "2\n");
+        write(root, "flake.lock", "{}\n");
+        write(root, "nfu.lock", "{}\n");
+        link(root, "link.nix", "tracked.nix");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "flake"]);
+        (dir, adapter)
+    }
 
-        let head1 = adapter.head_sha().unwrap();
-        let fp_clean = {
-            let wt = adapter.create_worktree(&head1).unwrap();
-            let changes = adapter.dirty_tracked_files().unwrap();
-            adapter
-                .overlay_local_tracked_changes(&wt, &changes)
-                .unwrap();
-            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
-        };
-
-        // Modifying and committing lockfiles must not alter tracked_tree_fingerprint.
-        fs::write(root.join("flake.lock"), "{\"v\":2}\n").unwrap();
-        fs::write(
-            root.join("nfu.lock"),
-            "{\"overrides\":{\"a\":{}},\"version\":1}\n",
-        )
-        .unwrap();
-        let fp_dirty_locks = {
-            let wt = adapter.create_worktree(&head1).unwrap();
-            let changes = adapter.dirty_tracked_files().unwrap();
-            adapter
-                .overlay_local_tracked_changes(&wt, &changes)
-                .unwrap();
-            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
-        };
-        assert_eq!(fp_dirty_locks, fp_clean);
-
-        run_git_checked(root, &["add", "flake.lock", "nfu.lock"]).unwrap();
-        run_git_checked(root, &["commit", "-m", "commit locks"]).unwrap();
-        let head2 = adapter.head_sha().unwrap();
-        let fp_committed_locks = {
-            let wt = adapter.create_worktree(&head2).unwrap();
-            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
-        };
-        assert_eq!(fp_committed_locks, fp_clean);
-
-        // Editing a tracked file changes the fingerprint, and committing that edit keeps the new fingerprint.
-        fs::write(root.join("tracked.nix"), "\"edited\"\n").unwrap();
-        let fp_dirty_src = {
-            let wt = adapter.create_worktree(&head2).unwrap();
-            let changes = adapter.dirty_tracked_files().unwrap();
-            adapter
-                .overlay_local_tracked_changes(&wt, &changes)
-                .unwrap();
-            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
-        };
-        assert_ne!(fp_dirty_src, fp_clean);
-
-        run_git_checked(root, &["commit", "-am", "commit tracked edit"]).unwrap();
-        let head3 = adapter.head_sha().unwrap();
-        let fp_committed_src = {
-            let wt = adapter.create_worktree(&head3).unwrap();
-            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
-        };
-        assert_eq!(fp_committed_src, fp_dirty_src);
-
-        // Untracked file changes do not affect tracked_tree_fingerprint, while symlink target changes do.
-        fs::write(root.join("untracked.nix"), "ignored\n").unwrap();
-        let fp_with_untracked = {
-            let wt = adapter.create_worktree(&head3).unwrap();
-            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
-        };
-        assert_eq!(fp_with_untracked, fp_committed_src);
-
-        fs::remove_file(root.join("link.nix")).unwrap();
-        std::os::unix::fs::symlink("local.nix", root.join("link.nix")).unwrap();
-        let fp_symlink_edit = {
-            let wt = adapter.create_worktree(&head3).unwrap();
-            let changes = adapter.dirty_tracked_files().unwrap();
-            adapter
-                .overlay_local_tracked_changes(&wt, &changes)
-                .unwrap();
-            wt.tracked_tree_fingerprint("nfu.lock").unwrap()
-        };
-        assert_ne!(fp_symlink_edit, fp_committed_src);
+    /// The files and links below `root`, without following links: the kind of
+    /// each and its bytes.
+    fn files_on_disk(root: &Path) -> BTreeMap<PathBuf, (char, Vec<u8>)> {
+        fn visit(root: &Path, directory: &Path, found: &mut BTreeMap<PathBuf, (char, Vec<u8>)>) {
+            for entry in fs::read_dir(root.join(directory)).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() == ".git" {
+                    continue;
+                }
+                let path = directory.join(entry.file_name());
+                let metadata = entry.metadata().unwrap();
+                if metadata.is_dir() {
+                    visit(root, &path, found);
+                } else if metadata.is_symlink() {
+                    let target = fs::read_link(entry.path()).unwrap();
+                    found.insert(path, ('l', target.into_os_string().into_vec()));
+                } else {
+                    let executable = metadata.permissions().mode() & 0o100 != 0;
+                    let kind = if executable { 'x' } else { 'f' };
+                    found.insert(path, (kind, fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut found = BTreeMap::new();
+        visit(root, Path::new(""), &mut found);
+        found
     }
 
     #[test]
-    fn checkout_and_worktree_give_the_same_source_digest() {
-        type Edit = fn(&Path);
-        fn git(root: &Path, args: &[&str]) {
-            run_git_checked(root, args).unwrap();
-        }
-        let (dir, adapter) = init_git_repo();
-        let root = dir.path();
-        let library = init_git_repo().0;
-        fs::write(root.join("flake.lock"), "{}\n").unwrap();
-        fs::write(root.join("nfu.lock"), "{}\n").unwrap();
-        std::os::unix::fs::symlink("tracked.nix", root.join("link.nix")).unwrap();
-        git(root, &["add", "flake.lock", "nfu.lock", "link.nix"]);
-        let url = library.path().to_str().unwrap();
-        let allow = "protocol.file.allow=always";
-        git(root, &["-c", allow, "submodule", "add", "-q", url, "sub"]);
-        git(root, &["commit", "-m", "locks, link and submodule"]);
-        let head = adapter.head_sha().unwrap();
+    fn the_worktree_has_the_tracked_files_as_they_are_on_disk() {
+        let states: &[(&str, Edit)] = &[
+            ("unchanged", |_| ()),
+            ("edited", |root| write(root, "tracked.nix", "edited\n")),
+            ("staged and edited again", |root| {
+                write(root, "tracked.nix", "staged\n");
+                git(root, &["add", "tracked.nix"]);
+                write(root, "tracked.nix", "edited\n");
+            }),
+            ("staged new file", |root| {
+                write(root, "new.nix", "1\n");
+                git(root, &["add", "new.nix"]);
+            }),
+            ("intent to add", |root| {
+                write(root, "new.nix", "1\n");
+                git(root, &["add", "-N", "new.nix"]);
+            }),
+            ("deleted", |root| {
+                fs::remove_file(root.join("tracked.nix")).unwrap();
+            }),
+            ("staged deletion", |root| {
+                git(root, &["rm", "-q", "tracked.nix"]);
+            }),
+            ("removed from the index only", |root| {
+                git(root, &["rm", "-q", "--cached", "tracked.nix"]);
+            }),
+            ("directory became a file", replace_directory_with_file),
+            ("directory became a file, staged", |root| {
+                replace_directory_with_file(root);
+                git(root, &["add", "-A"]);
+            }),
+            ("directory became a link", replace_directory_with_link),
+            ("directory became a link, staged", |root| {
+                replace_directory_with_link(root);
+                git(root, &["add", "-A"]);
+            }),
+            ("file became a directory", replace_file_with_directory),
+            ("file became a directory, staged", |root| {
+                replace_file_with_directory(root);
+                git(root, &["add", "-A"]);
+            }),
+            ("executable", set_executable),
+            ("executable with core.fileMode=false", |root| {
+                git(root, &["config", "core.fileMode", "false"]);
+                set_executable(root);
+            }),
+            ("LF on disk where Git would write CRLF", |root| {
+                write(root, ".gitattributes", "*.txt text eol=crlf\n");
+                write(root, "notes.txt", "one\ntwo\n");
+                git(root, &["add", ".gitattributes", "notes.txt"]);
+                git(root, &["commit", "-qm", "notes"]);
+            }),
+            ("clean filter that can't be undone", add_clean_filter),
+            ("ignored but tracked", |root| {
+                write(root, ".gitignore", "*.log\n");
+                write(root, "kept.log", "1\n");
+                git(root, &["add", ".gitignore"]);
+                git(root, &["add", "--force", "kept.log"]);
+            }),
+            ("newline in a name", |root| {
+                write(root, "two\nlines.nix", "1\n");
+                git(root, &["add", "."]);
+            }),
+            // APFS refuses such a name.
+            #[cfg(target_os = "linux")]
+            ("name that is not UTF-8", |root| {
+                let name = std::ffi::OsStr::from_bytes(b"caf\xe9.nix");
+                fs::write(root.join(name), "1\n").unwrap();
+                git(root, &["add", "."]);
+            }),
+            ("merge conflict", conflict),
+            ("submodule", add_submodule),
+        ];
+        for (name, edit) in states {
+            let (dir, adapter) = committed_flake();
+            let root = dir.path();
+            edit(root);
+            let index = fs::read(root.join(".git/index")).unwrap();
 
-        let digests = || {
+            let head = adapter.head_sha().unwrap();
             let worktree = adapter.create_worktree(&head).unwrap();
-            let changes = adapter.dirty_tracked_files().unwrap();
-            adapter
-                .overlay_local_tracked_changes(&worktree, &changes)
-                .unwrap();
-            (
+            adapter.copy_tracked_files(&worktree).unwrap();
+
+            let tracked = tracked_files(root).unwrap();
+            let mut expected = files_on_disk(root);
+            expected.retain(|path, _| tracked.get(path) == Some(&false));
+            assert_eq!(files_on_disk(worktree.path()), expected, "{name}");
+            // Nix only sees what the worktree's index lists.
+            let listed = tracked_files(worktree.path()).unwrap();
+            let listed = listed.iter().filter(|(_, submodule)| !**submodule);
+            assert!(listed.map(|(path, _)| path).eq(expected.keys()), "{name}");
+            for (path, submodule) in &tracked {
+                if *submodule {
+                    let directory = fs::read_dir(worktree.path().join(path)).unwrap();
+                    assert_eq!(directory.count(), 0, "{name}");
+                }
+            }
+            assert_eq!(
                 adapter.tracked_tree_fingerprint("nfu.lock").unwrap(),
                 worktree.tracked_tree_fingerprint("nfu.lock").unwrap(),
-            )
-        };
-        let (clean, worktree) = digests();
-        assert_eq!(clean, worktree, "unchanged");
+                "{name}"
+            );
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(), index, "{name}");
+        }
+    }
 
-        // Every case starts from the commit; `true` means that it is a change
-        // of the source.
-        let cases: [(&str, Edit, bool); 9] = [
+    #[test]
+    fn the_digest_follows_the_tracked_files_on_disk() {
+        // `true` means that the digest changes.
+        let cases: &[(&str, Edit, bool)] = &[
+            ("edit", |root| write(root, "tracked.nix", "1\n"), true),
             (
-                "modified",
-                |root| fs::write(root.join("tracked.nix"), "1\n").unwrap(),
-                true,
-            ),
-            (
-                "staged and modified again",
+                "edit that a clean filter hides",
                 |root| {
-                    fs::write(root.join("tracked.nix"), "1\n").unwrap();
-                    git(root, &["add", "tracked.nix"]);
-                    fs::write(root.join("tracked.nix"), "2\n").unwrap();
+                    write(root, "word.up", "QUIET\n");
+                    git(root, &["diff", "--quiet", "--", "word.up"]);
                 },
                 true,
             ),
+            ("executable", set_executable, true),
             (
-                "added",
-                |root| {
-                    fs::write(root.join("new.nix"), "1\n").unwrap();
-                    git(root, &["add", "new.nix"]);
-                },
+                "another link target",
+                |root| link(root, "link.nix", "local.nix"),
                 true,
             ),
             (
-                "intent to add",
-                |root| {
-                    fs::write(root.join("new.nix"), "1\n").unwrap();
-                    git(root, &["add", "-N", "new.nix"]);
-                },
-                true,
-            ),
-            (
-                "deleted",
+                "deletion",
                 |root| fs::remove_file(root.join("tracked.nix")).unwrap(),
                 true,
             ),
             (
-                "removed from the index",
-                |root| git(root, &["rm", "-q", "tracked.nix"]),
-                true,
+                "edit of flake.lock",
+                |root| write(root, "flake.lock", "1\n"),
+                false,
             ),
             (
-                "executable",
-                |root| {
-                    let mode = fs::Permissions::from_mode(0o755);
-                    fs::set_permissions(root.join("tracked.nix"), mode).unwrap();
-                },
-                true,
+                "edit of the override lock",
+                |root| write(root, "nfu.lock", "1\n"),
+                false,
             ),
             (
-                "symlink",
-                |root| {
-                    fs::remove_file(root.join("link.nix")).unwrap();
-                    std::os::unix::fs::symlink("local.nix", root.join("link.nix")).unwrap();
-                },
-                true,
+                "untracked file",
+                |root| write(root, "untracked.nix", "1\n"),
+                false,
+            ),
+            (
+                "commit of the same files",
+                |root| git(root, &["commit", "-qam", "same"]),
+                false,
             ),
             // Nix leaves submodules out of the source.
             (
-                "advanced submodule",
+                "submodule at another commit",
                 |root| {
                     let sub = root.join("sub");
                     git(&sub, &["config", "user.name", "Test User"]);
@@ -857,15 +813,16 @@ mod tests {
                 false,
             ),
         ];
-        for (name, edit, changes_source) in cases {
+        for (name, edit, changes) in cases {
+            let (dir, adapter) = committed_flake();
+            let root = dir.path();
+            add_submodule(root);
+            add_clean_filter(root);
+            write(root, "local.nix", "not committed yet\n");
+            let before = adapter.tracked_tree_fingerprint("nfu.lock").unwrap();
             edit(root);
-            let (checkout, worktree) = digests();
-            assert_eq!(checkout, worktree, "{name}");
-            assert_eq!(checkout != clean, changes_source, "{name}");
-            git(root, &["reset", "-q", "--hard", &head]);
-            git(root, &["clean", "-qfd"]);
-            git(&root.join("sub"), &["reset", "-q", "--hard", "HEAD"]);
-            git(root, &["-c", allow, "submodule", "update", "-q", "--force"]);
+            let after = adapter.tracked_tree_fingerprint("nfu.lock").unwrap();
+            assert_eq!(before != after, *changes, "{name}");
         }
     }
 
@@ -909,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_local_tracked_changes_treats_bracket_filenames_literally() {
+    fn copy_tracked_files_treats_bracket_filenames_literally() {
         let (dir, adapter) = init_git_repo();
         let root = dir.path();
 
@@ -922,11 +879,8 @@ mod tests {
         run_git_checked(root, &["--literal-pathspecs", "add", "RE[AB]DME.md"]).unwrap();
 
         let head = adapter.head_sha().unwrap();
-        let changes = adapter.dirty_tracked_files().unwrap();
         let wt = adapter.create_worktree(&head).unwrap();
-        adapter
-            .overlay_local_tracked_changes(&wt, &changes)
-            .unwrap();
+        adapter.copy_tracked_files(&wt).unwrap();
 
         assert!(
             run_git_checked(
@@ -964,11 +918,8 @@ mod tests {
         )
         .unwrap();
         let head2 = adapter.head_sha().unwrap();
-        let changes2 = adapter.dirty_tracked_files().unwrap();
         let wt2 = adapter.create_worktree(&head2).unwrap();
-        adapter
-            .overlay_local_tracked_changes(&wt2, &changes2)
-            .unwrap();
+        adapter.copy_tracked_files(&wt2).unwrap();
 
         assert!(
             run_git(
