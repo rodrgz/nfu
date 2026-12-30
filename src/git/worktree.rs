@@ -150,20 +150,16 @@ impl WorktreeGuard {
                     let relative_str = relative.to_str().ok_or_else(|| {
                         GitError::Message(format!("non-UTF-8 tracked path: {}", relative.display()))
                     })?;
-                    self.ensure_tracked_in_worktree(relative_str)?;
+                    // The checkout tracks it, even if `.gitignore` matches.
+                    self.track(relative_str, true)?;
                 }
             }
         }
         Ok(())
     }
-}
 
-impl WorktreeHandle for WorktreeGuard {
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn ensure_tracked_in_worktree(&self, relative_path: &str) -> Result<(), GitError> {
+    /// Adds a file of the temporary worktree to its index, so that Nix sees it.
+    fn track(&self, relative_path: &str, force: bool) -> Result<(), GitError> {
         let output = super::run_git(
             &self.path,
             &[
@@ -175,12 +171,25 @@ impl WorktreeHandle for WorktreeGuard {
             ],
         )?;
         if !output.status.success() {
-            super::run_git_checked(
-                &self.path,
-                &["--literal-pathspecs", "add", "--", relative_path],
-            )?;
+            let mut args = vec!["--literal-pathspecs", "add"];
+            if force {
+                args.push("--force");
+            }
+            args.extend(["--", relative_path]);
+            super::run_git_checked(&self.path, &args)?;
         }
         Ok(())
+    }
+}
+
+impl WorktreeHandle for WorktreeGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn ensure_tracked_in_worktree(&self, relative_path: &str) -> Result<(), GitError> {
+        // Not forced: Nix would not see an ignored lock in the checkout either.
+        self.track(relative_path, false)
     }
 
     fn check_file_path(&self, relative_path: &Path) -> Result<(), GitError> {

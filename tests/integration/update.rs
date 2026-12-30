@@ -1167,3 +1167,24 @@ fn update_with_target_keeps_the_others_and_lists_them() {
     let lock: serde_json::Value = serde_json::from_str(&h.read_nfu_lock()).unwrap();
     assert_eq!(lock, seeded);
 }
+
+#[test]
+fn a_file_staged_despite_gitignore_reaches_the_worktree() {
+    let h = TestHarness::new("update-force-added");
+    fs::write(h.repo_dir.join(".gitignore"), "staged-module.nix\n").unwrap();
+    h.git(&["add", ".gitignore"]);
+    h.git(&["commit", "-m", "chore: ignore a file"]);
+    fs::write(h.repo_dir.join("staged-module.nix"), "staged-content").unwrap();
+    h.git(&["add", "-f", "staged-module.nix"]);
+    // The fake fails unless the worktree has the file and tracks it.
+    h.set_state("inspect-staged", "1");
+    success(h.run_nfu(&["update"]));
+
+    // An ignored lock that the user never staged is still refused: Nix would
+    // not see it in the checkout.
+    fs::write(h.repo_dir.join(".gitignore"), "nfu.lock\n").unwrap();
+    h.git(&["rm", "--cached", "nfu.lock"]);
+    h.git(&["commit", "-am", "chore: ignore the override lock"]);
+    let stderr = run_failure(&h, &["update"], 1);
+    assert!(stderr.contains("ignored"), "{stderr}");
+}
