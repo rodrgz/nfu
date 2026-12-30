@@ -242,7 +242,13 @@ pub(super) fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
 pub(super) fn process_is_running(pid: u32) -> bool {
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => !matches!(stat.rsplit_once(") ").unwrap().1.as_bytes()[0], b'Z' | b'X'),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        // `ESRCH`: the process ended between the open and the read.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            false
+        }
         Err(error) => panic!("read process {pid} state: {error}"),
     }
 }
