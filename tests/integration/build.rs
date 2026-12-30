@@ -223,6 +223,7 @@ fn damaged_history_lines_are_skipped_kept_and_reported() {
         "(line 1, 2, 4, 5)",
         "first: expected value.",
         "last_known_good may miss a build",
+        "Delete those lines to silence this warning",
     ] {
         assert!(stderr.contains(expected), "{expected}: {stderr}");
     }
@@ -255,6 +256,22 @@ fn damaged_history_lines_are_skipped_kept_and_reported() {
         1,
         "{stderr}"
     );
+
+    // As the warning says, deleting the lines silences it.
+    let readable: String = fs::read_to_string(&history_path)
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|record| record["schemaVersion"] == 1 && record.get("target").is_some())
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(&history_path, readable).unwrap();
+    let out = h.run_nfu(&["status"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    success(out);
+    assert!(!stderr.contains("warning:"), "{stderr}");
 }
 
 #[test]

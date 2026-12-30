@@ -660,7 +660,8 @@ A history line that `nfu` can't read, because it is damaged, has an unknown
 `schemaVersion` or lacks a required field, is skipped and left in the file.
 Each run that reads the history warns about such lines on stderr, also with
 `--json`. A build that one of them recorded no longer counts, so `status` can
-show `pending` and `last_known_good` may miss it.
+show `pending` and `last_known_good` may miss it. Deleting those lines
+silences the warning.
 
 ### NixOS and native command comparison
 

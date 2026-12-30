@@ -202,7 +202,8 @@ impl JsonlHistoryStore {
         };
         Some(format!(
             "skipped {} unreadable line(s) of '{}' (line {lines}{more}); first: {}. \
-             The file is left as it is, but last_known_good may miss a build.",
+             The file is left as it is, but last_known_good may miss a build. \
+             Delete those lines to silence this warning.",
             skipped.total,
             self.history_path().display(),
             skipped.reason,
