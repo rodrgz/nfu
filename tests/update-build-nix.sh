@@ -1544,10 +1544,12 @@ let
   };
 in builtins.foldl' (acc: overlay: acc // (overlay acc acc)) base overlays
 EOF
-  local out
-  out="$(nix build --no-link --print-out-paths --file "$source/default.nix" --argstr system "$SYSTEM" hello)"
-  nix copy --to "file://$root/cache" "$out"
-  nix store delete "$out"
+  # Not `out`: `nix develop` exports that name, so the local would be exported
+  # too, and Nix keeps a path alive while it is in a process's environment.
+  local hello_path
+  hello_path="$(nix build --no-link --print-out-paths --file "$source/default.nix" --argstr system "$SYSTEM" hello)"
+  nix copy --to "file://$root/cache" "$hello_path"
+  nix store delete "$hello_path"
 
   local server_pid=""
   cleanup_flaky_server() {
