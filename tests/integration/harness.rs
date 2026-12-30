@@ -2,13 +2,11 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 pub(super) struct TestHarness {
+    _temp: tempfile::TempDir,
     pub(super) root: PathBuf,
     pub(super) repo_dir: PathBuf,
     pub(super) bin_dir: PathBuf,
@@ -17,40 +15,24 @@ pub(super) struct TestHarness {
 
 impl TestHarness {
     pub(super) fn new(name: &str) -> Self {
-        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let safe_name: String = name
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                    ch
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let root = std::env::temp_dir().join(format!(
-            "nfu-inttest-{}-{}-{}",
-            safe_name,
-            std::process::id(),
-            id
-        ));
-        if root.exists() {
-            let _ = fs::remove_dir_all(&root);
-        }
+        // The path goes into PATH, which ':' would split.
+        let name = name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let temp = tempfile::Builder::new()
+            .prefix(&format!("nfu-inttest-{name}-"))
+            .tempdir()
+            .unwrap();
+        // The temporary directory of macOS is behind a symlink, and git
+        // reports resolved paths.
+        let root = fs::canonicalize(temp.path()).unwrap();
         let repo_dir = root.join("repo");
         let bin_dir = root.join("fake-bin");
         let state_dir = root.join("fake-state");
         fs::create_dir_all(&repo_dir).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
-        // The temporary directory of macOS is behind a symlink, and git
-        // reports resolved paths.
-        let root = fs::canonicalize(root).unwrap();
-        let repo_dir = root.join("repo");
-        let bin_dir = root.join("fake-bin");
-        let state_dir = root.join("fake-state");
 
         let harness = Self {
+            _temp: temp,
             root,
             repo_dir,
             bin_dir,
@@ -802,12 +784,6 @@ exit 1
 
     pub(super) fn has_any_nfu_ref(&self) -> bool {
         !self.git(&["for-each-ref", "refs/nfu"]).trim().is_empty()
-    }
-}
-
-impl Drop for TestHarness {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 

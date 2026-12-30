@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::Path;
 
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+
 /// Modules that must stay independent of the adapters.
 const CORE: [&str; 6] = [
     "transaction",
@@ -18,84 +20,41 @@ const ADAPTERS: [&str; 3] = ["git", "nix", "cli"];
 /// Identifiers and punctuation with their line numbers. Comments and literals
 /// are left out.
 fn tokens(source: &str) -> Vec<(usize, String)> {
-    let chars: Vec<char> = source.chars().collect();
-    let at = |index: usize| chars.get(index).copied().unwrap_or('\0');
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut tokens = Vec::new();
-    let mut line = 1;
-    let mut i = 0;
-    while i < chars.len() {
-        let start = i;
-        let c = chars[i];
-        if c == '/' && at(i + 1) == '/' {
-            while i < chars.len() && at(i) != '\n' {
-                i += 1;
-            }
-        } else if c == '/' && at(i + 1) == '*' {
-            let mut depth = 0;
-            while i < chars.len() {
-                if at(i) == '/' && at(i + 1) == '*' {
-                    depth += 1;
-                    i += 2;
-                } else if at(i) == '*' && at(i + 1) == '/' {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-        } else if c == '"' {
-            i += 1;
-            while i < chars.len() && at(i) != '"' {
-                i += if at(i) == '\\' { 2 } else { 1 };
-            }
-            i += 1;
-        } else if c == '\'' {
-            if at(i + 1) == '\\' {
-                i += 3;
-                while i < chars.len() && at(i) != '\'' {
-                    i += 1;
-                }
-                i += 1;
-            } else if at(i + 2) == '\'' {
-                i += 3;
-            } else {
-                // A lifetime.
-                i += 1;
-            }
-        } else if is_word(c) {
-            while is_word(at(i)) {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            let hashes = (i..).take_while(|&index| at(index) == '#').count();
-            if matches!(word.as_str(), "r" | "br" | "cr") && at(i + hashes) == '"' {
-                i += hashes + 1;
-                while i < chars.len()
-                    && !(at(i) == '"' && (1..=hashes).all(|offset| at(i + offset) == '#'))
-                {
-                    i += 1;
-                }
-                i += hashes + 1;
-            } else {
-                tokens.push((line, word));
-            }
-        } else if c == ':' && at(i + 1) == ':' {
-            tokens.push((line, "::".to_owned()));
-            i += 2;
-        } else {
-            if !c.is_whitespace() {
-                tokens.push((line, c.to_string()));
-            }
-            i += 1;
-        }
-        let end = i.min(chars.len());
-        line += chars[start..end].iter().filter(|&&c| c == '\n').count();
-    }
+    flatten(source.parse().unwrap(), &mut tokens);
     tokens
+}
+
+fn flatten(stream: TokenStream, tokens: &mut Vec<(usize, String)>) {
+    let mut path_separator = false;
+    for tree in stream {
+        let line = tree.span().start().line;
+        match tree {
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Brace => ("{", "}"),
+                    _ => ("(", ")"),
+                };
+                tokens.push((line, open.to_owned()));
+                flatten(group.stream(), tokens);
+                tokens.push((group.span_close().start().line, close.to_owned()));
+            }
+            // `::` is two joined colons.
+            TokenTree::Punct(punct) if path_separator && punct.as_char() == ':' => {
+                tokens.last_mut().unwrap().1.push(':');
+                path_separator = false;
+                continue;
+            }
+            TokenTree::Punct(punct) => {
+                tokens.push((line, punct.as_char().to_string()));
+                path_separator = punct.as_char() == ':' && punct.spacing() == Spacing::Joint;
+                continue;
+            }
+            TokenTree::Ident(ident) => tokens.push((line, ident.to_string())),
+            TokenTree::Literal(_) => (),
+        }
+        path_separator = false;
+    }
 }
 
 /// Reads the path or `use` tree that starts at `index`, relative to `base`, and

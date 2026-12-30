@@ -338,6 +338,7 @@ dependencies = [
  "humantime",
  "indicatif",
  "libc",
+ "proc-macro2",
  "rustix",
  "serde",
  "serde_json",
