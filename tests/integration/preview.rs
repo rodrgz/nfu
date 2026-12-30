@@ -1,6 +1,6 @@
 use std::fs;
 
-use super::harness::{TestHarness, failure, json_success, nix_calls, rewrite_config, success};
+use super::harness::{TestHarness, json_failure, json_success, nix_calls, rewrite_config, success};
 
 #[test]
 fn preview_preserves_checkout_and_reports_fallback() {
@@ -384,7 +384,7 @@ fn update_preview_explains_invalidation() {
             rewrite_config(&h, |cfg| {
                 cfg + "\n[targets.other]\ntype = \"nixos\"\nattr = \"nixosConfigurations.other\"\nchecks = false\n"
             });
-            let no_target = failure(h.run_nfu(&["update", "--dry-run", "--json"]), 1);
+            let no_target = json_failure(h.run_nfu(&["update", "--dry-run", "--json"]), 1);
             assert!(no_target.contains("--target"), "{no_target}");
         }
         h.set_next_flake_lock("rev-planned", "sha256-planned=", "other-planned");

@@ -496,11 +496,13 @@ for name, text in [("README.md", readme), ("docs/reference.md", ref)]:
 # Retired commands must not be taught as active workflow in README.md.
 assert not re.search(r"\bnfu (plan|retry)\b", readme), "README.md still mentions nfu plan/retry"
 
-# Reference documents exit codes 0, 1, 2 and distinct NixOS workflow steps.
+# Reference documents the exit codes and distinct NixOS workflow steps.
 for needle in (
     "`0`",
     "`1`",
     "`2`",
+    "`3`",
+    "`4`",
     "nix flake update",
     "nix flake lock",
     "nfu build --out-link result",
@@ -1136,8 +1138,10 @@ PY
     else
       cp "$TMP_ROOT/coverage-auto.toml" "$dir/nfu.toml"
     fi
-    (cd "$dir" && "$NFU_BIN" build --json --out-link result) > /dev/null 2> "$TMP_ROOT/coverage-error" || rc=$?
-    if [ "$rc" -ne 1 ] || ! grep -q "binary required for package 'hello'" "$TMP_ROOT/coverage-error"; then
+    (cd "$dir" && "$NFU_BIN" build --json --out-link result) > "$TMP_ROOT/coverage-report" 2> "$TMP_ROOT/coverage-error" || rc=$?
+    if [ "$rc" -ne 4 ] ||
+      ! grep -q '"kind": "no-acceptable-source"' "$TMP_ROOT/coverage-report" ||
+      ! grep -q "binary required for package 'hello'" "$TMP_ROOT/coverage-error"; then
       echo "expected $mode build to reject missing hello binary, got exit $rc" >&2
       cat "$TMP_ROOT/coverage-error" >&2
       return 1
@@ -1446,8 +1450,8 @@ PY
   local skip_stderr="$cache_root/skip.stderr"
   local rc=0
   (cd "$dir" && "$NFU_BIN" update --locked -v) > /dev/null 2> "$skip_stderr" || rc=$?
-  if [ "$rc" -ne 1 ]; then
-    echo "expected exit 1 without test cache substituter, got $rc" >&2
+  if [ "$rc" -ne 4 ]; then
+    echo "expected exit 4 without test cache substituter, got $rc" >&2
     cat "$skip_stderr" >&2
     return 1
   fi
@@ -1658,7 +1662,7 @@ store = local?root=$root/store-down"
   cp "$dir/nfu.lock" "$root/nfu.lock.before"
   local rc=0
   (cd "$dir" && XDG_CACHE_HOME="$root/xdg-down" "$NFU_BIN" update --locked) >"$root/down.out" 2>&1 || rc=$?
-  if [ "$rc" -ne 1 ] ||
+  if [ "$rc" -ne 3 ] ||
     ! grep -q '^Classification: NetworkInconclusive' "$dir/.git/nfu/last-failure.log" ||
     ! grep -q '^Exit code: Some(0)' "$dir/.git/nfu/last-failure.log"; then
     echo "expected an inconclusive cache after exit 0, got exit $rc" >&2
@@ -1750,7 +1754,7 @@ EOF
     rc=0
     # shellcheck disable=SC2086
     (cd "$dir" && "$NFU_BIN" update $args) >"$root/update.log" 2>&1 || rc=$?
-    if [ "$rc" -ne 1 ] || ! grep -qF "package 'p' would need a local build with the override of 'q' (stable) applied" "$root/update.log"; then
+    if [ "$rc" -ne 4 ] || ! grep -qF "package 'p' would need a local build with the override of 'q' (stable) applied" "$root/update.log"; then
       echo "update $args should have refused to rebuild p, got exit $rc:" >&2
       cat "$root/update.log" >&2
       return 1

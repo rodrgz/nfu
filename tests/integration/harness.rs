@@ -782,6 +782,31 @@ pub(super) fn failure(out: Output, code: i32) -> String {
     String::from_utf8(out.stderr).unwrap()
 }
 
+/// A failed `--json` run prints one error object on stdout and the same
+/// message on stderr.
+pub(super) fn json_failure(out: Output, code: i32) -> String {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["error"]["kind"].is_string(), "{report}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+/// Runs nfu and checks the failure as `args` asked for it to be reported.
+pub(super) fn run_failure(h: &TestHarness, args: &[&str], code: i32) -> String {
+    let out = h.run_nfu(args);
+    if args.contains(&"--json") {
+        json_failure(out, code)
+    } else {
+        failure(out, code)
+    }
+}
+
 pub(super) fn json_success(out: Output) -> serde_json::Value {
     let stdout = success(out);
     serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\n{stdout}"))
@@ -840,7 +865,12 @@ pub(super) fn reject_non_regular_files(args: &[&str], paths: &[&str]) {
                     }
                 }
             }
-            let stderr = failure(child.wait_with_output().unwrap(), 1);
+            let out = child.wait_with_output().unwrap();
+            let stderr = if args.contains(&"--json") {
+                json_failure(out, 1)
+            } else {
+                failure(out, 1)
+            };
             assert!(stderr.contains(*relative), "{kind}: {stderr}");
             assert!(
                 stderr.contains("regular file") || stderr.contains("symbolic link"),
@@ -965,7 +995,7 @@ pub(super) fn verify_concurrent_base_changes(stage: &str, pause_flag: &str) {
             h.read_nfu_lock(),
         );
         h.set_state(&format!("resume-{stage}"), "1");
-        let stderr = failure(child.wait_with_output().unwrap(), 1);
+        let stderr = json_failure(child.wait_with_output().unwrap(), 1);
         assert!(
             stderr.contains(changed) && stderr.contains("concurrent"),
             "{stderr}"

@@ -1890,6 +1890,7 @@ fn realize_locked_binary_fetches_substitutes_before_realizing_trivial_drvs() {
     )
     .unwrap_err();
     assert!(err.summary.contains("substitute-only"), "{err}");
+    assert_eq!(err.kind, NixFailureKind::EvalOrBuildFailure);
     assert_eq!(nix_fail.realize_calls.borrow().len(), 1);
 }
 

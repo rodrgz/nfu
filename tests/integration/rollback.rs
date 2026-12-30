@@ -491,7 +491,7 @@ fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
     fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
     let out = h.run_nfu(&["rollback", "--all"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     assert!(
         !h.repo_dir.join("flake.lock").exists(),
         "recreated flake.lock must be removed when second write fails"

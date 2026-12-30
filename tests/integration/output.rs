@@ -404,7 +404,18 @@ fn verify_supervised_build_failure(signal: Option<&str>, keep_leader_alive: bool
                         );
                     }
                     let (status, output) = test.finish();
-                    assert_eq!(status.code(), Some(1), "{use_pty}, {held_stream}: {output}");
+                    let code = match signal {
+                        Some("-INT") => 130,
+                        Some("-TERM") => 143,
+                        Some(other) => panic!("unexpected signal {other}"),
+                        // Output left open: nothing was decided.
+                        None => 3,
+                    };
+                    assert_eq!(
+                        status.code(),
+                        Some(code),
+                        "{use_pty}, {held_stream}: {output}"
+                    );
                     if signal.is_some() {
                         assert!(output.contains("interrupt"), "{output}");
                     } else {

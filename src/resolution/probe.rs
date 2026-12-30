@@ -588,13 +588,14 @@ pub(crate) fn validate_locked_packages(
         if binary_only {
             // Discovery says whether the primary package evaluates at all.
             let evaluates_on_primary = entry.is_none() && package.eval_ok;
-            realize_locked_binary(nix, &context, index, &installables, entry, &label).map_err(
-                |mut error| {
-                    if evaluates_on_primary && error.kind == NixFailureKind::EvalOrBuildFailure {
-                        error.kind = NixFailureKind::PrimaryDryRun;
-                    }
-                    error
-                },
+            realize_locked_binary(
+                nix,
+                &context,
+                index,
+                &installables,
+                entry,
+                evaluates_on_primary,
+                &label,
             )?;
         } else if context.policy.packages.include.contains(&package.attr)
             || package.check_attr != package.attr
@@ -716,11 +717,15 @@ fn realize_locked_binary(
     index: usize,
     installables: &[String],
     entry: Option<&OverrideEntry>,
+    evaluates_on_primary: bool,
     label: &str,
 ) -> Result<(), NixFailure> {
     let plan = nix
         .dry_run_installables(context.cwd, installables)
-        .map_err(|error| {
+        .map_err(|mut error| {
+            if evaluates_on_primary && error.kind == NixFailureKind::EvalOrBuildFailure {
+                error.kind = NixFailureKind::PrimaryDryRun;
+            }
             error.with_context(&format!("could not check binary availability for {label}"))
         })?;
     let builds = if entry.is_some() {

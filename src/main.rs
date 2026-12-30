@@ -17,11 +17,14 @@ fn main() {
             err.exit();
         }
         Err(err) => {
+            if let Some(report) = err.json_report() {
+                anstream::print!("{report}");
+            }
             let err_style = Style::new()
                 .fg_color(Some(anstyle::Color::Ansi(AnsiColor::Red)))
                 .effects(Effects::BOLD);
             anstream::eprintln!("{err_style}error:{err_style:#} {err}");
-            process::exit(1);
+            process::exit(err.exit_code().into());
         }
     }
 }

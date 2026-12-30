@@ -3,7 +3,10 @@
 
 use std::io;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum FailureKind {
     /// Any failure that no other kind describes.
     Failure,

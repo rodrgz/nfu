@@ -3,8 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use super::harness::{
-    TestHarness, archive_fixture, failure, history_path, history_records, json_success,
-    make_flake_lock, nix_calls, removal_reason, rewrite_config, success,
+    TestHarness, archive_fixture, failure, history_path, history_records, json_failure,
+    json_success, make_flake_lock, nix_calls, removal_reason, rewrite_config, run_failure, success,
     verify_concurrent_base_changes, write_stable_override,
 };
 
@@ -277,7 +277,7 @@ fn machine_failures_abort_instead_of_choosing_a_fallback() {
         h.set_state("primary-dry-run", &script);
         let locks = (h.read_flake_lock(), h.read_nfu_lock());
 
-        let stderr = failure(h.run_nfu(&["update"]), 1);
+        let stderr = failure(h.run_nfu(&["update"]), 3);
 
         assert!(stderr.contains(expected), "{stderr}");
         assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks, "{script}");
@@ -387,7 +387,7 @@ esac
     let locks = (h.read_flake_lock(), h.read_nfu_lock());
 
     for args in [&["update", "--dry-run"][..], &["update"]] {
-        let stderr = failure(h.run_nfu(args), 1);
+        let stderr = failure(h.run_nfu(args), 4);
         assert!(
             stderr.contains(
                 "package 'hello' would need a local build with the override of 'qutebrowser' (nixpkgs-stable) applied (hello)"
@@ -462,7 +462,7 @@ fn update_locked_rejects_missing_secondary_input_without_mutating_locks() {
     let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
     let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
     let out = h.run_nfu(&["update", "--locked", "--json"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(4));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("absent"),
         "{}",
@@ -492,7 +492,7 @@ fn update_locked_validates_secondary_base_drv_path_even_with_separate_check_attr
     let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
     let pre_nfu = fs::read(h.repo_dir.join("nfu.lock")).unwrap();
     let out_fail = h.run_nfu(&["update", "--locked", "--json"]);
-    assert_eq!(out_fail.status.code(), Some(1));
+    assert_eq!(out_fail.status.code(), Some(4));
     assert_eq!(fs::read(h.repo_dir.join("flake.lock")).unwrap(), pre_flake);
     assert_eq!(fs::read(h.repo_dir.join("nfu.lock")).unwrap(), pre_nfu);
     assert!(!h.repo_dir.join(".git/nfu/history.jsonl").exists());
@@ -568,7 +568,7 @@ fn update_requires_package_coverage_before_promoting_or_saving_preview() {
             if !flag.is_empty() {
                 h.set_state(flag, "1");
             }
-            let stderr = failure(h.run_nfu(&args), 1);
+            let stderr = run_failure(&h, &args, 1);
             assert!(
                 stderr.contains("host") && stderr.contains(cause),
                 "{stderr}"
@@ -831,7 +831,7 @@ fn update_locked_validates_arguments_and_base() {
 
     fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
     let nfu_lock = h.read_nfu_lock();
-    let missing = failure(h.run_nfu(&["update", "--locked", "--json"]), 1);
+    let missing = json_failure(h.run_nfu(&["update", "--locked", "--json"]), 1);
     assert!(
         missing.contains("flake.lock") && missing.contains("nfu update"),
         "{missing}"
@@ -875,7 +875,7 @@ fn update_explains_secondary_cache_miss() {
     h.set_state("rule-rev-secondary:primary", "cache-miss");
     h.set_state("rule-rev-secondary:stable", "cache-miss");
     let locks = (h.read_flake_lock(), h.read_nfu_lock());
-    let miss = failure(h.run_nfu(&["update", "--json"]), 1);
+    let miss = json_failure(h.run_nfu(&["update", "--json"]), 4);
     assert!(
         miss.contains("nixpkgs-stable")
             && (miss.contains("cache miss") || miss.contains("requires local build")),
@@ -885,7 +885,7 @@ fn update_explains_secondary_cache_miss() {
 
     h.clear_state("rule-rev-secondary:stable");
     h.set_state("secondary-network-error", "1");
-    let network = failure(h.run_nfu(&["update", "--json"]), 1);
+    let network = json_failure(h.run_nfu(&["update", "--json"]), 3);
     assert!(
         network.contains("network") && network.contains("nixpkgs-stable"),
         "{network}"

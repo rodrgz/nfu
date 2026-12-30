@@ -238,7 +238,7 @@ fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
     let locks_before_net = (h.read_flake_lock(), h.read_nfu_lock());
     h.set_state("inconclusive", "1");
     let net_fail = h.run_nfu(&["update", "--json"]);
-    assert_eq!(net_fail.status.code(), Some(1));
+    assert_eq!(net_fail.status.code(), Some(3));
     assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks_before_net);
     h.clear_state("inconclusive");
 

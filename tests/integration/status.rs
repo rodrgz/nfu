@@ -1,6 +1,6 @@
 use std::fs;
 
-use super::harness::{TestHarness, failure, json_success, rewrite_config};
+use super::harness::{TestHarness, json_failure, json_success, rewrite_config};
 
 #[test]
 fn status_tracks_exact_pair_target_and_installable() {
@@ -24,7 +24,7 @@ fn status_tracks_exact_pair_target_and_installable() {
         fs::remove_file(&path).unwrap();
         assert_eq!(status()["lockPairStatus"], "missing", "{name}");
         fs::write(&path, "{invalid").unwrap();
-        let stderr = failure(h.run_nfu(&["status", "--json"]), 1);
+        let stderr = json_failure(h.run_nfu(&["status", "--json"]), 1);
         assert!(stderr.contains(name), "{stderr}");
         fs::write(&path, original).unwrap();
         assert_eq!(status()["lockPairStatus"], "validated", "{name}");

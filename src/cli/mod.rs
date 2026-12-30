@@ -1,6 +1,9 @@
 mod args;
+mod failure;
 mod format;
 mod progress;
+
+pub use self::failure::ExecutionError;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
@@ -11,7 +14,8 @@ use crate::nix::{NixCliAdapter, S3ReleaseArchiveAdapter};
 use crate::shared::observer::RunObserverPort;
 use crate::shared::signal::install_signal_handlers;
 use crate::transaction::{
-    BuildOptions, InitOptions, RollbackOptions, StatusOptions, TransactionDeps, UpdateOptions,
+    BuildOptions, InitOptions, RollbackOptions, StatusOptions, TransactionDeps, TransactionError,
+    UpdateOptions,
 };
 
 use self::args::{Cli, Commands, PackageModeArg};
@@ -35,15 +39,35 @@ pub enum CliError {
     Json(#[from] serde_json::Error),
     /// Discovering the repository or executing the requested command failed.
     #[error(transparent)]
-    Execution(Box<dyn std::error::Error + Send + Sync>),
+    Execution(ExecutionError),
 }
 
 const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = assert_send_sync::<CliError>();
 
 impl CliError {
-    fn execution(error: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::Execution(Box::new(error))
+    /// The status that the process exits with.
+    ///
+    /// Usage errors exit 2, a run that could not decide anything exits 3, a run
+    /// without an acceptable source for some package exits 4, and an
+    /// interrupted run exits 128 plus the signal. Other failures exit 1.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Arguments(_) => 2,
+            Self::Json(_) => 1,
+            Self::Execution(error) => error.exit_code(),
+        }
+    }
+
+    /// What to print on stdout: the JSON error object of a command that failed
+    /// with `--json`.
+    #[must_use]
+    pub fn json_report(&self) -> Option<&str> {
+        match self {
+            Self::Arguments(_) | Self::Json(_) => None,
+            Self::Execution(error) => error.json_report(),
+        }
     }
 }
 
@@ -106,7 +130,8 @@ where
             .into());
     }
 
-    let repo = GitCliAdapter::discover().map_err(CliError::execution)?;
+    let json = command.json();
+    let repo = GitCliAdapter::discover().map_err(|error| failed(error.into(), json))?;
     let nix = NixCliAdapter::new();
     let releases = S3ReleaseArchiveAdapter::with_cache_dir(repo.git_common_dir().join("nfu"));
     let mut history = JsonlHistoryStore::new(repo.git_common_dir());
@@ -132,6 +157,10 @@ where
     dispatch_command(&mut deps, command, cli.verbose)
 }
 
+fn failed(error: TransactionError, json: bool) -> CliError {
+    CliError::Execution(ExecutionError::new(error, json))
+}
+
 fn dispatch_command(
     deps: &mut TransactionDeps<'_, GitCliAdapter>,
     command: Commands,
@@ -155,7 +184,7 @@ fn dispatch_command(
                 validate_baseline,
                 force,
             };
-            let report = deps.init(&opts).map_err(CliError::execution)?;
+            let report = deps.init(&opts).map_err(|error| failed(error, json))?;
             if json {
                 to_pretty_json(&report)
             } else {
@@ -176,7 +205,7 @@ fn dispatch_command(
                 dry_run,
                 verbose: verbose && !json,
             };
-            let report = deps.update(&opts).map_err(CliError::execution)?;
+            let report = deps.update(&opts).map_err(|error| failed(error, json))?;
             if json {
                 to_pretty_json(&report)
             } else {
@@ -193,7 +222,7 @@ fn dispatch_command(
                 out_link,
                 verbose: verbose && !json,
             };
-            let report = deps.build(&opts).map_err(CliError::execution)?;
+            let report = deps.build(&opts).map_err(|error| failed(error, json))?;
             if json {
                 to_pretty_json(&report)
             } else {
@@ -202,7 +231,7 @@ fn dispatch_command(
         }
         Commands::Status { target, json } => {
             let opts = StatusOptions { target };
-            let report = deps.status(&opts).map_err(CliError::execution)?;
+            let report = deps.status(&opts).map_err(|error| failed(error, json))?;
             if json {
                 to_pretty_json(&report)
             } else {
@@ -213,7 +242,7 @@ fn dispatch_command(
             let opts = RollbackOptions {
                 mode: mode.into_mode(),
             };
-            let report = deps.rollback(&opts).map_err(CliError::execution)?;
+            let report = deps.rollback(&opts).map_err(|error| failed(error, json))?;
             if json {
                 to_pretty_json(&report)
             } else {

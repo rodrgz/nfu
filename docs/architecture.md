@@ -49,6 +49,13 @@ Only an evaluation or build failure moves on to the next fallback
 because it says nothing about the package. Messages that Nix retried are
 dropped before a failure is classified.
 
+One `FailureKind` says why a run ended: `failure`, `network`, `machine`,
+`no-acceptable-source` or `interrupted`. It is set where the cause is still
+known, and `TransactionError` carries it to the CLI with the path of the
+diagnostic log. Only `cli/failure.rs` knows exit codes, and it reports any
+failure after a signal as `interrupted`. Matches on the kind have no wildcard
+arm, so a new kind has to be placed.
+
 ## Processes
 
 Each command runs in a new session with no standard input, so it can't prompt.

@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    TestHarness, failure, json_success, reject_non_regular_files, rewrite_config, success,
+    TestHarness, failure, json_failure, json_success, reject_non_regular_files, rewrite_config,
+    run_failure, success,
 };
 #[cfg(target_os = "linux")]
 use super::output::{process_is_running, wait_until};
@@ -59,9 +60,12 @@ fn signals_cleanup_the_isolated_worktree() {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let output = child.wait_with_output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success());
+        let code = match signal {
+            "-INT" => 130,
+            "-TERM" => 143,
+            _ => 129,
+        };
+        let stderr = json_failure(child.wait_with_output().unwrap(), code);
         assert!(stderr.contains("interrupt"), "{stderr}");
         assert!(
             !worktree.parent().unwrap().exists(),
@@ -363,9 +367,7 @@ fn lock_paths_must_stay_inside_the_checkout() {
     ] {
         fs::write(&toml, config.replace("nfu.lock", path)).unwrap();
         let out = h.run_nfu(&["build", "--json"]);
-        assert_eq!(out.status.code(), Some(1), "{path}");
-        assert!(out.stdout.is_empty());
-        let error = String::from_utf8_lossy(&out.stderr);
+        let error = json_failure(out, 1);
         assert!(
             error.contains("lock_file") || error.contains("symbolic link"),
             "{error}"
@@ -544,7 +546,7 @@ fn invalid_nfu_lock_schema_fails_status_update_and_build_without_mutating_locks(
             vec!["update", "--locked", "--json"],
             vec!["build", "--json"],
         ] {
-            let stderr = failure(h.run_nfu(&cmd), 1);
+            let stderr = run_failure(&h, &cmd, 1);
             assert!(
                 stderr.contains(expected_err),
                 "{label} {cmd:?}: expected '{expected_err}' in '{stderr}'"

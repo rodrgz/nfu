@@ -3,8 +3,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
 use super::harness::{
-    FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, archive_fixture, failure, history_path,
-    history_records, json_success, make_flake_lock, nix_calls, rewrite_config,
+    FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, archive_fixture, history_path,
+    history_records, json_failure, json_success, make_flake_lock, nix_calls, rewrite_config,
     stable_override_bytes, success, target_realizations, verify_concurrent_base_changes,
     write_stable_override,
 };
@@ -259,7 +259,7 @@ fn build_readonly_history_fails_before_mutating_locks() {
     fs::set_permissions(&history_path, fs::Permissions::from_mode(0o444)).unwrap();
 
     let out = h.run_nfu(&["build", "--json"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     assert_eq!(
         h.read_nfu_lock(),
         override_lock,
@@ -376,7 +376,7 @@ fn build_rejects_missing_invalid_or_stale_locks() {
             } else {
                 fs::remove_file(&path).unwrap();
             }
-            let stderr = failure(h.run_nfu(&["build", "--json"]), 1);
+            let stderr = json_failure(h.run_nfu(&["build", "--json"]), 1);
             assert!(
                 stderr.contains(name) && stderr.contains("nfu update"),
                 "{stderr}"
@@ -391,7 +391,7 @@ fn build_rejects_missing_invalid_or_stale_locks() {
     }
     let h = TestHarness::new("build-relock");
     h.set_state("relock", "1");
-    let stderr = failure(h.run_nfu(&["build", "--json"]), 1);
+    let stderr = json_failure(h.run_nfu(&["build", "--json"]), 1);
     assert!(
         stderr.contains("new-dep") && stderr.contains("nfu update"),
         "{stderr}"
@@ -426,7 +426,7 @@ fn build_validates_each_discovery_issue_before_publishing_outputs() {
             r#"[{{"attr":"qutebrowser","checkAttr":"qutebrowser","stage":"primary drvPath"}},{second}]"#
         ));
         h.clear_state("nix-calls");
-        let stderr = failure(h.run_nfu(&["build", "--json", "--out-link", "result"]), 1);
+        let stderr = json_failure(h.run_nfu(&["build", "--json", "--out-link", "result"]), 1);
         assert!(
             stderr.contains("host") && stderr.contains(cause),
             "{stderr}"
@@ -470,7 +470,7 @@ fn build_enforces_binary_only_selections() {
     let before = (h.read_flake_lock(), h.read_nfu_lock());
 
     h.set_state("rule-rev-init:stable", "cache-miss");
-    let miss = failure(h.run_nfu(&["build", "--json"]), 1);
+    let miss = json_failure(h.run_nfu(&["build", "--json"]), 4);
     assert!(miss.contains("firefox"), "{miss}");
     assert!(
         miss.contains("cache miss")
@@ -484,7 +484,7 @@ fn build_enforces_binary_only_selections() {
     h.clear_state("rule-rev-init:stable");
     h.clear_state("nix-calls");
     h.set_state("require-binary-only", "1");
-    let failed = failure(h.run_nfu(&["build", "--json"]), 1);
+    let failed = json_failure(h.run_nfu(&["build", "--json"]), 1);
     assert!(
         failed.contains("firefox") && failed.contains("substitute retrieval failed"),
         "{failed}"
@@ -565,7 +565,7 @@ fn build_logs_failed_steps_and_can_retry() {
         if flag == "build-rev-init:primary" {
             h.set_state("fail-target-only", "1");
         }
-        failure(h.run_nfu(&["build", "--json"]), 1);
+        json_failure(h.run_nfu(&["build", "--json"]), 1);
         let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
         assert!(log.contains(cause) && log.contains(step), "{log}");
         assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), before);

@@ -3,7 +3,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 use super::harness::{
-    FIXTURE_OUT_PATH, TestHarness, failure, history_path, json_success, nix_calls,
+    FIXTURE_OUT_PATH, TestHarness, failure, history_path, json_failure, json_success, nix_calls,
     reject_non_regular_files, success, target_realizations,
 };
 
@@ -272,7 +272,7 @@ fn init_accepts_explicit_flake_attr_and_package_root() {
     );
 
     let history_before = fs::read(history_path(&h)).unwrap();
-    let missing = failure(
+    let missing = json_failure(
         h.run_nfu(&[
             "init",
             "--attr",

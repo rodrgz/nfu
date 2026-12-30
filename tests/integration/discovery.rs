@@ -138,7 +138,7 @@ include = ["editor"]
     fs::write(&config_path, &ok_cfg).unwrap();
     h.set_state("missing-editor-in-tools", "1");
     let out_missing_pkg = h.run_nfu(&["update", "--locked", "--json"]);
-    assert_eq!(out_missing_pkg.status.code(), Some(1));
+    assert_eq!(out_missing_pkg.status.code(), Some(4));
     assert!(
         String::from_utf8_lossy(&out_missing_pkg.stderr).contains("editor"),
         "{}",

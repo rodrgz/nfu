@@ -158,7 +158,8 @@ Run `nfu build` to check the current source and configuration.
 ### Flags and automation
 
 All five commands support `--json`. On success, stdout contains one JSON
-object. Errors go to stderr. Use `-h` or `--help` for any command and
+object. Errors go to stderr as text, and with `--json` a failed command also
+prints [one error object](#errors) on stdout. Use `-h` or `--help` for any command and
 `nfu --version` or `nfu -V` for the version. Global `-v` or `--verbose` works
 before or after the command. JSON mode disables live output.
 
@@ -173,11 +174,38 @@ credential helper, or set `access-tokens` in your Nix configuration.
 | `build` | `phase` (`validated`), `outPaths`, `outLinks` (empty by default) |
 | `status` | `lockPairStatus`, `lockPresent` (override lock only), `lastSuccessfulBuild`, `overrides`, `activeCount`, `lastFailureLog` |
 
-| Exit code | Meaning |
-| --- | --- |
-| `0` | The command succeeded. All three valid status states return `0`. |
-| `1` | Execution failed, including invalid configuration, lock or history data, evaluation, build, and I/O errors. |
-| `2` | Invalid CLI usage, such as combining `--locked` with `--input`. |
+#### Errors
+
+| Exit code | `kind` | Meaning |
+| --- | --- | --- |
+| `0` | | The command succeeded. All three valid status states return `0`. |
+| `1` | `failure` | Everything not listed below, such as invalid configuration, lock or history data, a flake or module error, a check or target that fails to build, a concurrent edit, or another run that holds the lock. |
+| `2` | | Invalid CLI usage, such as combining `--locked` with `--input`. |
+| `3` | `network` | The network, a binary cache or the release archive gave no answer. |
+| `3` | `machine` | A command could not start, was killed or left its output open; `git` or `nix` is missing; the dry run of a primary package that evaluates failed; or the file system reported an I/O error. |
+| `4` | `no-acceptable-source` | Every fallback step failed, an override would force another package to be built locally, or `build` needs a binary that the locked source doesn't have. |
+| `129`, `130`, `143` | `interrupted` | `SIGHUP`, `SIGINT` or `SIGTERM` stopped the run. |
+
+Exit `3` means that nothing was decided about the packages, so it makes sense
+to retry once the network or the machine works. Exit `4` means that someone has
+to decide, for example to permit a local build or to wait for a cache.
+
+With `--json`, a failed command prints one object on stdout:
+
+```json
+{
+  "error": {
+    "kind": "no-acceptable-source",
+    "message": "...",
+    "logPath": "/path/to/repo/.git/nfu/last-failure.log"
+  }
+}
+```
+
+`message` is the text on stderr without the note about the log, and `logPath`
+is `null` when nothing was logged. A usage error (exit `2`) stays text, because
+the arguments could not be read. Without `--json`, a failed command prints
+nothing on stdout.
 
 For example, to require a local validation in a Bash script with `jq`, check
 the status field explicitly.
@@ -577,8 +605,10 @@ refuses a flake that sets `inputs.self.submodules = true`.
 
 Ctrl-C, `SIGTERM`, and `SIGHUP` stop the running command and remove the
 temporary worktree. `SIGHUP` stays ignored if it already is, as under `nohup`.
-A second signal kills the running command and exits at once with status 129,
-130, or 143. The next run removes any worktree left behind in this repository.
+The run then exits with 128 plus the number of the first signal: 129, 130,
+or 143. A second signal kills the running command and exits at once with 128
+plus its own number. The next run removes any worktree left behind in this
+repository.
 
 Before writing, `nfu` rechecks `HEAD` and both locks for concurrent edits.
 It writes each file separately. If the second write fails, it tries to

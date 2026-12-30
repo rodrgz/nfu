@@ -4,6 +4,7 @@ mod architecture;
 mod build;
 mod cli;
 mod discovery;
+mod errors;
 mod fast_path;
 mod harness;
 mod init;

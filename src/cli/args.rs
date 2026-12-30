@@ -162,6 +162,19 @@ pub(super) struct RollbackModeArgs {
     input: Option<String>,
 }
 
+impl Commands {
+    /// Whether this run was asked for JSON output.
+    pub(super) const fn json(&self) -> bool {
+        match self {
+            Self::Init { json, .. }
+            | Self::Update { json, .. }
+            | Self::Build { json, .. }
+            | Self::Status { json, .. }
+            | Self::Rollback { json, .. } => *json,
+        }
+    }
+}
+
 impl RollbackModeArgs {
     pub(super) fn into_mode(self) -> RollbackMode {
         if let Some(inp) = self.input {
