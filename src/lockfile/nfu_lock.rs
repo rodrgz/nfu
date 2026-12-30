@@ -8,11 +8,6 @@ use serde_json::{Map, Value};
 use super::flake_lock::{ALLOWED_LOCKED_FIELDS, LockedSource};
 use super::{LockfileError, Result};
 
-const ALLOWED_ROOT_FIELDS: &[&str] = &["version", "targets"];
-const ALLOWED_TARGET_FIELDS: &[&str] = &["overrides"];
-const ALLOWED_INPUT_FIELDS: &[&str] = &["input", "reason", "detail"];
-const ALLOWED_PINNED_FIELDS: &[&str] = &["locked", "reason", "detail"];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum OverrideReason {
@@ -30,13 +25,10 @@ impl OverrideReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "source")]
+#[serde(tag = "source", rename_all = "kebab-case")]
 pub(crate) enum OverrideSource {
-    #[serde(rename = "input")]
     Input { input: String },
-    #[serde(rename = "release")]
     Release { locked: LockedSource },
-    #[serde(rename = "last-known-good")]
     LastKnownGood { locked: LockedSource },
 }
 
@@ -61,7 +53,7 @@ impl OverrideSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawOverrideValue")]
+#[serde(from = "RawOverride")]
 pub(crate) struct OverrideEntry {
     #[serde(flatten)]
     pub(crate) source: OverrideSource,
@@ -71,58 +63,77 @@ pub(crate) struct OverrideEntry {
     pub(crate) detail: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(transparent)]
-struct RawOverrideValue(Value);
-
-impl TryFrom<RawOverrideValue> for OverrideEntry {
-    type Error = LockfileError;
-
-    fn try_from(raw: RawOverrideValue) -> Result<Self> {
-        parse_override_entry("override", raw.0)
-    }
+/// `OverrideEntry` as it is in the file. Serde cannot reject unknown fields of
+/// a flattened enum, so every variant repeats `reason` and `detail`.
+#[derive(Deserialize)]
+#[serde(
+    tag = "source",
+    rename_all = "kebab-case",
+    deny_unknown_fields,
+    expecting = "an object"
+)]
+enum RawOverride {
+    Input {
+        input: String,
+        reason: OverrideReason,
+        #[serde(default)]
+        detail: String,
+    },
+    Release {
+        #[serde(deserialize_with = "strict_locked")]
+        locked: LockedSource,
+        reason: OverrideReason,
+        #[serde(default)]
+        detail: String,
+    },
+    LastKnownGood {
+        #[serde(deserialize_with = "strict_locked")]
+        locked: LockedSource,
+        reason: OverrideReason,
+        #[serde(default)]
+        detail: String,
+    },
 }
 
-#[derive(Debug)]
-struct StrictLockedSource(LockedSource);
-
-impl<'de> Deserialize<'de> for StrictLockedSource {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = BTreeMap::<String, Value>::deserialize(deserializer)?;
-        for key in raw.keys() {
-            if !ALLOWED_LOCKED_FIELDS.contains(&key.as_str()) {
-                return Err(serde::de::Error::custom(format!(
-                    "unexpected field '{key}' in locked source"
-                )));
-            }
+impl From<RawOverride> for OverrideEntry {
+    fn from(raw: RawOverride) -> Self {
+        let (source, reason, detail) = match raw {
+            RawOverride::Input {
+                input,
+                reason,
+                detail,
+            } => (OverrideSource::Input { input }, reason, detail),
+            RawOverride::Release {
+                locked,
+                reason,
+                detail,
+            } => (OverrideSource::Release { locked }, reason, detail),
+            RawOverride::LastKnownGood {
+                locked,
+                reason,
+                detail,
+            } => (OverrideSource::LastKnownGood { locked }, reason, detail),
+        };
+        Self {
+            source,
+            reason,
+            detail,
         }
-        let map: Map<String, Value> = raw.into_iter().collect();
-        LockedSource::from_json(&Value::Object(map))
-            .map(Self)
-            .map_err(serde::de::Error::custom)
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawInputOverride {
-    input: String,
-    reason: OverrideReason,
-    #[serde(default)]
-    detail: String,
-}
+/// A locked source without the metadata that only `flake.lock` may hold.
+fn strict_locked<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<LockedSource, D::Error> {
+    use serde::de::Error as _;
 
-/// A release or last-known-good override, which pins its source.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawPinnedOverride {
-    locked: StrictLockedSource,
-    reason: OverrideReason,
-    #[serde(default)]
-    detail: String,
+    let raw = Value::deserialize(deserializer)?;
+    let mut fields = raw.as_object().into_iter().flat_map(|fields| fields.keys());
+    if let Some(key) = fields.find(|key| !ALLOWED_LOCKED_FIELDS.contains(&key.as_str())) {
+        return Err(D::Error::custom(format!("unknown field `locked.{key}`")));
+    }
+    LockedSource::from_json(&raw).map_err(D::Error::custom)
 }
 
 impl OverrideEntry {
@@ -132,15 +143,26 @@ impl OverrideEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "RawNfuLock")]
+#[serde(try_from = "Value")]
 pub(crate) struct NfuLock {
     version: u32,
     targets: BTreeMap<String, BTreeMap<String, OverrideEntry>>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(transparent)]
-struct RawNfuLock(BTreeMap<String, Value>);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, expecting = "an object")]
+struct RawNfuLock {
+    version: u32,
+    #[serde(default)]
+    targets: BTreeMap<String, RawTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, expecting = "an object")]
+struct RawTarget {
+    #[serde(default)]
+    overrides: BTreeMap<String, OverrideEntry>,
+}
 
 #[derive(Serialize)]
 struct RawTargetOverridesRef<'a> {
@@ -153,164 +175,45 @@ struct RawNfuLockRef<'a> {
     version: u32,
 }
 
-impl TryFrom<RawNfuLock> for NfuLock {
+/// By way of `Value`, which keeps the last of repeated keys, as Nix does.
+impl TryFrom<Value> for NfuLock {
     type Error = LockfileError;
 
-    fn try_from(parsed: RawNfuLock) -> Result<Self> {
-        parse_raw_nfu_lock(parsed.0)
+    fn try_from(json: Value) -> Result<Self> {
+        if has_array_for_object(&json) {
+            return Err(LockfileError::Invalid(
+                "nfu.lock: unexpected array".to_owned(),
+            ));
+        }
+        let raw: RawNfuLock = serde_path_to_error::deserialize(json)
+            .map_err(|error| LockfileError::Invalid(format!("nfu.lock: {error}")))?;
+        let targets = raw.targets.into_iter();
+        Self::new(
+            raw.version,
+            targets
+                .map(|(name, target)| (name, target.overrides))
+                .collect(),
+        )
     }
 }
 
-fn parse_raw_nfu_lock(mut raw: BTreeMap<String, Value>) -> Result<NfuLock> {
-    for key in raw.keys() {
-        if !ALLOWED_ROOT_FIELDS.contains(&key.as_str()) {
-            return Err(LockfileError::Invalid(format!(
-                "nfu.lock: unexpected field '{key}'"
-            )));
-        }
+/// Whether an array stands where the root, a target or an override belongs.
+/// Serde would read it as that object, field by field.
+fn has_array_for_object(root: &Value) -> bool {
+    fn members<'a>(object: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+        let members = object.get(key).and_then(Value::as_object);
+        members.into_iter().flat_map(Map::values)
     }
-
-    let version_value = raw
-        .remove("version")
-        .ok_or_else(|| LockfileError::Invalid("nfu.lock: missing 'version' (expected 1)".into()))?;
-    let version: u32 = serde_json::from_value(version_value)?;
-
-    let targets = match raw.remove("targets") {
-        Some(value) => parse_targets_map(value)?,
-        None => BTreeMap::new(),
-    };
-
-    NfuLock::new(version, targets)
-}
-
-fn parse_targets_map(value: Value) -> Result<BTreeMap<String, BTreeMap<String, OverrideEntry>>> {
-    let Value::Object(targets_obj) = value else {
-        return Err(LockfileError::Invalid(
-            "nfu.lock: 'targets' must be an object".into(),
-        ));
-    };
-    let mut targets = BTreeMap::new();
-    for (target_name, target_value) in targets_obj {
-        let Value::Object(mut target_obj) = target_value else {
-            return Err(LockfileError::Invalid(format!(
-                "nfu.lock: target '{target_name}' must be an object"
-            )));
-        };
-        for key in target_obj.keys() {
-            if !ALLOWED_TARGET_FIELDS.contains(&key.as_str()) {
-                return Err(LockfileError::Invalid(format!(
-                    "nfu.lock: unexpected field 'targets.{target_name}.{key}'"
-                )));
-            }
-        }
-        let overrides = match target_obj.remove("overrides") {
-            Some(ov_val) => {
-                parse_overrides_map(&format!("targets.{target_name}.overrides"), ov_val)?
-            }
-            None => BTreeMap::new(),
-        };
-        targets.insert(target_name, overrides);
-    }
-    Ok(targets)
-}
-
-fn parse_overrides_map(context: &str, value: Value) -> Result<BTreeMap<String, OverrideEntry>> {
-    let Value::Object(overrides_obj) = value else {
-        return Err(LockfileError::Invalid(format!(
-            "nfu.lock: '{context}' must be an object"
-        )));
-    };
-    let mut entries = BTreeMap::new();
-    for (name, entry_val) in overrides_obj {
-        let entry = parse_override_entry(&format!("{context}.{name}"), entry_val)?;
-        entries.insert(name, entry);
-    }
-    Ok(entries)
-}
-
-fn reject_unknown_keys(path: &str, obj: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
-    for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(LockfileError::Invalid(format!(
-                "nfu.lock: unexpected field '{path}.{key}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_strict_locked_keys(path: &str, locked: Option<&Value>) -> Result<()> {
-    if let Some(Value::Object(locked_obj)) = locked {
-        reject_unknown_keys(path, locked_obj, ALLOWED_LOCKED_FIELDS)?;
-    }
-    Ok(())
-}
-
-fn parse_override_entry(path: &str, value: Value) -> Result<OverrideEntry> {
-    let Value::Object(mut obj) = value else {
-        return Err(LockfileError::Invalid(format!(
-            "nfu.lock: override '{path}' must be an object"
-        )));
-    };
-    let source = match obj.remove("source") {
-        Some(Value::String(s)) if !s.is_empty() => s,
-        _ => {
-            return Err(LockfileError::Invalid(format!(
-                "nfu.lock: override '{path}' is missing 'source'"
-            )));
-        }
-    };
-
-    let pinned = |mut obj: Map<String, Value>| -> Result<RawPinnedOverride> {
-        reject_unknown_keys(path, &obj, ALLOWED_PINNED_FIELDS)?;
-        validate_strict_locked_keys(&format!("{path}.locked"), obj.get("locked"))?;
-        Ok(serde_json::from_value(Value::Object(std::mem::take(
-            &mut obj,
-        )))?)
-    };
-    let (source, reason, detail) = match source.as_str() {
-        "input" => {
-            reject_unknown_keys(path, &obj, ALLOWED_INPUT_FIELDS)?;
-            let raw: RawInputOverride = serde_json::from_value(Value::Object(obj))?;
-            (
-                OverrideSource::Input { input: raw.input },
-                raw.reason,
-                raw.detail,
-            )
-        }
-        "release" => {
-            let raw = pinned(obj)?;
-            let locked = raw.locked.0;
-            (OverrideSource::Release { locked }, raw.reason, raw.detail)
-        }
-        "last-known-good" => {
-            let raw = pinned(obj)?;
-            let locked = raw.locked.0;
-            (
-                OverrideSource::LastKnownGood { locked },
-                raw.reason,
-                raw.detail,
-            )
-        }
-        other => {
-            return Err(LockfileError::Invalid(format!(
-                "nfu.lock: override '{path}' has unsupported source '{other}' (expected 'input', 'release' or 'last-known-good')"
-            )));
-        }
-    };
-    Ok(OverrideEntry {
-        source,
-        reason,
-        detail,
-    })
+    root.is_array()
+        || members(root, "targets")
+            .any(|target| target.is_array() || members(target, "overrides").any(Value::is_array))
 }
 
 impl FromStr for NfuLock {
     type Err = LockfileError;
 
     fn from_str(raw: &str) -> Result<Self> {
-        let parsed: RawNfuLock = serde_json::from_str(raw)?;
-        Self::try_from(parsed)
+        Self::try_from(serde_json::from_str::<Value>(raw)?)
     }
 }
 
@@ -628,51 +531,57 @@ mod tests {
     #[test]
     fn rejects_unknown_fields_with_field_paths_across_all_levels() {
         let cases = [
-            (r#"{"version":1,"extra":true}"#, "unexpected field 'extra'"),
-            (r#"{"version":1,"extra":null}"#, "unexpected field 'extra'"),
+            (
+                r#"{"version":1,"extra":true}"#,
+                "extra: unknown field `extra`",
+            ),
+            (
+                r#"{"version":1,"extra":null}"#,
+                "extra: unknown field `extra`",
+            ),
             (
                 r#"{"version":1,"overrides":{}}"#,
-                "unexpected field 'overrides'",
+                "overrides: unknown field `overrides`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{}},"inactive":{"overrides":{},"extra":"nope"}}}"#,
-                "unexpected field 'targets.inactive.extra'",
+                "targets.inactive.extra: unknown field `extra`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"reason":"cache-miss","source":"input","input":"s","extra":1}}}}}"#,
-                "unexpected field 'targets.host.overrides.hello.extra'",
+                "targets.host.overrides.hello: unknown field `extra`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"reason":"cache-miss","source":"input","input":"s","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"}}}}}}"#,
-                "unexpected field 'targets.host.overrides.hello.locked'",
+                "targets.host.overrides.hello: unknown field `locked`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"reason":"cache-miss","source":"input","input":"s","candidateNixpkgsRev":"abc"}}}}}"#,
-                "unexpected field 'targets.host.overrides.hello.candidateNixpkgsRev'",
+                "targets.host.overrides.hello: unknown field `candidateNixpkgsRev`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"input":"s"}}}}}"#,
-                "unexpected field 'targets.host.overrides.hello.input'",
+                "targets.host.overrides.hello: unknown field `input`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"approvedCommit":"deadbeef"}}}}}"#,
-                "unexpected field 'targets.host.overrides.hello.approvedCommit'",
+                "targets.host.overrides.hello: unknown field `approvedCommit`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"reason":"cache-miss","source":"last-known-good","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"approvedCommit":"deadbeef"}}}}}"#,
-                "unexpected field 'targets.host.overrides.hello.approvedCommit'",
+                "targets.host.overrides.hello: unknown field `approvedCommit`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"reason":"cache-miss","source":"last-known-good","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"input":"s"}}}}}"#,
-                "unexpected field 'targets.host.overrides.hello.input'",
+                "targets.host.overrides.hello: unknown field `input`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a","lastModified":1700000000}}}}}}"#,
-                "unexpected field 'targets.host.overrides.hello.locked.lastModified'",
+                "targets.host.overrides.hello: unknown field `locked.lastModified`",
             ),
             (
                 r#"{"version":1,"targets":{"host":{"overrides":{}},"inactive":{"overrides":{"hello":{"reason":"cache-miss","source":"last-known-good","locked":{"type":"path","path":"/tmp/nixpkgs","narHash":"sha256-a","extra":null}}}}}}"#,
-                "unexpected field 'targets.inactive.overrides.hello.locked.extra'",
+                "targets.inactive.overrides.hello: unknown field `locked.extra`",
             ),
         ];
         for (raw, expected) in cases {
@@ -698,12 +607,12 @@ mod tests {
             r#"{"source":"input","input":"nixpkgs-stable","reason":"cache-miss","extra":123}"#;
         let err = serde_json::from_str::<OverrideEntry>(invalid)
             .expect_err("direct OverrideEntry must reject unknown fields");
-        assert!(err.to_string().contains("unexpected field"), "{err}");
+        assert!(err.to_string().contains("unknown field"), "{err}");
 
         let invalid_locked = r#"{"source":"release","reason":"cache-miss","locked":{"type":"path","path":"/a","rev":"1","narHash":"sha256-a","lastModified":1}}"#;
         let err = serde_json::from_str::<OverrideEntry>(invalid_locked)
             .expect_err("direct OverrideEntry must reject unknown locked fields");
-        assert!(err.to_string().contains("unexpected field"), "{err}");
+        assert!(err.to_string().contains("unknown field"), "{err}");
     }
 
     #[test]

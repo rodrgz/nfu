@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "source": "last-known-good",
+          "reason": "cache-miss",
+          "locked": {
+            "type": "github",
+            "owner": "NixOS",
+            "repo": "nixpkgs",
+            "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "narHash": "sha256-test=",
+            "dir": [[]]
+          }
+        }
+      }
+    }
+  }
+}

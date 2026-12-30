@@ -557,7 +557,7 @@ fn rollback_refuses_an_unreadable_lock_and_its_way_out_works() {
 
     let stderr = run_failure(&h, &["rollback"], 1);
     assert!(
-        stderr.contains("nfu.lock at") && stderr.contains("unexpected field 'overrides'"),
+        stderr.contains("nfu.lock at") && stderr.contains("unknown field `overrides`"),
         "{stderr}"
     );
     assert_eq!(h.read_flake_lock(), new_flake);

@@ -1836,7 +1836,7 @@ EOF
 
   local rc=0
   (cd "$dir" && "$NFU_BIN" update) >"$log" 2>&1 || rc=$?
-  if [ "$rc" -ne 1 ] || ! grep -qF "unexpected field 'overrides'" "$log" || ! grep -qF "nix flake update nfu" "$log"; then
+  if [ "$rc" -ne 1 ] || ! grep -qF 'unknown field `overrides`' "$log" || ! grep -qF "nix flake update nfu" "$log"; then
     echo "update should have refused the old lock, got exit $rc:" >&2
     cat "$log" >&2
     return 1
