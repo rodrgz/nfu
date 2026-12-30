@@ -8,7 +8,9 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::harness::{TestHarness, archive_fixture, rewrite_config, write_stable_override};
+use super::harness::{
+    TestHarness, archive_fixture, rewrite_config, success, write_stable_override,
+};
 
 struct Case {
     name: &'static str,
@@ -398,4 +400,84 @@ fn a_usage_error_stays_text_even_with_json() {
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     assert!(!out.stderr.is_empty());
+}
+
+#[test]
+fn repository_discovery_names_its_cause() {
+    let h = harness("discovery");
+    let outside = h.root.join("outside");
+    let empty = h.root.join("no-programs");
+    let bare = h.root.join("without-flake");
+    for directory in [&outside, &empty, &bare] {
+        fs::create_dir(directory).unwrap();
+    }
+    assert!(
+        Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = |directory: &Path, env: &[(&str, &str)]| {
+        let mut command = h.nfu_command(&["status", "--json"]);
+        command
+            .current_dir(directory)
+            .env_remove("FLAKE")
+            .env("GIT_CEILING_DIRECTORIES", &h.root)
+            // The user's settings could trust every repository.
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(env.iter().copied());
+        command.output().unwrap()
+    };
+    let failed = |out: Output, code: i32, kind: &str| {
+        let message = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(code), "{message}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["error"]["kind"], kind, "{report}");
+        message
+    };
+    let hint = "run nfu inside a Git flake repository";
+
+    let message = failed(
+        status(&h.repo_dir, &[("PATH", empty.to_str().unwrap())]),
+        3,
+        "machine",
+    );
+    assert!(message.contains("failed to start 'git'"), "{message}");
+
+    let owned = [("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")];
+    let message = failed(status(&h.repo_dir, &owned), 1, "failure");
+    assert!(message.contains("safe.directory"), "{message}");
+    assert!(!message.contains(hint), "{message}");
+
+    let message = failed(status(&bare, &[]), 1, "failure");
+    assert!(message.contains("flake.nix not found"), "{message}");
+
+    // An empty FLAKE is an unset one.
+    for env in [&[][..], &[("FLAKE", "")][..]] {
+        let message = failed(status(&outside, env), 1, "failure");
+        assert!(message.contains(hint), "{message}");
+        assert!(!message.contains("flake.nix not found"), "{message}");
+    }
+
+    for (flake, cause) in [
+        (h.root.join("absent"), "not an accessible directory"),
+        (outside.clone(), "not a git repository"),
+        (bare, "flake.nix not found"),
+    ] {
+        let flake = flake.to_str().unwrap();
+        let env = [("FLAKE", flake), ("LC_ALL", "C")];
+        let message = failed(status(&outside, &env), 1, "failure");
+        assert!(
+            message.contains(&format!("invalid FLAKE '{flake}'")) && message.contains(cause),
+            "{message}"
+        );
+    }
+
+    // FLAKE is only a fallback for the current directory.
+    let repo = h.repo_dir.to_str().unwrap();
+    success(status(&outside, &[("FLAKE", repo)]));
+    success(status(&h.repo_dir, &[("FLAKE", "/absent")]));
 }

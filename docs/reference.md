@@ -15,7 +15,12 @@
 
 Run `nfu` inside a Git repository with `flake.nix` at the root. From outside
 a Git flake, set `FLAKE` to the repository path. The current Git flake takes
-precedence over `FLAKE`.
+precedence over `FLAKE`, and an empty `FLAKE` counts as unset.
+
+When no repository can be used, the error says why: `git` is missing, Git
+refuses a repository owned by another user (with its `safe.directory` advice),
+the repository has no `flake.nix`, there is no repository, or `FLAKE` names a
+directory that can't be used.
 
 | Command | Effect |
 | --- | --- |

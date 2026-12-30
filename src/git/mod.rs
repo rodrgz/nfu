@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::shared::failure::FailureKind;
 use crate::shared::fs_atomic::{self, FsError};
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
 use crate::shared::run_lock::RunLock;
@@ -94,21 +95,47 @@ pub(crate) struct GitCliAdapter {
 }
 
 impl GitCliAdapter {
+    /// The repository of the current directory, or else the one `FLAKE` names.
     pub(crate) fn discover() -> Result<Self, GitError> {
-        if let Ok(current) = env::current_dir()
-            && let Ok(repository) = Self::from_dir(&current)
-        {
-            return Ok(repository);
+        const HINT: &str = "run nfu inside a Git flake repository (or set FLAKE)";
+        let current = env::current_dir()
+            .map_err(|source| GitError::Message(format!("{HINT}: {source}")))
+            .and_then(|current| Self::from_dir(&current));
+        let error = match current {
+            Ok(repository) => return Ok(repository),
+            // `git` is missing, was killed or was interrupted, which another
+            // directory would not change.
+            Err(error) if error.kind() != FailureKind::Failure => return Err(error),
+            Err(error) => error,
+        };
+        if let Some(flake) = env::var_os("FLAKE").filter(|flake| !flake.is_empty()) {
+            return Self::from_flake_variable(Path::new(&flake));
         }
-        if let Ok(flake) = env::var("FLAKE") {
-            let path = PathBuf::from(flake);
-            if let Ok(repository) = Self::from_dir(&path) {
-                return Ok(repository);
+        Err(match error {
+            // For a repository owned by someone else, Git's advice stands as it
+            // is. Its other messages may be translated, so they are not matched.
+            GitError::CommandFailed { details, .. } if !details.contains("safe.directory") => {
+                GitError::Message(format!("{HINT}: {details}"))
             }
+            error => error,
+        })
+    }
+
+    fn from_flake_variable(path: &Path) -> Result<Self, GitError> {
+        let invalid = |reason: &str| {
+            GitError::Message(format!("invalid FLAKE '{}': {reason}", path.display()))
+        };
+        // Starting `git` in a missing directory fails like a missing `git`.
+        if !path.is_dir() {
+            return Err(invalid("not an accessible directory"));
         }
-        Err(GitError::Message(
-            "run nfu inside a Git flake repository (or set FLAKE)".to_owned(),
-        ))
+        Self::from_dir(path).map_err(|error| {
+            if error.kind() == FailureKind::Failure {
+                invalid(&error.to_string())
+            } else {
+                error
+            }
+        })
     }
 
     pub(crate) fn from_dir(directory: &Path) -> Result<Self, GitError> {
