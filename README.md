@@ -38,8 +38,8 @@ without the CLI or your local history.
 ## Getting started
 
 You'll need Git and Nix 2.34.9 or later with `nix-command` and `flakes`
-enabled. The project provides packages for x86-64 and ARM64 on Linux and
-macOS. CI tests `nfu` with Nix 2.34.9 and 2.36.1 on x86-64 Linux. On macOS it
+enabled. The project provides packages for x86-64 and ARM64 on Linux, and for
+ARM64 on macOS. CI tests `nfu` with Nix 2.34.9 and 2.36.1 on x86-64 Linux. On macOS it
 runs the test suite, which doesn't use a real Nix.
 
 Start a shell with `nfu` on your `PATH` for the rest of this guide.

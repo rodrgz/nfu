@@ -37,6 +37,13 @@ jobs:
         run: git ls-files -z '*.nix' | xargs -0 nix develop -c nixfmt --check
       - name: Run nix flake check
         run: nix flake check -L
+      # The check above only covers the runner's system. With --all-systems it
+      # would fail, because a test imports a derivation during evaluation.
+      - name: Evaluate the package and dev shell of every system
+        run: |
+          # The ${system} below is Nix, not shell.
+          # shellcheck disable=SC2016
+          nix eval --json '.#.' --apply 'flake: builtins.mapAttrs (system: packages: [ packages.default.drvPath flake.devShells.${system}.default.drvPath ]) flake.packages'
       - name: Exercise update and build with real Nix
         run: |
           package="$(nix build --no-link --print-out-paths .#nfu)"
