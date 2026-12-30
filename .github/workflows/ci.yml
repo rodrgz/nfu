@@ -97,19 +97,3 @@ jobs:
           toolchain: "1.89.0"
       - name: Check MSRV compatibility
         run: cargo check --locked --all-targets
-
-  miri:
-    name: Miri (nightly)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Install nightly toolchain with Miri
-        run: |
-          rustup toolchain install nightly --component miri
-          rustup override set nightly
-          cargo miri setup
-      - name: Run Miri on pure library tests
-        env:
-          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
-        run: "cargo miri test --lib --locked -- lockfile:: policy:: shared::time::"

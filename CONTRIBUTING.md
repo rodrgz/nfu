@@ -47,8 +47,7 @@ NFU_BIN="$package/bin/nfu" bash tests/update-build-nix.sh
 ```
 
 The [CI workflow](.github/workflows/ci.yml) runs these checks and the
-real-Nix tests. It also checks the minimum Rust version and runs selected
-tests with Miri.
+real-Nix tests. It also checks the minimum Rust version.
 
 ## Submit a change
 
