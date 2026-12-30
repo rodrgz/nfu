@@ -546,6 +546,9 @@ case "$sub" in
         cp flake.lock "$STATE_DIR/built-flake.lock"
         lock_file=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
         cp "${{lock_file:-nfu.lock}}" "$STATE_DIR/built-nfu.lock"
+        if [ -f "$STATE_DIR/target-build" ]; then
+          . "$STATE_DIR/target-build"
+        fi
         if [ -f "$STATE_DIR/block-build" ]; then
           printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
           while [ ! -f "$STATE_DIR/resume-build" ]; do sleep 0.02; done

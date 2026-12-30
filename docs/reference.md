@@ -187,7 +187,7 @@ credential helper, or set `access-tokens` in your Nix configuration.
 | `1` | `failure` | Everything not listed below, such as invalid configuration, lock or history data, a flake or module error, a check or target that fails to build, a concurrent edit, or another run that holds the lock. |
 | `2` | | Invalid CLI usage, such as combining `--locked` with `--input`. |
 | `3` | `network` | The network, a binary cache or the release archive gave no answer. |
-| `3` | `machine` | A command could not start, was killed or left its output open; `git` or `nix` is missing; the dry run of a primary package that evaluates failed; or the file system reported an I/O error. |
+| `3` | `machine` | A command could not start, was killed or left its output open; `git` or `nix` is missing; Nix reported a full disk or an unreachable daemon; the dry run of a primary package that evaluates failed; or the file system reported an I/O error. |
 | `4` | `no-acceptable-source` | Every fallback step failed, an override would force another package to be built locally, or `build` needs a binary that the locked source doesn't have. |
 | `129`, `130`, `143` | `interrupted` | `SIGHUP`, `SIGINT` or `SIGTERM` stopped the run. |
 

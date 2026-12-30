@@ -1,0 +1,9 @@
+error:
+       … while calling the 'path' builtin
+         at «string»:1:1:
+            1| builtins.path { path = /home/user/src; name = "c"; }
+             | ^
+
+       … while adding path '/home/user/src'
+
+       error: write of 4096 bytes: No space left on device

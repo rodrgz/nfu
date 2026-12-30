@@ -27,6 +27,13 @@ use remote_cache::RemoteCacheMemo;
 
 const LOCKED_METADATA: [&str; 5] = ["flake", "metadata", "--json", "--no-update-lock-file", "."];
 
+/// What Nix reports about its own machine, which says nothing about a package.
+const MACHINE_ERROR_PATTERNS: &[&str] = &[
+    "cannot connect to socket at",
+    "database or disk is full",
+    "no space left on device",
+];
+
 const NETWORK_ERROR_PATTERNS: &[&str] = &[
     "unable to download",
     "couldn't resolve host",
@@ -710,6 +717,25 @@ pub(crate) fn check_command_output(
             stderr,
         });
     }
+    // Only Nix's own `error:` lines: a builder's are quoted after `>` or follow
+    // its name. This wins over a network diagnostic.
+    if !output.status.success()
+        && let Some(line) = stderr.lines().map(str::trim).find(|line| {
+            line.starts_with("error:")
+                && MACHINE_ERROR_PATTERNS
+                    .iter()
+                    .any(|pattern| contains_ascii_ci(line, pattern))
+        })
+    {
+        return Err(NixFailure {
+            kind: NixFailureKind::Infrastructure,
+            command: command(),
+            exit_code: output.status.code(),
+            summary: line.to_owned(),
+            stdout,
+            stderr,
+        });
+    }
     if !output.status.success()
         && let Some(line) = stderr.lines().map(str::trim).find(|line| {
             line.contains("allow-import-from-derivation") && line.contains("is disabled")
@@ -1047,6 +1073,36 @@ mod tests {
             classify(1, &stderr),
             Err(NixFailureKind::NetworkInconclusive)
         );
+    }
+
+    #[test]
+    fn real_machine_failures_are_not_about_the_package() {
+        for stderr in [
+            nix_output!("daemon-unreachable"),
+            nix_output!("disk-full"),
+            nix_output!("disk-full-writing"),
+        ] {
+            assert_eq!(
+                classify(1, stderr),
+                Err(NixFailureKind::Infrastructure),
+                "{stderr}"
+            );
+            // It wins over a network diagnostic.
+            let both = [nix_output!("cache-failed-exit-1"), stderr].concat();
+            assert_eq!(classify(1, &both), Err(NixFailureKind::Infrastructure));
+        }
+        // What a builder says about its own disk is about the package.
+        for quoted in [
+            "       > error: No space left on device\n",
+            "editor> error: cannot connect to socket at /tmp/s\n",
+        ] {
+            let stderr = [nix_output!("builder-failure"), quoted].concat();
+            assert_eq!(
+                classify(1, &stderr),
+                Err(NixFailureKind::EvalOrBuildFailure),
+                "{stderr}"
+            );
+        }
     }
 
     #[test]

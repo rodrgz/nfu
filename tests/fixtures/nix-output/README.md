@@ -20,5 +20,6 @@ builder exits 1.
 | `http-401.stderr` | 1 | The cache refuses the request |
 | `daemon-unreachable.stderr` | 1 | Nothing listens on the daemon socket |
 | `disk-full.stderr` | 1 | The store is on a full disk |
+| `disk-full-writing.stderr` | 1 | The disk fills up while `nix eval` adds a path to the store |
 | `builder-failure.stderr` | 1 | A builder fails; its log quotes a retry note |
 | `builder-failure-verbose.stderr` | 1 | The same with `-L`; its log says "retrying in" |

@@ -87,6 +87,28 @@ fn failed_primary_dry_run() -> (TestHarness, Option<PathBuf>) {
     (h, None)
 }
 
+/// Makes the fake Nix fail as it recorded from a real one.
+fn fail_as_recorded(h: &TestHarness, state: &str, fixture: &str) {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/nix-output");
+    h.set_state(
+        state,
+        &format!("cat '{fixtures}/{fixture}.stderr' >&2; exit 1"),
+    );
+}
+
+fn full_disk_in_a_fallback_step() -> (TestHarness, Option<PathBuf>) {
+    let h = harness("fallback-disk");
+    h.set_state("rule-rev-E:primary", "cache-miss");
+    fail_as_recorded(&h, "override-dry-run", "disk-full-writing");
+    (h, None)
+}
+
+fn daemon_gone_during_a_build() -> (TestHarness, Option<PathBuf>) {
+    let h = harness("build-daemon");
+    fail_as_recorded(&h, "target-build", "daemon-unreachable");
+    (h, None)
+}
+
 fn missing_nix() -> (TestHarness, Option<PathBuf>) {
     let h = harness("missing-nix");
     let path = h.root.join("only-git");
@@ -227,6 +249,24 @@ const CASES: &[Case] = &[
         name: "missing nix",
         args: &["update"],
         setup: missing_nix,
+        signal: None,
+        kind: "machine",
+        code: 3,
+        logged: true,
+    },
+    Case {
+        name: "full disk in a fallback step",
+        args: &["update"],
+        setup: full_disk_in_a_fallback_step,
+        signal: None,
+        kind: "machine",
+        code: 3,
+        logged: true,
+    },
+    Case {
+        name: "daemon gone during a build",
+        args: &["build"],
+        setup: daemon_gone_during_a_build,
         signal: None,
         kind: "machine",
         code: 3,
