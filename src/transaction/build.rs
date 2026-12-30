@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::history::{
     ApprovedBuildRecord, BuildIdentity, HistoryCommitError, PackageHistoryEntry, PackageSource,
 };
-use crate::lockfile::{FlakeLock, LockedSource, OverrideEntry, OverrideSource};
+use crate::lockfile::{FlakeLock, OverrideEntry, OverrideSource};
 use crate::policy::{ManagedPackage, RepoConfig, TargetConfig};
 use crate::resolution::{
     LockedPackages, resolve_effective_policy, validate_locked_packages, verify_primary_input_locked,
@@ -266,19 +266,13 @@ pub(super) fn build_history_record(
                 Some(locked.clone()),
             ),
         };
-        let pin = if source == PackageSource::Primary {
-            primary_locked.as_ref()
-        } else {
-            locked.as_ref()
-        };
         entries.insert(
             package.attr.clone(),
             PackageHistoryEntry {
-                rev: pin.and_then(LockedSource::rev).map(str::to_owned),
                 locked,
                 source,
                 version: package.version.clone(),
-                input: Some(input.to_owned()),
+                input: input.to_owned(),
             },
         );
     }
@@ -286,9 +280,8 @@ pub(super) fn build_history_record(
         schema_version: 1,
         validated_at: now_utc_iso8601(),
         target: target.name.clone(),
-        installable: Some(target.build_installable()),
-        identity: Some(identity),
-        commit: None,
+        installable: target.build_installable(),
+        identity,
         primary_input: primary_input.to_owned(),
         primary_locked,
         packages: entries,

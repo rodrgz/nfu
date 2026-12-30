@@ -991,7 +991,7 @@ fn candidate_for_step(
             )
         }
         FallbackStep::LastKnownGood => {
-            let Some(record) = context
+            let Some(locked) = context
                 .history
                 .last_working_primary(&context.target.name, &policy.inputs.primary, &pkg.attr)
                 .map_err(|e| {
@@ -999,26 +999,13 @@ fn candidate_for_step(
                     EvalDiag::from_error(e, kind)
                 })?
             else {
-                if context.verbose {
-                    let diagnostic = context.history.primary_history_diagnostic(
-                        &context.target.name,
-                        &policy.inputs.primary,
-                        &pkg.attr,
-                    );
-                    context.observer.emit(RunEvent::Verbose(&diagnostic));
-                }
                 return Ok(Candidate::Skip(format!(
                     "no validated primary revision in local history for '{}'",
                     policy.inputs.primary
                 )));
             };
-            let label = format!("last-known-good ({})", record.locked.short_rev());
-            (
-                Some(OverrideSource::LastKnownGood {
-                    locked: record.locked,
-                }),
-                label,
-            )
+            let label = format!("last-known-good ({})", locked.short_rev());
+            (Some(OverrideSource::LastKnownGood { locked }), label)
         }
         FallbackStep::Cache(_) => {
             let channel = context

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::history::{
     ApprovedBuildRecord, BuildIdentity, HistoryCommitError, HistoryError, HistoryLedgerPort,
-    HistoryReadPort, LastKnownGood, PreparedHistoryAppend, Validation,
+    HistoryReadPort, PreparedHistoryAppend, Validation,
 };
 use crate::lockfile::{
     FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideReason, OverrideSource,
@@ -364,15 +364,15 @@ impl HistoryReadPort for TestHistory {
         _: &str,
         _: &str,
         _: &str,
-    ) -> Result<Option<LastKnownGood>, HistoryError> {
+    ) -> Result<Option<LockedSource>, HistoryError> {
         self.lookups.set(self.lookups.get() + 1);
-        Ok(Some(LastKnownGood {
-            locked: LockedSource::from_json(&serde_json::json!({
+        Ok(Some(
+            LockedSource::from_json(&serde_json::json!({
                 "type": "github", "owner": "NixOS", "repo": "nixpkgs",
                 "rev": "known-good", "narHash": "sha256-good="
             }))
             .unwrap(),
-        }))
+        ))
     }
 
     fn latest_for_target(&self, _: &str) -> Result<Option<ApprovedBuildRecord>, HistoryError> {

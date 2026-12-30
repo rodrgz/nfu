@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::history::{
     ApprovedBuildRecord, BuildIdentity, HistoryCommitError, HistoryError, HistoryLedgerPort,
-    HistoryReadPort, LastKnownGood, PreparedHistoryAppend, Validation,
+    HistoryReadPort, PreparedHistoryAppend, Validation,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
@@ -300,14 +300,14 @@ impl HistoryReadPort for MemoryHistory {
         target: &str,
         primary: &str,
         package: &str,
-    ) -> std::result::Result<Option<LastKnownGood>, HistoryError> {
+    ) -> std::result::Result<Option<LockedSource>, HistoryError> {
         for rec in self.records.iter().rev() {
             if rec.target == target
                 && rec.primary_input == primary
                 && let Some(entry) = rec.packages.get(package)
                 && let Some(approved) = rec.approved_primary(entry)
             {
-                return Ok(Some(approved));
+                return Ok(Some(approved.clone()));
             }
         }
         Ok(None)
@@ -333,8 +333,8 @@ impl HistoryReadPort for MemoryHistory {
     ) -> std::result::Result<Validation, HistoryError> {
         let validated = self.records.iter().any(|record| {
             record.target == target
-                && record.installable.as_deref() == Some(installable)
-                && record.identity.as_ref() == Some(identity)
+                && record.installable == installable
+                && record.identity == *identity
         });
         Ok(if validated {
             Validation::Validated
@@ -767,10 +767,9 @@ fn seeded_history(target: &str) -> MemoryHistory {
         schema_version: 1,
         validated_at: "2026-12-26T00:00:00Z".to_string(),
         target: target.to_string(),
-        commit: None,
         primary_input: "nixpkgs".to_string(),
-        installable: None,
-        identity: None,
+        installable: String::new(),
+        identity: BuildIdentity::new("", &BTreeMap::new(), "0".repeat(64)).unwrap(),
         primary_locked: Some(base.root_input_locked("nixpkgs").unwrap()),
         packages: BTreeMap::new(),
     });
@@ -913,7 +912,6 @@ fn build_seeds_last_known_good_and_update_preserves_approval() {
 
     assert_eq!(report.phase, RunPhase::Prepared);
     assert_eq!(history.records.len(), 1);
-    assert!(history.records[0].commit.is_none());
     assert!(matches!(
         &report.targets["host"].active_overrides["firefox"].source,
         OverrideSource::LastKnownGood { locked } if locked.rev() == Some("base")
@@ -1141,7 +1139,7 @@ fn build_history_record_requires_resolvable_input_override() {
     .expect("valid input override must build history record");
     let entry = &record.packages["editor"];
     assert_eq!(entry.source, PackageSource::Input);
-    assert_eq!(entry.input.as_deref(), Some("nixpkgs-stable"));
+    assert_eq!(entry.input, "nixpkgs-stable");
     assert_eq!(
         entry.locked,
         Some(flake_lock.root_input_locked("nixpkgs-stable").unwrap())

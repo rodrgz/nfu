@@ -33,7 +33,7 @@ fn stable_build_preserves_previous_primary_approval() {
     let primary = history_records(&h);
     assert_eq!(primary.len(), 1);
     assert_eq!(primary[0]["packages"]["qutebrowser"]["source"], "primary");
-    assert_eq!(primary[0]["packages"]["qutebrowser"]["rev"], "rev-A");
+    assert_eq!(primary[0]["primaryLocked"]["rev"], "rev-A");
 
     // Attempt B: primary and last-known-good cache-miss, stable passes -> Lock B + stable override.
     h.set_next_flake_lock("rev-B", "sha256-hash-B=", "other-B");

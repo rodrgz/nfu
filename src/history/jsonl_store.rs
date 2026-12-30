@@ -1,15 +1,15 @@
 use std::cell::{Ref, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::lockfile::LockedSource;
 use crate::shared::fs_atomic::{FsError, file_hash};
 
 use super::{
     ApprovedBuildRecord, BuildIdentity, HistoryCommitError, HistoryError, HistoryLedgerPort,
-    HistoryReadPort, LastKnownGood, Result, Validation,
+    HistoryReadPort, PackageSource, Result, Validation,
 };
 
 /// Open, validated history handle ready to record an approval.
@@ -40,8 +40,7 @@ impl Drop for PreparedFile {
     }
 }
 
-type InputCountsByPackage = HashMap<String, BTreeMap<String, usize>>;
-type PrimaryByInputPackage = HashMap<String, HashMap<String, LastKnownGood>>;
+type PrimaryByInputPackage = HashMap<String, HashMap<String, LockedSource>>;
 type ValidationsByInstallable = HashMap<String, HashSet<BuildIdentity>>;
 
 /// How many line numbers the warning about skipped lines lists.
@@ -77,8 +76,11 @@ fn parse_record(line: &[u8]) -> std::result::Result<ApprovedBuildRecord, String>
             .map_or(message.as_str(), |(reason, _)| reason)
             .to_owned()
     })?;
-    if record.primary_locked.is_none() && !record.packages.is_empty() {
-        return Err("package history requires primaryLocked".to_owned());
+    let pinless = record.packages.values().any(|entry| {
+        entry.source != PackageSource::Input && record.approved_primary(entry).is_none()
+    });
+    if pinless {
+        return Err("a package requires a 'locked' source pin".to_owned());
     }
     Ok(record)
 }
@@ -87,42 +89,29 @@ fn parse_record(line: &[u8]) -> std::result::Result<ApprovedBuildRecord, String>
 struct HistoryIndex {
     skipped: Option<SkippedLines>,
     latest_by_target: HashMap<String, ApprovedBuildRecord>,
-    inputs_by_target: HashMap<String, InputCountsByPackage>,
     primary_by_target: HashMap<String, PrimaryByInputPackage>,
     validations_by_target: HashMap<String, ValidationsByInstallable>,
 }
 
 impl HistoryIndex {
     fn insert(&mut self, record: ApprovedBuildRecord) {
-        let target_inputs = self
-            .inputs_by_target
+        let primary = self
+            .primary_by_target
             .entry(record.target.clone())
+            .or_default()
+            .entry(record.primary_input.clone())
             .or_default();
         for (package, entry) in &record.packages {
-            let input = entry.input.as_deref().unwrap_or(&record.primary_input);
-            *target_inputs
-                .entry(package.clone())
-                .or_default()
-                .entry(input.to_owned())
-                .or_default() += 1;
-            if let Some(approved) = record.approved_primary(entry) {
-                let packages = self
-                    .primary_by_target
-                    .entry(record.target.clone())
-                    .or_default()
-                    .entry(record.primary_input.clone())
-                    .or_default();
-                packages.insert(package.clone(), approved);
+            if let Some(locked) = record.approved_primary(entry) {
+                primary.insert(package.clone(), locked.clone());
             }
         }
-        if let (Some(installable), Some(identity)) = (&record.installable, &record.identity) {
-            self.validations_by_target
-                .entry(record.target.clone())
-                .or_default()
-                .entry(installable.clone())
-                .or_default()
-                .insert(identity.clone());
-        }
+        self.validations_by_target
+            .entry(record.target.clone())
+            .or_default()
+            .entry(record.installable.clone())
+            .or_default()
+            .insert(record.identity.clone());
         self.latest_by_target.insert(record.target.clone(), record);
     }
 }
@@ -227,7 +216,7 @@ impl HistoryReadPort for JsonlHistoryStore {
         target: &str,
         primary: &str,
         package: &str,
-    ) -> Result<Option<LastKnownGood>> {
+    ) -> Result<Option<LockedSource>> {
         let index = self.load_index()?;
         Ok(index
             .primary_by_target
@@ -235,28 +224,6 @@ impl HistoryReadPort for JsonlHistoryStore {
             .and_then(|by_input| by_input.get(primary))
             .and_then(|packages| packages.get(package))
             .cloned())
-    }
-
-    fn primary_history_diagnostic(&self, target: &str, primary: &str, package: &str) -> String {
-        let Ok(index) = self.load_index() else {
-            return format!("no package history available for primary '{primary}'");
-        };
-        let counts = index
-            .inputs_by_target
-            .get(target)
-            .and_then(|by_pkg| by_pkg.get(package));
-        let mut total = 0usize;
-        let mut sources = String::new();
-        for (input, count) in counts.into_iter().flatten() {
-            total += count;
-            if !sources.is_empty() {
-                sources.push_str(", ");
-            }
-            let _ = write!(sources, "{input}: {count}");
-        }
-        format!(
-            "[{target}/{package}] {total} history record(s) [{sources}], no validated revision for primary '{primary}'"
-        )
     }
 
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>> {
@@ -402,9 +369,9 @@ impl HistoryLedgerPort for JsonlHistoryStore {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
-    use crate::history::PackageSource;
-    use crate::lockfile::LockedSource;
 
     fn locked() -> LockedSource {
         serde_json::from_value(serde_json::json!({
@@ -417,6 +384,16 @@ mod tests {
         .expect("valid locked source")
     }
 
+    impl JsonlHistoryStore {
+        fn append(
+            &mut self,
+            record: &ApprovedBuildRecord,
+        ) -> std::result::Result<(), HistoryCommitError> {
+            let prepared = self.prepare_append().unwrap();
+            self.commit_append(prepared, record)
+        }
+    }
+
     fn record(source: PackageSource, package: &str) -> ApprovedBuildRecord {
         let mut packages = BTreeMap::new();
         packages.insert(
@@ -424,8 +401,7 @@ mod tests {
             super::super::PackageHistoryEntry {
                 source,
                 version: "1".to_string(),
-                input: None,
-                rev: None,
+                input: "nixpkgs".to_string(),
                 locked: None,
             },
         );
@@ -433,9 +409,8 @@ mod tests {
             schema_version: 1,
             validated_at: "2026-12-25T00:00:00Z".to_string(),
             target: "host".to_string(),
-            installable: None,
-            identity: None,
-            commit: Some("deadbeef".to_string()),
+            installable: ".#host".to_string(),
+            identity: BuildIdentity::new("", &BTreeMap::new(), "0".repeat(64)).unwrap(),
             primary_input: "nixpkgs".to_string(),
             primary_locked: Some(locked()),
             packages,
@@ -456,12 +431,10 @@ mod tests {
         release.packages.get_mut("qutebrowser").unwrap().locked = Some(locked());
         store.append(&release).unwrap();
         let mut reused = release.clone();
-        reused.commit = Some("reused".into());
         reused.packages.get_mut("qutebrowser").unwrap().source = PackageSource::LastKnownGood;
         store.append(&reused).unwrap();
         let mut secondary = record(PackageSource::Input, "qutebrowser");
-        secondary.commit = Some("later".into());
-        secondary.packages.get_mut("qutebrowser").unwrap().input = Some("nixpkgs-stable".into());
+        secondary.packages.get_mut("qutebrowser").unwrap().input = "nixpkgs-stable".into();
         store.append(&secondary).unwrap();
 
         let store = JsonlHistoryStore::new(temp.path());
@@ -469,7 +442,7 @@ mod tests {
             .last_working_primary("host", "nixpkgs", "qutebrowser")
             .unwrap()
             .unwrap();
-        assert_eq!(lkg.locked, locked());
+        assert_eq!(lkg, locked());
         assert!(
             store
                 .last_working_primary("host", "other", "qutebrowser")
@@ -491,30 +464,17 @@ mod tests {
     }
 
     #[test]
-    fn counts_input_records_without_approving_the_primary() {
+    fn input_records_do_not_approve_the_primary() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = JsonlHistoryStore::new(temp.path());
-        let mut secondary = record(PackageSource::Input, "fclones");
-        secondary.packages.get_mut("fclones").unwrap().input = Some("nixpkgs-stable".into());
-        for _ in 0..15 {
-            store.append(&secondary).unwrap();
-        }
-        let store = JsonlHistoryStore::new(temp.path());
-        assert!(
-            store
-                .primary_history_diagnostic("host", "nixpkgs", "fclones")
-                .contains("15 history record(s) [nixpkgs-stable: 15]")
-        );
+        store
+            .append(&record(PackageSource::Input, "fclones"))
+            .unwrap();
         assert!(
             store
                 .last_working_primary("host", "nixpkgs", "fclones")
                 .unwrap()
                 .is_none()
-        );
-        let message = store.primary_history_diagnostic("host", "nixpkgs", "fclones");
-        assert!(
-            message.contains("15 history record(s) [nixpkgs-stable: 15]"),
-            "{message}"
         );
     }
 
@@ -546,16 +506,11 @@ mod tests {
     }
 
     #[test]
-    fn a_receipt_without_an_identity_still_serves_last_known_good() {
+    fn a_receipt_without_an_identity_is_skipped_with_a_warning() {
         let temp = tempfile::tempdir().unwrap();
         let store = JsonlHistoryStore::new(temp.path());
-        let mut old = record(PackageSource::Primary, "hello");
-        old.installable = Some("host".to_owned());
-        let mut line = serde_json::to_value(&old).unwrap();
-        // What an earlier nfu wrote where the identity is now.
-        line["lockPair"] = serde_json::json!({
-            "flakeLockBlake3": "0".repeat(64), "nfuLockBlake3": "0".repeat(64),
-        });
+        let mut line = serde_json::to_value(record(PackageSource::Primary, "hello")).unwrap();
+        line.as_object_mut().unwrap().remove("identity");
         store.ensure_dir().unwrap();
         std::fs::write(store.history_path(), format!("{line}\n")).unwrap();
 
@@ -563,40 +518,33 @@ mod tests {
             store
                 .last_working_primary("host", "nixpkgs", "hello")
                 .unwrap()
-                .is_some()
+                .is_none()
         );
-        assert!(store.warning().is_none());
-        let identity = BuildIdentity::new("", &BTreeMap::new(), "0".repeat(64)).unwrap();
-        assert_eq!(
-            store.validation("host", "host", &identity).unwrap(),
-            Validation::Unknown
-        );
+        assert!(store.warning().unwrap().contains("identity"));
     }
 
     #[test]
     fn non_primary_record_does_not_replace_primary_lookup() {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut store = JsonlHistoryStore::new(temp.path());
-        let mut primary = record(PackageSource::Primary, "hello");
-        primary.commit = Some("primary-commit".to_string());
+        let primary = record(PackageSource::Primary, "hello");
         store.append(&primary).expect("append primary");
         let mut fallback = record(PackageSource::Input, "hello");
-        fallback.commit = Some("fallback-commit".to_string());
+        fallback.validated_at = "later".to_string();
         store.append(&fallback).expect("append fallback");
 
         let lkg = store
             .last_working_primary("host", "nixpkgs", "hello")
             .expect("indexed lookup")
             .expect("primary record");
-        assert_eq!(lkg.locked, locked());
+        assert_eq!(lkg, locked());
         assert_eq!(
             store
                 .latest_for_target("host")
                 .expect("latest lookup")
                 .expect("latest record")
-                .commit
-                .as_deref(),
-            Some("fallback-commit")
+                .validated_at,
+            "later"
         );
     }
 
@@ -611,24 +559,6 @@ mod tests {
             parsed.packages["hello"].source,
             PackageSource::LastKnownGood
         );
-    }
-
-    #[test]
-    fn commitless_and_legacy_records_resolve_last_working_primary() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut store = JsonlHistoryStore::new(temp.path());
-        let mut commitless = record(PackageSource::Primary, "hello");
-        commitless.commit = None;
-        let serialized = serde_json::to_string(&commitless).expect("serialize");
-        assert!(!serialized.contains("\"commit\""));
-        store.append(&commitless).expect("append commitless");
-
-        let reloaded = JsonlHistoryStore::new(temp.path());
-        let lkg = reloaded
-            .last_working_primary("host", "nixpkgs", "hello")
-            .expect("lookup")
-            .expect("entry");
-        assert_eq!(lkg.locked, locked());
     }
 
     #[test]
@@ -797,6 +727,12 @@ mod tests {
 
     #[test]
     fn skips_pinless_release_and_lkg_entries_while_accepting_primary() {
+        let zeros = "0".repeat(64);
+        let identity = serde_json::json!({
+            "flakeLockBlake3": zeros,
+            "overridesBlake3": zeros,
+            "sourceBlake3": zeros,
+        });
         for source in ["last-known-good", "release"] {
             let temp = tempfile::tempdir().unwrap();
             let store = JsonlHistoryStore::new(temp.path());
@@ -805,7 +741,8 @@ mod tests {
                 "schemaVersion": 1,
                 "validatedAt": "2026-12-25T00:00:00Z",
                 "target": "host",
-                "commit": "deadbeef",
+                "installable": ".#host",
+                "identity": identity,
                 "primaryInput": "nixpkgs",
                 "primaryLocked": {
                     "type": "github",
@@ -816,7 +753,7 @@ mod tests {
                 },
                 "packages": {
                     "hello": {
-                        "source": source
+                        "source": source, "input": "nixpkgs"
                     }
                 }
             });
@@ -835,7 +772,7 @@ mod tests {
             );
         }
 
-        // Primary entry with `locked: null` and `commit: null` is accepted and resolves via primary_locked.
+        // Primary entry with `locked: null` is accepted and resolves via primary_locked.
         let temp = tempfile::tempdir().unwrap();
         let store = JsonlHistoryStore::new(temp.path());
         store.ensure_dir().unwrap();
@@ -843,7 +780,8 @@ mod tests {
             "schemaVersion": 1,
             "validatedAt": "2026-12-25T00:00:00Z",
             "target": "host",
-            "commit": null,
+            "installable": ".#host",
+            "identity": identity,
             "primaryInput": "nixpkgs",
             "primaryLocked": {
                 "type": "github",
@@ -855,6 +793,7 @@ mod tests {
             "packages": {
                 "hello": {
                     "source": "primary",
+                    "input": "nixpkgs",
                     "locked": null
                 }
             }
@@ -864,6 +803,6 @@ mod tests {
             .last_working_primary("host", "nixpkgs", "hello")
             .expect("primary history should load")
             .expect("primary entry resolves");
-        assert_eq!(lkg.locked, locked());
+        assert_eq!(lkg, locked());
     }
 }
