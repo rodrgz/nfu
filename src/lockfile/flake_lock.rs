@@ -292,6 +292,7 @@ impl FlakeLock {
         LockedSource::from_json(locked)
     }
 
+    #[cfg(test)]
     pub(crate) fn root_input_rev(&self, input_name: &str) -> Option<String> {
         self.root_input_locked(input_name)
             .ok()

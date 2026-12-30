@@ -1,10 +1,15 @@
 {
-  "overrides": {
-    "hello": {
-      "source": "last-known-good",
-      "locked": {
-        "type": "tarball",
-        "narHash": "sha256-tarball="
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "locked": {
+            "narHash": "sha256-tarball=",
+            "type": "tarball"
+          },
+          "reason": "cache-miss",
+          "source": "last-known-good"
+        }
       }
     }
   },

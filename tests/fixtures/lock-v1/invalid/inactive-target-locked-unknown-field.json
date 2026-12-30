@@ -1,5 +1,4 @@
 {
-  "overrides": {},
   "targets": {
     "host": {
       "overrides": {}
@@ -13,6 +12,7 @@
             "path": "/example/nixpkgs",
             "type": "path"
           },
+          "reason": "cache-miss",
           "source": "last-known-good"
         }
       }

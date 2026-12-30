@@ -1,11 +1,11 @@
 {
-  "overrides": {},
   "targets": {
     "host": {
       "overrides": {
         "hello": {
-          "source": "input",
-          "input": " \t "
+          "input": " \t ",
+          "reason": "cache-miss",
+          "source": "input"
         }
       }
     }

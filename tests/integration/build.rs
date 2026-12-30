@@ -307,8 +307,8 @@ fn build_readonly_history_fails_before_mutating_locks() {
     }
 
     let h = TestHarness::new("readonly-history");
-    let override_lock = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
-    fs::write(h.repo_dir.join("nfu.lock"), override_lock).unwrap();
+    let override_lock = format!("{}\n", stable_override_bytes("qutebrowser"));
+    fs::write(h.repo_dir.join("nfu.lock"), &override_lock).unwrap();
     h.git(&["commit", "-am", "chore: seed removable override"]);
 
     let nfu_dir = h.repo_dir.join(".git/nfu");

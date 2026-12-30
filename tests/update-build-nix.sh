@@ -13,7 +13,7 @@ fi
 run_groups() {
   # Every case in run_case() belongs to one group.
   local groups=(
-    "update_allows_ifd_by_default build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
+    "update_allows_ifd_by_default a_lock_from_another_version_is_replaced_by_the_printed_command build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
     "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
     "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
@@ -118,7 +118,7 @@ enable = false
 mode = "explicit"
 include = []
 EOF
-  printf '{\n  "overrides": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
+  printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
   git -C "$dir" add flake.nix nfu.toml nfu.lock
   (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
@@ -550,7 +550,7 @@ enable = false
 mode = "explicit"
 include = []
 EOF
-  printf '{\n  "overrides": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
+  printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
   git -C "$dir" add flake.nix host1.nix nfu.toml nfu.lock
   (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
@@ -623,6 +623,7 @@ EOF
           (nfu.lib.mkOverlay {
             inherit inputs;
             lockFile = ./nfu.lock;
+            target = "withOverlay";
           })
         ];
       };
@@ -667,11 +668,24 @@ include = ["hello"]
 EOF
   cat > "$dir/nfu.lock" <<'EOF'
 {
-  "overrides": {
-    "hello": {
-      "input": "stable",
-      "reason": "cache-miss",
-      "source": "input"
+  "targets": {
+    "withOverlay": {
+      "overrides": {
+        "hello": {
+          "input": "stable",
+          "reason": "cache-miss",
+          "source": "input"
+        }
+      }
+    },
+    "withoutOverlay": {
+      "overrides": {
+        "hello": {
+          "input": "stable",
+          "reason": "cache-miss",
+          "source": "input"
+        }
+      }
     }
   },
   "version": 1
@@ -832,6 +846,7 @@ EOF
           ((import nfu).mkOverlay {
             inherit inputs;
             lockFile = ./nfu.lock;
+            target = "user";
           })
         ];
       };
@@ -885,7 +900,7 @@ order = ["primary", "secondary"]
 [packages]
 mode = "auto"
 EOF
-  printf '{\n  "overrides": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
+  printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
   git -C "$dir" add flake.nix nfu.toml nfu.lock
   (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
@@ -944,7 +959,7 @@ upd = json.loads(sys.argv[1])
 assert upd["phase"] == "prepared", upd
 with open(sys.argv[2], "r", encoding="utf-8") as fh:
     lock = json.load(fh)
-hello = lock["overrides"]["hello"]
+hello = lock["targets"]["user"]["overrides"]["hello"]
 if sys.argv[3] == "last_known_good":
     assert hello["source"] == "last-known-good", lock
     assert hello["locked"]["path"].endswith("-auto-broken-primary"), lock
@@ -970,7 +985,7 @@ PY
   python3 - "$dir/nfu.lock" <<'PY2'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
-    assert json.load(fh)["overrides"]["hello"]["input"] == "stable"
+    assert json.load(fh)["targets"]["user"]["overrides"]["hello"]["input"] == "stable"
 PY2
   # A complete discovery after removing hello must retire the active override.
   sed -i.bak 's/packages = \[ pkgs.hello \]/packages = [ ]/;s/default = pkgs.hello;/default = (import inputs.stable { }).hello;/' "$dir/flake.nix"
@@ -979,7 +994,7 @@ PY2
   python3 - "$dir/nfu.lock" "$removed_json" <<'PY2'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
-    assert json.load(fh)["overrides"] == {}
+    assert json.load(fh)["targets"] == {}
 removed, = json.loads(sys.argv[2])["transitions"]
 assert removed["kind"] == "removed", removed
 assert removed["reason"] == "override removed (not in managed package list)", removed
@@ -1045,7 +1060,7 @@ EOF
   outputs = { nixpkgs, nfu, ... }@inputs:
     let
       pkgs = import nixpkgs {
-        overlays = [ ((import nfu).mkOverlay { inherit inputs; lockFile = ./nfu.lock; }) ];
+        overlays = [ ((import nfu).mkOverlay { inherit inputs; lockFile = ./nfu.lock; target = "user"; }) ];
       };
       breakMode = import ./broken.nix;
       mkTarget = pkgs: {
@@ -1084,7 +1099,7 @@ order = ["primary", "secondary"]
 mode = "auto"
 EOF
   printf '"off"\n' > "$dir/broken.nix"
-  printf '{"version":1,"overrides":{}}\n' > "$dir/nfu.lock"
+  printf '{"version":1,"targets":{}}\n' > "$dir/nfu.lock"
   cp "$dir/nfu.lock" "$TMP_ROOT/coverage-empty.lock"
   git -C "$dir" add flake.nix nfu.toml nfu.lock broken.nix
   (cd "$dir" && nix flake lock)
@@ -1096,7 +1111,7 @@ EOF
   python3 - "$dir/nfu.lock" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
-    hello = json.load(fh)["overrides"]["hello"]
+    hello = json.load(fh)["targets"]["user"]["overrides"]["hello"]
     assert hello["input"] == "stable", hello
 PY
   (cd "$dir" && "$NFU_BIN" build --json --out-link result) > /dev/null
@@ -1291,6 +1306,7 @@ PY
           ((import nfu).mkOverlay {
             inherit inputs;
             lockFile = ./nfu.lock;
+            target = "host";
             fetchTree =
               locked:
               if (locked.rev or null) == "$rev_b" then
@@ -1407,7 +1423,7 @@ with open(flake_path, "w", encoding="utf-8") as fh:
     fh.write("\n")
 
 with open(nfu_path, "w", encoding="utf-8") as fh:
-    json.dump({"overrides": {}, "version": 1}, fh, indent=2)
+    json.dump({"targets": {}, "version": 1}, fh, indent=2)
     fh.write("\n")
 
 os.makedirs(os.path.dirname(cache_path), exist_ok=True)
@@ -1490,7 +1506,7 @@ extra-substituters ="
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     lock = json.load(fh)
-hello = lock["overrides"]["hello"]
+hello = lock["targets"]["host"]["overrides"]["hello"]
 assert hello["source"] == "release", lock
 assert hello["locked"]["rev"] == sys.argv[2], lock
 PY
@@ -1639,7 +1655,7 @@ order = ["primary"]
 mode = "explicit"
 include = ["hello"]
 EOF
-  printf '{\n  "overrides": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
+  printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
   git -C "$dir" add flake.nix nfu.toml nfu.lock
   (cd "$dir" && nix flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
@@ -1721,7 +1737,7 @@ EOF
   outputs = { nixpkgs, nfu, ... }@inputs:
     let
       pkgs = import nixpkgs {
-        overlays = [ (nfu.lib.mkOverlay { inherit inputs; lockFile = ./nfu.lock; }) ];
+        overlays = [ (nfu.lib.mkOverlay { inherit inputs; lockFile = ./nfu.lock; target = "default"; }) ];
       };
     in {
       packages.$SYSTEM = { inherit (pkgs) p q r; default = pkgs.p; };
@@ -1743,7 +1759,7 @@ order = ["primary", "secondary"]
 [packages]
 include = ["p", "q", "r"]
 EOF
-  printf '{"version":1,"overrides":{}}\n' > "$dir/nfu.lock"
+  printf '{"version":1,"targets":{}}\n' > "$dir/nfu.lock"
   git -C "$dir" add flake.nix nfu.toml nfu.lock
   (cd "$dir" && nix flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
@@ -1775,11 +1791,100 @@ EOF
   echo "update_refuses_overrides_that_rebuild_dependents ok"
 )
 
+# A lock in another format is refused; the command that the refusal prints is
+# run as it is.
+a_lock_from_another_version_is_replaced_by_the_printed_command() {
+  local dir="$TMP_ROOT/old-lock" log="$TMP_ROOT/old-lock.log"
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs = { url = "path:$NIXPKGS_PATH"; flake = false; };
+  inputs.nfu = { url = "path:$REPO_ROOT/lib"; flake = false; };
+
+  outputs = { nixpkgs, nfu, ... }@inputs:
+    let
+      pkgs = import nixpkgs {
+        localSystem.system = "$SYSTEM";
+        overlays = [ ((import nfu).mkOverlay { inherit inputs; lockFile = ./nfu.lock; target = "default"; }) ];
+      };
+    in {
+      packages."$SYSTEM".default = pkgs.writeText "nfu-old-lock" "ok";
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+
+[inputs]
+primary = "nixpkgs"
+
+[targets.default]
+type = "flake-attr"
+attr = "packages.$SYSTEM.default"
+checks = false
+
+[fallback]
+enable = false
+
+[packages]
+mode = "explicit"
+include = []
+EOF
+  printf '{"overrides":{"hello":{"input":"nixpkgs","reason":"cache-miss","source":"input"}},"version":1}\n' > "$dir/nfu.lock"
+  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: a lock in the old format"
+
+  local rc=0
+  (cd "$dir" && "$NFU_BIN" update) >"$log" 2>&1 || rc=$?
+  if [ "$rc" -ne 1 ] || ! grep -qF "unexpected field 'overrides'" "$log" || ! grep -qF "nix flake update nfu" "$log"; then
+    echo "update should have refused the old lock, got exit $rc:" >&2
+    cat "$log" >&2
+    return 1
+  fi
+  git -C "$dir" diff --quiet
+
+  # The flake's own evaluation refuses it too, and names the same ways out.
+  if (cd "$dir" && nix eval --raw ".#packages.$SYSTEM.default.name") >"$log.nix" 2>&1; then
+    echo "evaluation should have refused the old lock" >&2
+    return 1
+  fi
+  grep -qF "does not match this version of nfu" "$log.nix"
+
+  local printed
+  printed="$(sed -n 's/^  \(echo .*\)$/\1/p' "$log")"
+  if [ -z "$printed" ]; then
+    echo "no command to run in:" >&2
+    cat "$log" >&2
+    return 1
+  fi
+  (cd "$dir" && PATH="$(dirname "$NFU_BIN"):$PATH" bash -c "$printed") >"$log" 2>&1 || {
+    echo "the printed command failed: $printed" >&2
+    cat "$log" >&2
+    return 1
+  }
+  grep -qF '"targets"' "$dir/nfu.lock"
+  if grep -qF '"overrides"' "$dir/nfu.lock"; then
+    echo "the old lock is still there" >&2
+    return 1
+  fi
+  (cd "$dir" && "$NFU_BIN" build) >"$log" 2>&1 || {
+    cat "$log" >&2
+    return 1
+  }
+
+  echo "a_lock_from_another_version_is_replaced_by_the_printed_command ok"
+}
+
 run_case() {
   local name="$1"
   case "$name" in
     update_allows_ifd_by_default)
       update_allows_ifd_by_default
+      ;;
+    a_lock_from_another_version_is_replaced_by_the_printed_command)
+      a_lock_from_another_version_is_replaced_by_the_printed_command
       ;;
     build_rejects_stale_pin_graph)
       build_rejects_stale_pin_graph

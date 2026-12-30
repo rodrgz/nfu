@@ -1,18 +1,17 @@
 {
-  "overrides": {},
   "targets": {
     "host": {
       "overrides": {
         "qutebrowser": {
-          "source": "release",
           "locked": {
-            "type": "github",
+            "narHash": "sha256-test-hash-bbbb=",
             "owner": "NixOS",
             "repo": "nixpkgs",
             "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "narHash": "sha256-test-hash-bbbb="
+            "type": "github"
           },
-          "reason": "cache-miss"
+          "reason": "cache-miss",
+          "source": "release"
         }
       }
     }

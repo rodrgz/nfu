@@ -19,7 +19,10 @@ pub(super) enum ProbeOutcome {
     PlannedLocalBuild,
     Failed {
         reason: OverrideReason,
+        /// Goes into the override lock, so it holds nothing that Nix printed.
         detail: String,
+        /// What Nix named, for the terminal.
+        cause: Option<String>,
         log: String,
     },
 }
@@ -84,7 +87,8 @@ impl ProbeContext<'_> {
             Err(e) => {
                 return Ok(ProbeOutcome::Failed {
                     reason: OverrideReason::EvalFailure,
-                    detail: format!("{source_label} failed evaluation ({})", e.summary),
+                    detail: format!("{source_label} failed evaluation"),
+                    cause: Some(e.summary.clone()),
                     log: e.format_diagnostic(),
                 });
             }
@@ -110,8 +114,9 @@ impl ProbeContext<'_> {
                 return Ok(ProbeOutcome::Failed {
                     reason: OverrideReason::CacheMiss,
                     detail: format!(
-                        "{source_label} requires local build ({drvs}); skipped remote cache query ({display})"
+                        "{source_label} requires local build; skipped remote cache query ({display})"
                     ),
+                    cause: Some(drvs),
                     log: format!(
                         "Local build required for {} ({source_label}); skipped remote cache query ({display}):\n{safe_stderr}\n",
                         installables.join(", ")
@@ -120,7 +125,8 @@ impl ProbeContext<'_> {
             }
             return Ok(ProbeOutcome::Failed {
                 reason: OverrideReason::CacheMiss,
-                detail: format!("{source_label} requires local build ({drvs})"),
+                detail: format!("{source_label} requires local build"),
+                cause: Some(drvs),
                 log: format!(
                     "Cache miss for {} ({source_label}):\n{}\n",
                     installables.join(", "),
@@ -155,8 +161,9 @@ impl ProbeContext<'_> {
                     return Ok(ProbeOutcome::Failed {
                         reason: OverrideReason::CacheMiss,
                         detail: format!(
-                            "{source_label} missing transitive closure on remote cache ({display}): {safe_missing}"
+                            "{source_label} missing transitive closure on remote cache ({display})"
                         ),
+                        cause: Some(safe_missing.clone()),
                         log: format!(
                             "Remote cache check failed for {installable} ({source_label}) across [{display}]: {safe_missing}\n"
                         ),

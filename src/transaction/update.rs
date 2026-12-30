@@ -227,7 +227,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             && !opts.dry_run
             && base_locks.flake.as_deref() == Some(flake_lock.as_str())
             && let Some(base_nfu) = base_locks.nfu.as_deref()
-            && !(config.is_multi_target() && !old_nfu_lock.global_overrides().is_empty())
         {
             match self.repo.read_file(&self.repo.update_cache_path()) {
                 Ok(Some(raw)) => UpdateCache::parse(&raw).map(|cache| (cache, base_nfu)),
@@ -376,7 +375,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             old_overrides: &ending.old_overrides,
             selected_overrides: &eval.selected_overrides,
             target_name: &target.name,
-            multi_target: config.is_multi_target(),
         })?;
 
         // The cached result was checked with an unchanged pair.

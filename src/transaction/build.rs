@@ -52,7 +52,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .nfu
             .as_deref()
             .ok_or_else(|| missing_lock(&nfu_path))?;
-        let nfu_lock = locks.parse_nfu(&nfu_path).map_err(invalid_pair)?;
+        let nfu_lock = locks.parse_nfu(&nfu_path)?;
         nfu_lock.validate_paths(&target.name).map_err(|source| {
             invalid_pair(TransactionError::LockfileFile {
                 path: nfu_path,

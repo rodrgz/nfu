@@ -48,6 +48,10 @@ in
             message = "programs.nfu.applyOverlay requires programs.nfu.lockFile to be set.";
           }
           {
+            assertion = cfg.target != null;
+            message = "programs.nfu.applyOverlay requires programs.nfu.target to be set.";
+          }
+          {
             assertion = flakeInputs != { };
             message = "programs.nfu.applyOverlay requires flake inputs via specialArgs (or compose nfu.lib.mkOverlay in flake.nix).";
           }

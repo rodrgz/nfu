@@ -40,7 +40,7 @@ fn init_preserves_an_existing_lock_without_force_and_can_replace_invalid_config(
     let h = TestHarness::new("init-preserve-existing-lock");
     let config = h.repo_dir.join("nfu.toml");
     let lock = h.repo_dir.join("nfu.lock");
-    let original = b"{ \"version\": 1, \"overrides\": {} }\n";
+    let original = b"{ \"version\": 1, \"targets\": {} }\n";
     fs::write(&lock, original).unwrap();
     fs::remove_file(&config).unwrap();
     let report = json_success(h.run_nfu(&["init", "--json"]));
@@ -162,7 +162,7 @@ fn init_respects_run_lock_and_rejects_empty_input_and_toml_symlink() {
     let orig_lock = h.read_nfu_lock();
     fs::write(
         h.repo_dir.join("nfu.lock"),
-        r#"{"version":1,"overrides":{"hello":{"source":"input","input":""}}}"#,
+        r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"source":"input","input":"","reason":"cache-miss"}}}}}"#,
     )
     .unwrap();
     let out = h.run_nfu(&["status"]);

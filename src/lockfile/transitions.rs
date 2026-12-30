@@ -141,7 +141,6 @@ mod tests {
             source,
             reason,
             detail: detail.to_string(),
-            candidate_nixpkgs_rev: None,
         }
     }
 
@@ -156,7 +155,6 @@ mod tests {
                     ("narHash".to_string(), "sha256-abc".to_string()),
                 ]),
             },
-            approved_commit: Some("deadbeef".to_string()),
         }
     }
 
@@ -174,7 +172,7 @@ mod tests {
             ),
             (
                 "kept-detail".to_string(),
-                entry(stable.clone(), OverrideReason::BuildFailure, ""),
+                entry(stable.clone(), OverrideReason::EvalFailure, ""),
             ),
             (
                 "removed".to_string(),
@@ -192,11 +190,7 @@ mod tests {
             ),
             (
                 "kept-detail".to_string(),
-                entry(
-                    stable.clone(),
-                    OverrideReason::BuildFailure,
-                    "still failing",
-                ),
+                entry(stable.clone(), OverrideReason::EvalFailure, "still failing"),
             ),
             (
                 "opened-default".to_string(),
@@ -204,11 +198,11 @@ mod tests {
             ),
             (
                 "opened-detail".to_string(),
-                entry(lkg.clone(), OverrideReason::BuildFailure, "compile error"),
+                entry(lkg.clone(), OverrideReason::EvalFailure, "compile error"),
             ),
             (
                 "switched".to_string(),
-                entry(lkg, OverrideReason::BuildFailure, "stable also failed"),
+                entry(lkg, OverrideReason::EvalFailure, "stable also failed"),
             ),
         ]);
 

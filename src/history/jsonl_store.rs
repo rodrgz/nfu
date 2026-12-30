@@ -9,7 +9,7 @@ use crate::shared::fs_atomic::{FsError, file_hash};
 
 use super::{
     ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
-    LastKnownGood, LockPairIdentity, PackageSource, Result,
+    LastKnownGood, LockPairIdentity, Result,
 };
 
 /// Open, validated history handle ready to record an approval.
@@ -115,14 +115,6 @@ impl HistoryIndex {
                     .or_default()
                     .entry(record.primary_input.clone())
                     .or_default();
-                // Keep approvedCommit stable when an unchanged override is validated again.
-                if entry.source == PackageSource::LastKnownGood
-                    && packages
-                        .get(package)
-                        .is_some_and(|previous| previous.locked == approved.locked)
-                {
-                    continue;
-                }
                 packages.insert(package.clone(), approved);
             }
         }
@@ -404,6 +396,7 @@ impl HistoryLedgerPort for JsonlHistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::PackageSource;
     use crate::lockfile::LockedSource;
 
     fn locked() -> LockedSource {
@@ -470,7 +463,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lkg.locked, locked());
-        assert_eq!(lkg.approved_commit, release.commit);
         assert!(
             store
                 .last_working_primary("host", "other", "qutebrowser")
@@ -561,7 +553,7 @@ mod tests {
             .last_working_primary("host", "nixpkgs", "hello")
             .expect("indexed lookup")
             .expect("primary record");
-        assert_eq!(lkg.approved_commit.as_deref(), Some("primary-commit"));
+        assert_eq!(lkg.locked, locked());
         assert_eq!(
             store
                 .latest_for_target("host")
@@ -602,7 +594,6 @@ mod tests {
             .expect("lookup")
             .expect("entry");
         assert_eq!(lkg.locked, locked());
-        assert_eq!(lkg.approved_commit, None);
     }
 
     #[test]
@@ -839,6 +830,5 @@ mod tests {
             .expect("primary history should load")
             .expect("primary entry resolves");
         assert_eq!(lkg.locked, locked());
-        assert_eq!(lkg.approved_commit, None);
     }
 }

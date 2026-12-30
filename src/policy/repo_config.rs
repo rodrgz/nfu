@@ -411,10 +411,6 @@ impl RepoConfig {
         }
     }
 
-    pub(crate) fn is_multi_target(&self) -> bool {
-        self.targets.len() > 1
-    }
-
     pub(crate) fn fallback_policy(&self) -> EffectivePolicy {
         EffectivePolicy {
             diagnostics: self.diagnostics(&[], &self.inputs, &self.fallback),

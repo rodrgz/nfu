@@ -114,9 +114,6 @@ pub(crate) fn evaluate_candidate_in_worktree(
     }
 
     let batch = run_batch_primary_dry_run(context, &packages)?;
-    let candidate_primary_rev = context
-        .candidate_flake_lock
-        .root_input_rev(&policy.inputs.primary);
     let mut selections = PackageSelections::default();
     let probe = ProbeContext {
         nix: context.nix,
@@ -130,7 +127,6 @@ pub(crate) fn evaluate_candidate_in_worktree(
         steps: &steps,
         batch: &batch,
         probe: &probe,
-        candidate_primary_rev: candidate_primary_rev.as_deref(),
     };
 
     for pkg in &packages {
@@ -138,11 +134,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         resolver.resolve_package(pkg, &mut selections)?;
     }
 
-    worktree_lock.set_overrides_for_target(
-        &context.target.name,
-        context.config.is_multi_target(),
-        selections.overrides.clone(),
-    );
+    worktree_lock.set_overrides_for_target(&context.target.name, selections.overrides.clone());
     (context.write_lock)(&worktree_lock)?;
 
     verify_combined_lock_and_versions(context, &mut packages, &selections.overrides)?;
@@ -202,9 +194,6 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
         has_non_trivial: true,
         affected_drvs: HashSet::new(),
     };
-    let candidate_primary_rev = context
-        .candidate_flake_lock
-        .root_input_rev(&policy.inputs.primary);
     let probe = ProbeContext {
         nix: context.nix,
         wt_path: context.worktree,
@@ -216,7 +205,6 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
         steps: &steps,
         batch: &batch,
         probe: &probe,
-        candidate_primary_rev: candidate_primary_rev.as_deref(),
     };
 
     for pkg in &packages {
@@ -227,11 +215,7 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
         resolver.resolve_package(pkg, &mut selections)?;
     }
 
-    worktree_lock.set_overrides_for_target(
-        &context.target.name,
-        context.config.is_multi_target(),
-        selections.overrides.clone(),
-    );
+    worktree_lock.set_overrides_for_target(&context.target.name, selections.overrides.clone());
     (context.write_lock)(&worktree_lock)?;
 
     let selections_changed =
@@ -275,11 +259,7 @@ fn prepare_candidate_policy(
     worktree_lock: &mut NfuLock,
 ) -> Result<EffectivePolicy, EvalDiag> {
     // Empty this target's overrides before evaluating any package.
-    worktree_lock.set_overrides_for_target(
-        &context.target.name,
-        context.config.is_multi_target(),
-        BTreeMap::new(),
-    );
+    worktree_lock.set_overrides_for_target(&context.target.name, BTreeMap::new());
     (context.write_lock)(worktree_lock)?;
 
     context
@@ -558,17 +538,12 @@ struct PackageResolver<'a> {
     steps: &'a [FallbackStep],
     batch: &'a BatchDryRunSummary,
     probe: &'a ProbeContext<'a>,
-    candidate_primary_rev: Option<&'a str>,
 }
 
 impl PackageResolver<'_> {
     fn write_probe_override(&self, entry: Option<(String, OverrideEntry)>) -> Result<(), EvalDiag> {
         let mut lock = self.worktree_lock.clone();
-        lock.set_overrides_for_target(
-            &self.context.target.name,
-            self.context.config.is_multi_target(),
-            entry.into_iter().collect(),
-        );
+        lock.set_overrides_for_target(&self.context.target.name, entry.into_iter().collect());
         (self.context.write_lock)(&lock)
     }
 
@@ -616,6 +591,7 @@ impl PackageResolver<'_> {
             ProbeOutcome::Failed {
                 reason: OverrideReason::EvalFailure,
                 detail: format!("primary ({}) failed evaluation", policy.inputs.primary),
+                cause: None,
                 log: format!(
                     "Package '{}' failed evaluation on primary channel.\n",
                     pkg.attr
@@ -631,13 +607,15 @@ impl PackageResolver<'_> {
             ProbeOutcome::Failed {
                 reason,
                 detail,
+                cause,
                 log,
             } => {
+                let shown = explain(&detail, cause.as_deref());
                 context.observer.emit(RunEvent::Status(&format!(
-                    "Probing fallback for '{}' ({detail})...",
+                    "Probing fallback for '{}' ({shown})...",
                     pkg.attr
                 )));
-                (reason, detail, log)
+                (reason, (detail, shown), log)
             }
         };
 
@@ -656,13 +634,14 @@ impl PackageResolver<'_> {
         pkg: &ManagedPackage,
         installables: &[String],
         primary_reason: OverrideReason,
-        primary_detail: String,
+        // The lock's sentence and what the terminal says.
+        primary_detail: (String, String),
         mut failure_log: String,
         selections: &mut PackageSelections,
     ) -> Result<(), EvalDiag> {
         let context = self.context;
         selections.fallback_probed = true;
-        let mut details = vec![primary_detail];
+        let (mut details, mut shown) = (vec![primary_detail.0], vec![primary_detail.1]);
         if context.verbose && !self.steps.contains(&FallbackStep::Secondary) {
             context
                 .observer
@@ -686,7 +665,8 @@ impl PackageResolver<'_> {
                             if matches!(step, FallbackStep::Secondary) {
                                 selections.notes.push(format!("{}: {message}", pkg.attr));
                             }
-                            details.push(message);
+                            details.push(message.clone());
+                            shown.push(message);
                             break;
                         }
                         Candidate::Probe(source, label) => (source, label),
@@ -695,7 +675,6 @@ impl PackageResolver<'_> {
                     source,
                     reason: primary_reason,
                     detail: details.join("; "),
-                    candidate_nixpkgs_rev: self.candidate_primary_rev.map(str::to_owned),
                 });
                 self.write_probe_override(
                     probe_entry.clone().map(|entry| (pkg.attr.clone(), entry)),
@@ -719,17 +698,21 @@ impl PackageResolver<'_> {
                         selections.record(&pkg.attr, &outcome, probe_entry);
                         return Ok(());
                     }
-                    ProbeOutcome::Failed { detail, log, .. } => {
+                    ProbeOutcome::Failed {
+                        detail, cause, log, ..
+                    } => {
+                        let failed = explain(&detail, cause.as_deref());
                         if context.verbose {
                             context.observer.emit(RunEvent::Verbose(&format!(
-                                "  -> '{}' failed on {label}: {detail}",
+                                "  -> '{}' failed on {label}: {failed}",
                                 pkg.attr
                             )));
                         }
                         if matches!(step, FallbackStep::Secondary) {
-                            selections.notes.push(format!("{}: {detail}", pkg.attr));
+                            selections.notes.push(format!("{}: {failed}", pkg.attr));
                         }
                         details.push(detail);
+                        shown.push(failed);
                         failure_log.push_str(&log);
                     }
                 }
@@ -737,7 +720,7 @@ impl PackageResolver<'_> {
         }
 
         Err(EvalDiag {
-            headline: format!("package '{}' failed ({})", pkg.attr, details.join("; ")),
+            headline: format!("package '{}' failed ({})", pkg.attr, shown.join("; ")),
             log: failure_log,
             kind: FailureKind::NoAcceptableSource,
         })
@@ -790,7 +773,8 @@ impl PackageResolver<'_> {
                         Err(e) => {
                             return Ok(ProbeOutcome::Failed {
                                 reason: OverrideReason::EvalFailure,
-                                detail: format!("{label} failed evaluation ({})", e.summary),
+                                detail: format!("{label} failed evaluation"),
+                                cause: Some(e.summary.clone()),
                                 log: e.format_diagnostic(),
                             });
                         }
@@ -826,6 +810,7 @@ impl PackageResolver<'_> {
                 Ok(ProbeOutcome::Failed {
                     reason: OverrideReason::EvalFailure,
                     detail: format!("{label}: package unavailable"),
+                    cause: None,
                     log: e.format_diagnostic(),
                 })
             }
@@ -937,6 +922,10 @@ impl PackageSelections {
     }
 }
 
+fn explain(detail: &str, cause: Option<&str>) -> String {
+    cause.map_or_else(|| detail.to_owned(), |cause| format!("{detail} ({cause})"))
+}
+
 fn package_installable(target: &TargetConfig, attr: &str) -> Result<String, EvalDiag> {
     target
         .pkg_installable(attr)
@@ -1016,7 +1005,6 @@ fn candidate_for_step(
             (
                 Some(OverrideSource::LastKnownGood {
                     locked: record.locked,
-                    approved_commit: record.approved_commit,
                 }),
                 label,
             )

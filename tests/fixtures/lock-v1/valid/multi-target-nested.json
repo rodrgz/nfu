@@ -1,26 +1,25 @@
 {
-  "overrides": {},
   "targets": {
     "host": {
       "overrides": {
         "foo.bar": {
-          "source": "input",
           "input": "nixpkgs-stable",
-          "reason": "cache-miss"
+          "reason": "cache-miss",
+          "source": "input"
         },
         "foo.baz": {
-          "source": "input",
           "input": "nixpkgs-stable",
-          "reason": "eval-failure"
+          "reason": "eval-failure",
+          "source": "input"
         }
       }
     },
     "server": {
       "overrides": {
         "foo": {
-          "source": "input",
           "input": "nixpkgs-stable",
-          "reason": "cache-miss"
+          "reason": "cache-miss",
+          "source": "input"
         }
       }
     }

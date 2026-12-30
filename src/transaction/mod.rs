@@ -51,6 +51,12 @@ pub(crate) enum TransactionError {
         #[source]
         source: LockfileError,
     },
+    #[error("{path}: {source}\n{}", mismatch_advice(.path))]
+    UnreadableLock {
+        path: PathBuf,
+        #[source]
+        source: LockfileError,
+    },
     #[error(transparent)]
     History(#[from] HistoryError),
     #[error("could not serialize update preview: {0}")]
@@ -87,6 +93,17 @@ fn log_note(log_path: Option<&Path>) -> String {
     })
 }
 
+/// The ways out of an override lock that this version can't read. nfu never
+/// rewrites one by itself.
+fn mismatch_advice(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\'', r"'\''");
+    format!(
+        "This file does not match this version of nfu. Either update the flake's `nfu` input \
+         (nix flake update nfu), or recreate the lock, which drops its overrides until the next \
+         update:\n  echo '{{\"targets\":{{}},\"version\":1}}' > '{path}' && nfu update"
+    )
+}
+
 fn git_diag(error: workspace::GitError) -> EvalDiag {
     let kind = error.kind();
     EvalDiag::from_error(error, kind)
@@ -110,6 +127,7 @@ impl TransactionError {
             | Self::PolicyFile { .. }
             | Self::Lockfile(_)
             | Self::LockfileFile { .. }
+            | Self::UnreadableLock { .. }
             | Self::PreviewSerialization(_)
             // Someone else edited the file.
             | Self::ConcurrentFileRecovery { .. } => FailureKind::Failure,
@@ -391,7 +409,7 @@ impl CheckoutLocks {
         match self.nfu.as_deref() {
             Some(raw) => raw
                 .parse()
-                .map_err(|source| TransactionError::LockfileFile {
+                .map_err(|source| TransactionError::UnreadableLock {
                     path: path.to_path_buf(),
                     source,
                 }),
@@ -502,12 +520,13 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
     fn load_nfu_lock(&self, path: &Path) -> Result<NfuLock> {
         match self.repo.read_file(path)? {
-            Some(raw) => raw
-                .parse::<NfuLock>()
-                .map_err(|source| TransactionError::LockfileFile {
-                    path: path.to_path_buf(),
-                    source,
-                }),
+            Some(raw) => {
+                raw.parse::<NfuLock>()
+                    .map_err(|source| TransactionError::UnreadableLock {
+                        path: path.to_path_buf(),
+                        source,
+                    })
+            }
             None => Ok(NfuLock::empty()),
         }
     }

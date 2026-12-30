@@ -443,7 +443,7 @@ nix-darwin modules. With Home Manager, pass `lockFile` and `target` to
 If you already applied the overlay as in the [README](../README.md),
 leave `applyOverlay` at its default of `false`. For automatic registration
 on NixOS or nix-darwin, pass the flake inputs through `specialArgs` and set
-`lockFile`. Choose one registration method per package set.
+`lockFile` and `target`. Choose one registration method per package set.
 
 For example, use these settings inside `nixpkgs.lib.nixosSystem` in
 `flake.nix`, with `@inputs` bound in `outputs`.
@@ -483,8 +483,8 @@ Use the full flake `inputs`, set `lockFile` relative to the Nix file that
 contains the overlay, and match `target` to the key in `nfu.toml`. From
 `overlays/default.nix`, for example, use `lockFile = ../nfu.lock;`.
 
-The overlay merges global overrides and the selected target's entries.
-Target entries win. Nested overrides such as `kdePackages.kate` replace one
+`target` is required: the overlay applies the overrides of that target and no
+other. Nested overrides such as `kdePackages.kate` replace one
 leaf and preserve its siblings. The overlay rejects overlapping paths like
 `kdePackages` and `kdePackages.kate`, and paths under an excluded parent in
 the overlay's `exclude` list.
@@ -504,8 +504,7 @@ example with `allow_local_build = true`, or stop managing one of the two.
 Packages that you don't manage aren't checked.
 
 For multiple hosts, add a `[targets.NAME]` table and a matching overlay for
-each host. **The first multi-target update clears old global overrides.**
-Prepare every target before building any of them. A later edit to either
+each host. Prepare every target before building any of them. A later edit to either
 shared lock changes the pair for every target.
 
 For example, refresh inputs once for `desktop` and reuse those pins for
@@ -668,10 +667,32 @@ for a fresh check without changing input pins or writing the checkout locks.
 
 ### Override lock format
 
-Commit `nfu.lock` alongside `flake.lock`. An `input` override refers to a
-flake input by name. A `release` or `last-known-good` override contains the
-pinned source, so another checkout can evaluate it without your history or
-the release index.
+Commit `nfu.lock` alongside `flake.lock`. It lists the overrides of each
+target:
+
+```json
+{
+  "targets": {
+    "myhost": {
+      "overrides": {
+        "hello": {
+          "input": "nixpkgs-stable",
+          "reason": "eval-failure",
+          "source": "input"
+        }
+      }
+    }
+  },
+  "version": 1
+}
+```
+
+An `input` override refers to a flake input by name. A `release` or
+`last-known-good` override contains the pinned source, so another checkout can
+evaluate it without your history or the release index. `reason` is
+`cache-miss` or `eval-failure`. `detail` is a sentence that `nfu` writes about
+the fallback step and the kind of problem. It never holds Nix output, which
+stays in the local diagnostic log.
 
 The CLI and `nfu.lib.readLock` validate every target, including inactive
 ones. Both reject unknown keys even when their value is `null`. The
@@ -680,12 +701,12 @@ ones. Both reject unknown keys even when their value is `null`. The
 
 | Object | Allowed keys |
 | --- | --- |
-| Root | `version`, `overrides`, `targets` |
+| Root | `version`, `targets` |
 | `targets.<target>` | `overrides` |
-| Every override | `source`, `reason`, `detail`, `candidateNixpkgsRev`, plus the keys for that source below |
+| Every override | `source`, `reason` (required), `detail`, plus the keys for that source below |
 | `source = "input"` | `input` |
 | `source = "release"` | `locked` |
-| `source = "last-known-good"` | `locked`, `approvedCommit` |
+| `source = "last-known-good"` | `locked` |
 | `locked` | `type`, `owner`, `repo`, `rev`, `narHash`, `url`, `host`, `dir`, `ref`, `path` |
 
 An input name must contain at least one character outside Unicode
@@ -693,6 +714,19 @@ An input name must contain at least one character outside Unicode
 require `type`, `narHash`, and the fields for their fetcher. A release also
 requires `rev`. See the [shared lock examples](../tests/fixtures/lock-v1)
 for valid and invalid variants.
+
+#### A lock that does not match
+
+The CLI reads the lock, and so does the `nfu` input of your flake when Nix
+evaluates it. If either says that the file does not match its version of
+`nfu`, the two come from different versions, or the file predates the current
+format. Update the input with `nix flake update nfu`. Otherwise recreate the
+lock, which drops its overrides until the next update. In the flake directory,
+with your configured lock path:
+
+```bash
+echo '{"targets":{},"version":1}' > nfu.lock && nfu update
+```
 
 ## Recovery
 
@@ -703,6 +737,7 @@ listed. A successful update or build clears the log.
 | --- | --- |
 | No packages discovered | Check [package mode](#managed-packages) and the target. Try an explicit list. |
 | Cannot verify an override | Check `lockFile`, the overlay's `target`, and the package set your target actually uses. |
+| The lock does not match this version of `nfu` | See [A lock that does not match](#a-lock-that-does-not-match). |
 | The flake needs new inputs | Run `nix flake lock`, then `nfu update --locked` to keep existing pins. |
 | A binary is no longer available | Run `nfu update --locked -v` to reconsider fallbacks. Review the diff and build again. |
 | A build failed for a transient reason | Retry `nfu build` to keep the exact lock pair. |
@@ -731,6 +766,11 @@ you want the index to match the restored file.
 The selected Git revision must contain `flake.lock`. If it predates
 `nfu.lock`, rollback uses an empty override lock. To recover a deleted
 `flake.lock`, use `--all`. A single-input rollback needs the current file.
+
+Rollback refuses to restore an override lock that this version can't read. The
+message names the revision and gives the command that restores only
+`flake.lock` from it, followed by `nfu update --locked` to choose the overrides
+again.
 
 `--input NAME` includes the input's transitive dependencies. It also
 restores the override lock if you revert the primary or secondary input,

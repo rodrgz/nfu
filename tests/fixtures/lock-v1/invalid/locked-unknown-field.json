@@ -1,15 +1,20 @@
 {
-  "overrides": {
-    "hello": {
-      "locked": {
-        "lastModified": 1700000000,
-        "narHash": "sha256-test=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "type": "github"
-      },
-      "source": "release"
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "locked": {
+            "lastModified": 1700000000,
+            "narHash": "sha256-test=",
+            "owner": "NixOS",
+            "repo": "nixpkgs",
+            "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "type": "github"
+          },
+          "reason": "cache-miss",
+          "source": "release"
+        }
+      }
     }
   },
   "version": 1

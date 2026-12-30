@@ -204,7 +204,6 @@ pub(crate) struct ApprovedBuildRecord {
 #[derive(Debug, Clone)]
 pub(crate) struct LastKnownGood {
     pub(crate) locked: LockedSource,
-    pub(crate) approved_commit: Option<String>,
 }
 
 fn deserialize_schema_version<'de, D: serde::Deserializer<'de>>(
@@ -229,11 +228,6 @@ impl ApprovedBuildRecord {
         };
         Some(LastKnownGood {
             locked: locked.clone(),
-            approved_commit: self
-                .commit
-                .as_deref()
-                .filter(|sha| !sha.is_empty())
-                .map(str::to_owned),
         })
     }
 }

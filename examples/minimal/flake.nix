@@ -24,6 +24,7 @@
           (nfu.lib.mkOverlay {
             inherit inputs;
             lockFile = ./nfu.lock;
+            target = "default";
           })
         ];
       };

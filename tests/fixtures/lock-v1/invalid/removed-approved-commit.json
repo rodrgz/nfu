@@ -1,0 +1,21 @@
+{
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "approvedCommit": "deadbeef",
+          "locked": {
+            "narHash": "sha256-test=",
+            "owner": "NixOS",
+            "repo": "nixpkgs",
+            "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "type": "github"
+          },
+          "reason": "cache-miss",
+          "source": "last-known-good"
+        }
+      }
+    }
+  },
+  "version": 1
+}

@@ -191,65 +191,6 @@ fn preview_and_update_agree_on_nfu_lock_changed_when_lock_absent_or_migrating() 
     assert_eq!(plan2_json["flakeLockChanged"], false);
     assert_eq!(plan2_json["nfuLockChanged"], false);
     assert_eq!(plan2_json["nfuLockChanged"], upd2_json["nfuLockChanged"]);
-
-    // 3. Multi-target config with legacy global override in nfu.lock and identical effective overrides -> both report true.
-    let global_override_lock = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"source\": \"input\",\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\"\n    }\n  },\n  \"version\": 1\n}\n";
-    fs::write(h.repo_dir.join("nfu.lock"), global_override_lock).unwrap();
-    fs::write(
-        &cfg_path,
-        format!(
-            "{}\n[targets.server]\ntype = \"nixos\"\nattr = \"nixosConfigurations.server\"\nchecks = false\n",
-            orig_cfg.replace(
-                "[fallback]\nenable = true",
-                "[fallback]\nenable = true\norder = [\"primary\", \"secondary\"]",
-            )
-        ),
-    )
-    .unwrap();
-    h.git(&["add", "nfu.toml", "nfu.lock"]);
-    h.git(&[
-        "commit",
-        "-m",
-        "chore: multi-target with legacy global override",
-    ]);
-    h.set_state("rule-rev-init:primary", "cache-miss");
-
-    let plan_multi = h.run_nfu(&["update", "--dry-run", "--target", "host", "--json"]);
-    assert!(
-        plan_multi.status.success(),
-        "{}",
-        String::from_utf8_lossy(&plan_multi.stderr)
-    );
-    let plan_multi_json: serde_json::Value = serde_json::from_slice(&plan_multi.stdout).unwrap();
-    assert_eq!(plan_multi_json["flakeLockChanged"], false);
-    assert_eq!(plan_multi_json["nfuLockChanged"], true);
-    assert_eq!(h.read_nfu_lock(), global_override_lock);
-
-    let upd_multi = h.run_nfu(&["update", "--target", "host", "--json"]);
-    assert!(
-        upd_multi.status.success(),
-        "{}",
-        String::from_utf8_lossy(&upd_multi.stderr)
-    );
-    let upd_multi_json: serde_json::Value = serde_json::from_slice(&upd_multi.stdout).unwrap();
-    assert_eq!(
-        upd_multi_json["flakeLockChanged"],
-        plan_multi_json["flakeLockChanged"]
-    );
-    assert_eq!(
-        upd_multi_json["nfuLockChanged"],
-        plan_multi_json["nfuLockChanged"]
-    );
-    let migrated: serde_json::Value = serde_json::from_str(&h.read_nfu_lock()).unwrap();
-    assert!(
-        migrated["overrides"]
-            .as_object()
-            .is_some_and(serde_json::Map::is_empty)
-    );
-    assert_eq!(
-        migrated["targets"]["host"]["overrides"]["qutebrowser"]["input"],
-        "nixpkgs-stable"
-    );
 }
 
 #[test]

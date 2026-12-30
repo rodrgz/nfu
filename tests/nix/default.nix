@@ -84,13 +84,14 @@ let
   };
 
   emptyOverlay = nfuLib.mkOverlay {
+    target = "host";
     inputs = { };
     lockFile = lockLib.emptyLock;
   };
 
   stableLock = {
     version = 1;
-    overrides.qutebrowser = {
+    targets.host.overrides.qutebrowser = {
       source = "input";
       input = "nixpkgs-stable";
       reason = "cache-miss";
@@ -98,6 +99,7 @@ let
   };
 
   stableOverlay = nfuLib.mkOverlay {
+    target = "host";
     inputs.nixpkgs-stable = fakeStableSrc;
     lockFile = stableLock;
   };
@@ -105,7 +107,7 @@ let
 
   lkgLock = {
     version = 1;
-    overrides.qutebrowser = {
+    targets.host.overrides.qutebrowser = {
       source = "last-known-good";
       locked = {
         type = "github";
@@ -114,11 +116,12 @@ let
         rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         narHash = "sha256-test-hash-aaaa=";
       };
-      reason = "build-failure";
+      reason = "eval-failure";
     };
   };
 
   lkgOverlay = nfuLib.mkOverlay {
+    target = "host";
     inputs = { };
     lockFile = lkgLock;
     fetchTree =
@@ -132,7 +135,7 @@ let
 
   tarballLock = {
     version = 1;
-    overrides.qutebrowser = {
+    targets.host.overrides.qutebrowser = {
       source = "last-known-good";
       locked = {
         type = "tarball";
@@ -144,6 +147,7 @@ let
   };
   tarballApplied =
     (nfuLib.mkOverlay {
+      target = "host";
       inputs = { };
       lockFile = tarballLock;
       fetchTree =
@@ -160,14 +164,15 @@ let
     inputs = { };
     lockFile = {
       version = 1;
-      targets.host.overrides.qutebrowser = lkgLock.overrides.qutebrowser // {
+      targets.host.overrides.qutebrowser = lkgLock.targets.host.overrides.qutebrowser // {
         source = "release";
+        reason = "cache-miss";
       };
     };
     target = "host";
     fetchTree =
       locked:
-      assert locked == lkgLock.overrides.qutebrowser.locked;
+      assert locked == lkgLock.targets.host.overrides.qutebrowser.locked;
       fakeHistoricalSrc;
   };
   releaseApplied = releaseOverlay basePrev basePrev;
@@ -177,8 +182,10 @@ let
     fetchTree = _: fakeHistoricalSrc;
     lockFile = {
       version = 1;
-      overrides."foo.bar" = stableLock.overrides.qutebrowser;
-      targets.host.overrides."foo.nested.baz" = lkgLock.overrides.qutebrowser;
+      targets.host.overrides = {
+        "foo.bar" = stableLock.targets.host.overrides.qutebrowser;
+        "foo.nested.baz" = lkgLock.targets.host.overrides.qutebrowser;
+      };
     };
     target = "host";
   };
@@ -186,7 +193,6 @@ let
 
   multiTargetLock = {
     version = 1;
-    overrides = { };
     targets.host.overrides.qutebrowser = {
       source = "input";
       input = "nixpkgs-stable";
@@ -225,10 +231,11 @@ let
     config = cudaConfig;
     overlays = [
       (nfuLib.mkOverlay {
+        target = "host";
         inputs.nixpkgs-stable = nixpkgs.outPath;
         lockFile = {
           version = 1;
-          overrides.btop = stableLock.overrides.qutebrowser;
+          targets.host.overrides.btop = stableLock.targets.host.overrides.qutebrowser;
         };
       })
     ];
@@ -256,10 +263,11 @@ let
   };
   revisionApplied =
     (nfuLib.mkOverlay {
+      target = "host";
       inputs.nixpkgs-stable = fakeRevision false;
       lockFile = {
         version = 1;
-        overrides.hello = stableLock.overrides.qutebrowser;
+        targets.host.overrides.hello = stableLock.targets.host.overrides.qutebrowser;
       };
     })
       primaryRevision
@@ -692,7 +700,7 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 2;
-            overrides = { };
+            targets = { };
           }
         )).success;
       message = "unsupported nfu.lock version must fail evaluation";
@@ -702,8 +710,9 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
-            overrides.foo = {
+            targets.host.overrides.foo = {
               source = "last-known-good";
+              reason = "cache-miss";
               locked = {
                 type = "github";
                 owner = "nixos";
@@ -742,8 +751,9 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
-            overrides.foo = {
+            targets.host.overrides.foo = {
               source = "invalid-source";
+              reason = "cache-miss";
             };
           }
         )).success;
@@ -754,7 +764,7 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1.0;
-            overrides = { };
+            targets = { };
           }
         )).success;
       message = "float version 1.0 must fail readLock on parsed attrsets";
@@ -764,8 +774,9 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
-            overrides.hello = {
+            targets.host.overrides.hello = {
               source = "input";
+              reason = "cache-miss";
               input = builtins.fromJSON ''"\u2003"'';
             };
           }
@@ -779,6 +790,7 @@ in
             version = 1;
             targets.host.overrides.hello = {
               source = "input";
+              reason = "cache-miss";
               input = builtins.fromJSON ''"\u00a0"'';
             };
           }
@@ -791,13 +803,14 @@ in
           visible = builtins.fromJSON ''"\u2003nixpkgs-stable\u00a0"'';
           parsed = nfuLib.readLock {
             version = 1;
-            overrides.hello = {
+            targets.host.overrides.hello = {
               source = "input";
+              reason = "cache-miss";
               input = visible;
             };
           };
         in
-        parsed.overrides.hello.input == visible;
+        parsed.targets.host.overrides.hello.input == visible;
       message = "input with visible characters and surrounding Unicode White_Space must preserve exact value";
     }
     {
@@ -828,8 +841,9 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
-            overrides.hello = {
+            targets.host.overrides.hello = {
               source = "input";
+              reason = "cache-miss";
               input = "nixpkgs-stable";
               extra = 1;
             };
@@ -842,8 +856,9 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
-            overrides.hello = {
+            targets.host.overrides.hello = {
               source = "release";
+              reason = "cache-miss";
               locked = {
                 type = "github";
                 owner = "NixOS";
@@ -861,23 +876,29 @@ in
 
   nfu-lib-overlay = mkCheck "nfu-lib-overlay" [
     {
+      # `false` means that the argument has no default.
+      condition = !(builtins.functionArgs nfuLib.mkOverlay).target;
+      message = "mkOverlay must require target";
+    }
+    {
       condition =
         nestedApplied.foo.bar == "stable"
         && nestedApplied.foo.nested.baz == "historical"
         && nestedApplied.foo.sibling == "keep"
         && nestedApplied.foo.nested.other == "other"
         && !(builtins.hasAttr "foo.bar" nestedApplied);
-      message = "nested global and target overrides must preserve siblings";
+      message = "nested package paths must preserve siblings";
     }
     {
       condition =
         !(builtins.tryEval (
           nfuLib.mkOverlay {
+            target = "host";
             inputs = { };
             lockFile = stableLock // {
-              overrides = {
-                foo = stableLock.overrides.qutebrowser;
-                "foo.bar" = stableLock.overrides.qutebrowser;
+              targets.host.overrides = {
+                foo = stableLock.targets.host.overrides.qutebrowser;
+                "foo.bar" = stableLock.targets.host.overrides.qutebrowser;
               };
             };
           }
@@ -910,8 +931,12 @@ in
     {
       condition =
         releaseApplied.qutebrowser.name == "qutebrowser-lkg-aaaa"
-        && releaseApplied.qutebrowser.passthru.nfuRevision == lkgLock.overrides.qutebrowser.locked.rev
-        && releaseApplied.qutebrowser.passthru.nfuNarHash == lkgLock.overrides.qutebrowser.locked.narHash;
+        &&
+          releaseApplied.qutebrowser.passthru.nfuRevision
+          == lkgLock.targets.host.overrides.qutebrowser.locked.rev
+        &&
+          releaseApplied.qutebrowser.passthru.nfuNarHash
+          == lkgLock.targets.host.overrides.qutebrowser.locked.narHash;
       message = "release override must resolve via locked source with no flake inputs or local history";
     }
     {
@@ -929,6 +954,7 @@ in
       condition =
         !(builtins.tryEval (
           nfuLib.mkOverlay {
+            target = "host";
             inputs.nixpkgs-stable = fakeStableSrc;
             lockFile = stableLock;
             exclude = [ "qutebrowser" ];
@@ -940,10 +966,11 @@ in
       condition =
         !(builtins.tryEval (
           nfuLib.mkOverlay {
+            target = "host";
             inputs.nixpkgs-stable = fakeStableSrc;
             lockFile = {
               version = 1;
-              overrides."foo.bar" = stableLock.overrides.qutebrowser;
+              targets.host.overrides."foo.bar" = stableLock.targets.host.overrides.qutebrowser;
             };
             exclude = [ "foo" ];
           }
@@ -955,10 +982,11 @@ in
         !(builtins.tryEval (
           (
             (nfuLib.mkOverlay {
+              target = "host";
               inputs.nixpkgs-stable = fakeStableSrc;
               lockFile = {
                 version = 1;
-                overrides."foo.bar" = stableLock.overrides.qutebrowser;
+                targets.host.overrides."foo.bar" = stableLock.targets.host.overrides.qutebrowser;
               };
             })
               (basePrev // { foo = "not-a-set"; })
@@ -1045,6 +1073,18 @@ in
               { remoteCaches = [ "https://cache.nixos.org" ]; }
             ];
       message = "removed legacy fallback module options must fail module evaluation";
+    }
+    {
+      condition =
+        builtins.any
+          (
+            entry:
+            !entry.assertion
+            && entry.message == "programs.nfu.applyOverlay requires programs.nfu.target to be set."
+          )
+          (evalSystemModuleWith self.nixosModules.default { programs.nfu.target = lib.mkForce null; })
+          .config.assertions;
+      message = "applyOverlay without a target must fail an assertion that names the option";
     }
     {
       condition =

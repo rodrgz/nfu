@@ -287,7 +287,6 @@ mod tests {
             source,
             reason,
             detail: detail.to_owned(),
-            candidate_nixpkgs_rev: None,
         };
         let report = RunReport {
             action: RunAction::Update,
@@ -354,7 +353,7 @@ mod tests {
                     "git".to_string(),
                     entry(
                         release("222222222222"),
-                        OverrideReason::BuildFailure,
+                        OverrideReason::EvalFailure,
                         "nixpkgs failed to build; previous release also failed",
                     ),
                 ),
@@ -375,7 +374,7 @@ mod tests {
                 "Overrides:\n",
                 "  [opened]   hello        primary -> nixpkgs-stable  primary: eval failure\n",
                 "  [kept]     qutebrowser  release (23bf3288d87f)  primary: cache miss\n",
-                "  [switched] git          release (111111111111) -> release (222222222222)  primary: build failure\n",
+                "  [switched] git          release (111111111111) -> release (222222222222)  primary: eval failure\n",
                 "  [removed]  ripgrep      nixpkgs-stable -> primary  override removed (fallback disabled)\n",
                 "  [kept]     missing      nixpkgs-stable  primary: reason unavailable\n",
             )
@@ -409,7 +408,6 @@ mod tests {
                 },
                 reason: OverrideReason::CacheMiss,
                 detail: String::new(),
-                candidate_nixpkgs_rev: None,
             },
         );
         let report = StatusReport {

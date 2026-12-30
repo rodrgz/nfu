@@ -64,6 +64,25 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             }
         };
 
+        // Restoring a lock that nothing can read would only move the failure to
+        // the next command.
+        if let Some(restored) = next_nfu.as_deref()
+            && let Err(error) = NfuLock::from_str(restored)
+            && repo
+                .read_file(&repo.root().join(&config.lock_file))?
+                .as_deref()
+                != Some(restored)
+        {
+            return Err(TransactionError::failure(format!(
+                "{lock_file} at {rev} can't be read by this version of nfu ({error}), so rollback \
+                 left both locks as they are. To go back anyway, restore only flake.lock from that \
+                 commit and choose the overrides again:\n  \
+                 git restore --source='{rev}' -- ':/flake.lock' && nfu update --locked",
+                lock_file = config.lock_file,
+                rev = baseline.rev,
+            )));
+        }
+
         let outcome = write_lock_pair(
             repo,
             Some(&snapshot),

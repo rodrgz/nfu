@@ -1,13 +1,17 @@
 {
-  "overrides": {
-    "hello": {
-      "source": "last-known-good",
-      "locked": {
-        "type": "git",
-        "rev": "1234",
-        "narHash": "sha256-example="
-      },
-      "reason": "cache-miss"
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "locked": {
+            "narHash": "sha256-example=",
+            "rev": "1234",
+            "type": "git"
+          },
+          "reason": "cache-miss",
+          "source": "last-known-good"
+        }
+      }
     }
   },
   "version": 1

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::harness::{
     FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, history_records, json_success, nix_calls,
-    rewrite_config, success, target_realizations,
+    rewrite_config, stable_override_bytes, success, target_realizations,
 };
 
 #[test]
@@ -509,8 +509,8 @@ fn verbose_build_classifies_warnings_and_errors_identically_on_pipe_and_pty() {
             ),
         )
         .unwrap();
-        let locked_override = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
-        fs::write(h.repo_dir.join("nfu.lock"), locked_override).unwrap();
+        let locked_override = format!("{}\n", stable_override_bytes("qutebrowser"));
+        fs::write(h.repo_dir.join("nfu.lock"), &locked_override).unwrap();
         h.git(&[
             "commit",
             "-am",

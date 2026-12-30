@@ -4,8 +4,8 @@ use std::process::Command;
 
 use super::harness::{
     TestHarness, archive_fixture, failure, history_path, history_records, json_failure,
-    json_success, make_flake_lock, nix_calls, removal_reason, rewrite_config, run_failure, success,
-    verify_concurrent_base_changes, write_stable_override,
+    json_success, make_flake_lock, nix_calls, removal_reason, rewrite_config, run_failure,
+    stable_override_bytes, success, verify_concurrent_base_changes, write_stable_override,
 };
 
 #[test]
@@ -63,9 +63,15 @@ fn custom_inputs_can_swap_roles_without_reusing_the_previous_primary_history() {
         }
         let lock: serde_json::Value = serde_json::from_str(&h.read_nfu_lock()).unwrap();
         if rev == "B" {
-            assert_eq!(lock["overrides"]["qutebrowser"]["input"], "release");
+            assert_eq!(
+                lock["targets"]["host"]["overrides"]["qutebrowser"]["input"],
+                "release"
+            );
         } else if rev == "C" {
-            assert_eq!(lock["overrides"]["qutebrowser"]["input"], "rolling");
+            assert_eq!(
+                lock["targets"]["host"]["overrides"]["qutebrowser"]["input"],
+                "rolling"
+            );
         }
     }
 }
@@ -623,10 +629,10 @@ fn update_locked_reports_accurate_removed_override_reasons() {
     let h = TestHarness::new("removed-override-reasons");
     let cfg_path = h.repo_dir.join("nfu.toml");
     let orig_cfg = fs::read_to_string(&cfg_path).unwrap();
-    let seeded_lock = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"source\": \"input\",\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\"\n    }\n  },\n  \"version\": 1\n}\n";
+    let seeded_lock = stable_override_bytes("qutebrowser");
 
     // 1. fallback.enable = false -> "override removed (fallback disabled)"
-    fs::write(h.repo_dir.join("nfu.lock"), seeded_lock).unwrap();
+    fs::write(h.repo_dir.join("nfu.lock"), &seeded_lock).unwrap();
     fs::write(
         &cfg_path,
         orig_cfg.replace("[fallback]\nenable = true", "[fallback]\nenable = false"),
@@ -647,7 +653,7 @@ fn update_locked_reports_accurate_removed_override_reasons() {
     );
 
     // 2. Removed from packages.include -> "override removed (not in managed package list)"
-    fs::write(h.repo_dir.join("nfu.lock"), seeded_lock).unwrap();
+    fs::write(h.repo_dir.join("nfu.lock"), &seeded_lock).unwrap();
     fs::write(
         &cfg_path,
         orig_cfg.replace("include = [\"qutebrowser\"]", "include = []"),
@@ -668,7 +674,7 @@ fn update_locked_reports_accurate_removed_override_reasons() {
     );
 
     // 3. Managed package passes the primary cache probe.
-    fs::write(h.repo_dir.join("nfu.lock"), seeded_lock).unwrap();
+    fs::write(h.repo_dir.join("nfu.lock"), &seeded_lock).unwrap();
     fs::write(&cfg_path, &orig_cfg).unwrap();
     let out_recovered = h.run_nfu(&["update", "--locked", "--json"]);
     assert!(
@@ -755,7 +761,6 @@ fn update_prepares_stable_override_in_configured_lock() {
     fs::create_dir_all(relocated.parent().unwrap()).unwrap();
     let existing = serde_json::json!({
         "version": 1,
-        "overrides": {},
         "targets": {"laptop": {"overrides": {"foo": {
             "source": "input", "input": "nixpkgs-stable", "reason": "cache-miss"
         }}}},
@@ -778,7 +783,7 @@ fn update_prepares_stable_override_in_configured_lock() {
     assert_eq!(firefox["input"], "nixpkgs-stable");
     assert_eq!(report["activeOverrides"]["firefox"], *firefox);
     assert_eq!(lock["targets"]["laptop"], existing["targets"]["laptop"]);
-    assert_eq!(lock["overrides"], serde_json::json!({}));
+    assert!(lock.get("overrides").is_none());
     assert_eq!(h.read_nfu_lock(), default_lock);
 }
 

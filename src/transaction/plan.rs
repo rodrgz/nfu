@@ -118,7 +118,7 @@ impl UpdateCache {
             cache.fingerprint.target.clone(),
             cache.active_overrides.clone(),
         );
-        NfuLock::new(1, BTreeMap::new(), targets)
+        NfuLock::new(1, targets)
             .ok()?
             .validate_paths(&cache.fingerprint.target)
             .ok()?;

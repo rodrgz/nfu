@@ -1,12 +1,17 @@
 {
-  "overrides": {
-    "hello": {
-      "source": "last-known-good",
-      "locked": {
-        "type": "github",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "locked": {
+            "owner": "NixOS",
+            "repo": "nixpkgs",
+            "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "type": "github"
+          },
+          "reason": "cache-miss",
+          "source": "last-known-good"
+        }
       }
     }
   },

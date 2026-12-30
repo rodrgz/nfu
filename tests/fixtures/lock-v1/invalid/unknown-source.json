@@ -1,7 +1,12 @@
 {
-  "overrides": {
-    "hello": {
-      "source": "bogus"
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "reason": "cache-miss",
+          "source": "bogus"
+        }
+      }
     }
   },
   "version": 1

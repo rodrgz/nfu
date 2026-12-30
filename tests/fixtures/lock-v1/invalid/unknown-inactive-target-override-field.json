@@ -1,5 +1,4 @@
 {
-  "overrides": {},
   "targets": {
     "host": {
       "overrides": {}
@@ -9,6 +8,7 @@
         "hello": {
           "extra": null,
           "input": "nixpkgs-stable",
+          "reason": "cache-miss",
           "source": "input"
         }
       }

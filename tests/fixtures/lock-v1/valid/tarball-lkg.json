@@ -1,13 +1,17 @@
 {
-  "overrides": {
-    "hello": {
-      "source": "last-known-good",
-      "locked": {
-        "type": "tarball",
-        "url": "https://example.org/nixpkgs.tar.gz",
-        "narHash": "sha256-tarball="
-      },
-      "reason": "cache-miss"
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "locked": {
+            "narHash": "sha256-tarball=",
+            "type": "tarball",
+            "url": "https://example.org/nixpkgs.tar.gz"
+          },
+          "reason": "cache-miss",
+          "source": "last-known-good"
+        }
+      }
     }
   },
   "version": 1

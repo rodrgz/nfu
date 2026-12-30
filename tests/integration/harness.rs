@@ -67,7 +67,7 @@ impl TestHarness {
         .unwrap();
         fs::write(
             self.repo_dir.join("nfu.lock"),
-            "{\n  \"overrides\": {},\n  \"version\": 1\n}\n",
+            "{\n  \"targets\": {},\n  \"version\": 1\n}\n",
         )
         .unwrap();
         fs::write(
@@ -116,8 +116,8 @@ qb_override_source() {{
     if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
   fi
   if [ ! -f "$lock_file" ]; then echo "primary"; return; fi
-  if grep -q '^  "targets": {{$' "$lock_file"; then
-    lock_content=$(sed -n '/^  "overrides": {{$/,/^  }},$/p; /^    "host": {{/,/^    }}/p' "$lock_file")
+  if [ "$(grep -c '^\[targets\.' nfu.toml 2>/dev/null)" -gt 1 ] && grep -q '^  "targets": {{$' "$lock_file"; then
+    lock_content=$(sed -n '/^    "host": {{/,/^    }}/p' "$lock_file")
   else
     lock_content=$(cat "$lock_file")
   fi
@@ -928,13 +928,13 @@ pub(super) fn rewrite_config(h: &TestHarness, edit: impl FnOnce(String) -> Strin
 pub(super) fn stable_override_bytes(attr: &str) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "version": 1,
-        "overrides": {
+        "targets": {"host": {"overrides": {
             (attr): {
                 "source": "input",
                 "input": "nixpkgs-stable",
                 "reason": "cache-miss",
             },
-        },
+        }}},
     }))
     .unwrap()
 }

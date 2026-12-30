@@ -3,7 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use super::harness::{
-    TestHarness, json_success, make_flake_lock, nix_calls, rewrite_config, success,
+    TestHarness, json_success, make_flake_lock, nix_calls, rewrite_config, run_failure,
+    stable_override_bytes, success,
 };
 
 #[test]
@@ -15,11 +16,7 @@ fn rollback_input_restores_shared_pins_and_discards_preview_offline() {
     let pin = include_str!("../fixtures/lock-v1/valid/release-target.json");
     fs::write(h.repo_dir.join("nfu.lock"), pin).unwrap();
     h.git(&["commit", "-am", "test: pin release"]);
-    fs::write(
-        h.repo_dir.join("nfu.lock"),
-        r#"{"version":1,"overrides":{}}"#,
-    )
-    .unwrap();
+    fs::write(h.repo_dir.join("nfu.lock"), r#"{"version":1,"targets":{}}"#).unwrap();
     fs::write(
         h.repo_dir.join("flake.lock"),
         make_flake_lock("rev-init", "sha256-init=", "other-new"),
@@ -122,11 +119,7 @@ fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
     let locks_dir = h.repo_dir.join("locks");
     let locks_file = locks_dir.join("nfu.lock");
     fs::create_dir_all(&locks_dir).unwrap();
-    fs::write(
-        &locks_file,
-        "{\n  \"overrides\": {},\n  \"version\": 1\n}\n",
-    )
-    .unwrap();
+    fs::write(&locks_file, "{\n  \"targets\": {},\n  \"version\": 1\n}\n").unwrap();
     fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
     let config_path = h.repo_dir.join("nfu.toml");
     let config = fs::read_to_string(&config_path).unwrap();
@@ -428,7 +421,7 @@ fn rollback_handles_mm_index_state_without_modifying_index() {
     let head_nfu = h.read_nfu_lock();
     fs::write(
         h.repo_dir.join("nfu.lock"),
-        "{\"overrides\":{},\"version\":1}\n",
+        "{\"targets\":{},\"version\":1}\n",
     )
     .unwrap();
     let out_uncommitted = h.run_nfu(&["rollback", "--json"]);
@@ -463,11 +456,7 @@ fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
     let locks_dir = h.repo_dir.join("locks");
     let locks_file = locks_dir.join("nfu.lock");
     fs::create_dir_all(&locks_dir).unwrap();
-    fs::write(
-        &locks_file,
-        "{\n  \"overrides\": {},\n  \"version\": 1\n}\n",
-    )
-    .unwrap();
+    fs::write(&locks_file, "{\n  \"targets\": {},\n  \"version\": 1\n}\n").unwrap();
     fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
     let config_path = h.repo_dir.join("nfu.toml");
     let config = fs::read_to_string(&config_path).unwrap();
@@ -484,7 +473,7 @@ fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
     fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
     fs::write(
         &locks_file,
-        "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n",
+        format!("{}\n", stable_override_bytes("qutebrowser")),
     )
     .unwrap();
     let _restore_guard = RestoreDirMode(locks_dir.clone());
@@ -501,15 +490,15 @@ fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
 #[test]
 fn rollback_preserves_locks_when_git_show_fails_and_handles_historically_missing_nfu_lock() {
     let h = TestHarness::new("rollback-git-show-error");
-    let committed_nfu = "{\n  \"overrides\": {\n    \"qutebrowser\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
-    fs::write(h.repo_dir.join("nfu.lock"), committed_nfu).unwrap();
+    let committed_nfu = format!("{}\n", stable_override_bytes("qutebrowser"));
+    fs::write(h.repo_dir.join("nfu.lock"), &committed_nfu).unwrap();
     h.git(&["add", "nfu.lock"]);
     h.git(&["commit", "-m", "chore: commit override"]);
 
     let dirty_flake = make_flake_lock("rev-dirty", "sha256-dirty=", "other-dirty");
-    let dirty_nfu = "{\n  \"overrides\": {\n    \"hello\": {\n      \"input\": \"nixpkgs-stable\",\n      \"reason\": \"cache-miss\",\n      \"source\": \"input\"\n    }\n  },\n  \"version\": 1\n}\n";
+    let dirty_nfu = format!("{}\n", stable_override_bytes("hello"));
     fs::write(h.repo_dir.join("flake.lock"), &dirty_flake).unwrap();
-    fs::write(h.repo_dir.join("nfu.lock"), dirty_nfu).unwrap();
+    fs::write(h.repo_dir.join("nfu.lock"), &dirty_nfu).unwrap();
 
     // Inject exit 128 only on `git show HEAD:nfu.lock`.
     let git_wrapper = h.bin_dir.join("git");
@@ -540,7 +529,7 @@ fn rollback_preserves_locks_when_git_show_fails_and_handles_historically_missing
         make_flake_lock("rev-after", "sha256-after=", "other-after"),
     )
     .unwrap();
-    fs::write(h_missing.repo_dir.join("nfu.lock"), committed_nfu).unwrap();
+    fs::write(h_missing.repo_dir.join("nfu.lock"), &committed_nfu).unwrap();
     h_missing.git(&["add", "flake.lock", "nfu.lock"]);
     h_missing.git(&["commit", "-m", "chore: add nfu.lock"]);
 
@@ -548,6 +537,54 @@ fn rollback_preserves_locks_when_git_show_fails_and_handles_historically_missing
     assert_eq!(rb_missing["mode"], "previous-lock");
     assert_eq!(
         h_missing.read_nfu_lock(),
-        "{\n  \"overrides\": {},\n  \"version\": 1\n}\n"
+        "{\n  \"targets\": {},\n  \"version\": 1\n}\n"
     );
+}
+
+#[test]
+fn rollback_refuses_an_unreadable_lock_and_its_way_out_works() {
+    let h = TestHarness::new("rollback-old-format");
+    let old_nfu = "{\"overrides\":{},\"version\":1}\n";
+    fs::write(h.repo_dir.join("nfu.lock"), old_nfu).unwrap();
+    h.git(&["commit", "-am", "chore: a lock in the old format"]);
+    let old_flake = h.read_flake_lock();
+
+    let new_flake = make_flake_lock("rev-new", "sha256-new=", "other-new");
+    fs::write(h.repo_dir.join("flake.lock"), &new_flake).unwrap();
+    let new_nfu = "{\n  \"targets\": {},\n  \"version\": 1\n}\n";
+    fs::write(h.repo_dir.join("nfu.lock"), new_nfu).unwrap();
+    h.git(&["commit", "-am", "chore: update pins and lock format"]);
+
+    let stderr = run_failure(&h, &["rollback"], 1);
+    assert!(
+        stderr.contains("nfu.lock at") && stderr.contains("unexpected field 'overrides'"),
+        "{stderr}"
+    );
+    assert_eq!(h.read_flake_lock(), new_flake);
+    assert_eq!(h.read_nfu_lock(), new_nfu);
+
+    // Run the printed command as it is.
+    let printed = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("git restore"))
+        .unwrap_or_else(|| panic!("no command in {stderr}"));
+    let nfu_dir = std::path::Path::new(env!("CARGO_BIN_EXE_nfu"))
+        .parent()
+        .unwrap();
+    let path = format!(
+        "{}:{}:{}",
+        h.bin_dir.display(),
+        nfu_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    success(
+        h.command("sh")
+            .env("PATH", path)
+            .args(["-c", printed])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(h.read_flake_lock(), old_flake);
+    assert_eq!(h.read_nfu_lock(), new_nfu);
 }

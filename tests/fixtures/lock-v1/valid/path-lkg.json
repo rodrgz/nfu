@@ -1,13 +1,17 @@
 {
-  "overrides": {
-    "hello": {
-      "source": "last-known-good",
-      "locked": {
-        "type": "path",
-        "path": "/example/nixpkgs",
-        "narHash": "sha256-example="
-      },
-      "reason": "cache-miss"
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "locked": {
+            "narHash": "sha256-example=",
+            "path": "/example/nixpkgs",
+            "type": "path"
+          },
+          "reason": "cache-miss",
+          "source": "last-known-good"
+        }
+      }
     }
   },
   "version": 1

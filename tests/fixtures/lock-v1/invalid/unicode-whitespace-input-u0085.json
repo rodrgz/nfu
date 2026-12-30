@@ -1,8 +1,13 @@
 {
-  "overrides": {
-    "hello": {
-      "input": "\u0085",
-      "source": "input"
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "input": "\u0085",
+          "reason": "cache-miss",
+          "source": "input"
+        }
+      }
     }
   },
   "version": 1

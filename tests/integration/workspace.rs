@@ -508,28 +508,33 @@ fn invalid_nfu_lock_schema_fails_status_update_and_build_without_mutating_locks(
     let cases = [
         (
             "unknown-root",
-            r#"{"version":1,"overrides":{},"extra":true}"#,
+            r#"{"version":1,"targets":{},"extra":true}"#,
             "unexpected field 'extra'",
         ),
         (
+            "removed-root-overrides",
+            r#"{"version":1,"overrides":{}}"#,
+            "unexpected field 'overrides'",
+        ),
+        (
             "unknown-inactive-target",
-            r#"{"version":1,"overrides":{},"targets":{"host":{"overrides":{}},"inactive":{"overrides":{},"extra":null}}}"#,
+            r#"{"version":1,"targets":{"host":{"overrides":{}},"inactive":{"overrides":{},"extra":null}}}"#,
             "unexpected field 'targets.inactive.extra'",
         ),
         (
             "float-version",
-            r#"{"version":1.0,"overrides":{}}"#,
+            r#"{"version":1.0,"targets":{}}"#,
             "version",
         ),
         (
             "unknown-locked-field",
-            r#"{"version":1,"overrides":{"qutebrowser":{"source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","narHash":"sha256-test=","lastModified":1700000000}}}}"#,
-            "unexpected field 'overrides.qutebrowser.locked.lastModified'",
+            r#"{"version":1,"targets":{"host":{"overrides":{"qutebrowser":{"reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","narHash":"sha256-test=","lastModified":1700000000}}}}}}"#,
+            "unexpected field 'targets.host.overrides.qutebrowser.locked.lastModified'",
         ),
         (
             "rewrite-triggering-unknown-override-field",
-            r#"{"version":1,"overrides":{"qutebrowser":{"source":"input","input":"nixpkgs-stable","extra":"drop-me"}}}"#,
-            "unexpected field 'overrides.qutebrowser.extra'",
+            r#"{"version":1,"targets":{"host":{"overrides":{"qutebrowser":{"reason":"cache-miss","source":"input","input":"nixpkgs-stable","extra":"drop-me"}}}}}"#,
+            "unexpected field 'targets.host.overrides.qutebrowser.extra'",
         ),
     ];
 
@@ -550,6 +555,11 @@ fn invalid_nfu_lock_schema_fails_status_update_and_build_without_mutating_locks(
             assert!(
                 stderr.contains(expected_err),
                 "{label} {cmd:?}: expected '{expected_err}' in '{stderr}'"
+            );
+            // Both ways out of a lock from another version of nfu.
+            assert!(
+                stderr.contains("nix flake update nfu") && stderr.contains("recreate the lock"),
+                "{label} {cmd:?}: no way out in '{stderr}'"
             );
             assert_eq!(
                 fs::read(h.repo_dir.join("flake.lock")).unwrap(),

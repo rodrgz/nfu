@@ -15,7 +15,6 @@ pub(super) struct CandidateLockPairInput<'a> {
     pub(super) old_overrides: &'a BTreeMap<String, OverrideEntry>,
     pub(super) selected_overrides: &'a BTreeMap<String, OverrideEntry>,
     pub(super) target_name: &'a str,
-    pub(super) multi_target: bool,
 }
 
 pub(super) struct CandidateLockPairPlan {
@@ -30,20 +29,14 @@ pub(super) fn plan_candidate_lock_pair(
     let flake_lock_changed = input.current_flake != Some(input.candidate_flake);
     let overrides_changed =
         !NfuLock::semantic_overrides_eq(input.old_overrides, input.selected_overrides);
-    let should_write_nfu_lock = flake_lock_changed
-        || overrides_changed
-        || input.current_nfu_bytes.is_none()
-        || (input.multi_target && !input.old_nfu_lock.global_overrides().is_empty());
+    let should_write_nfu_lock =
+        flake_lock_changed || overrides_changed || input.current_nfu_bytes.is_none();
 
     let new_nfu_bytes = match input.current_nfu_bytes {
         Some(current) if !should_write_nfu_lock => current.to_owned(),
         _ => {
             let mut lock = input.old_nfu_lock.clone();
-            lock.set_overrides_for_target(
-                input.target_name,
-                input.multi_target,
-                input.selected_overrides.clone(),
-            );
+            lock.set_overrides_for_target(input.target_name, input.selected_overrides.clone());
             lock.validate_paths(input.target_name)?;
             lock.to_pretty_string()?
         }

@@ -1,8 +1,8 @@
 {
   "overrides": {
     "hello": {
-      "approvedCommit": null,
       "input": "nixpkgs-stable",
+      "reason": "cache-miss",
       "source": "input"
     }
   },

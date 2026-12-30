@@ -34,7 +34,7 @@ let
     {
       inputs,
       lockFile,
-      target ? null,
+      target,
       exclude ? [ ],
       fetchTree ? builtins.fetchTree,
     }:

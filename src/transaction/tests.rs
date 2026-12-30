@@ -903,10 +903,7 @@ fn build_seeds_last_known_good_and_update_preserves_approval() {
     assert!(history.records[0].commit.is_none());
     assert!(matches!(
         &report.active_overrides["firefox"].source,
-        OverrideSource::LastKnownGood {
-            locked,
-            approved_commit
-        } if locked.rev() == Some("base") && approved_commit.is_none()
+        OverrideSource::LastKnownGood { locked } if locked.rev() == Some("base")
     ));
     assert!(nix.dry_runs.borrow().is_empty());
 }
@@ -1023,11 +1020,15 @@ fn validate_update_inputs_rejects_empty_and_flag_like_values() {
 #[test]
 fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_drift() {
     let base_nfu = r#"{
-  "overrides": {
-    "firefox": {
-      "source": "input",
-      "input": "nixpkgs-stable",
-      "reason": "cache-miss"
+  "targets": {
+    "host": {
+      "overrides": {
+        "firefox": {
+          "source": "input",
+          "input": "nixpkgs-stable",
+          "reason": "cache-miss"
+        }
+      }
     }
   },
   "version": 1
@@ -1113,7 +1114,6 @@ fn build_history_record_requires_resolvable_input_override() {
             },
             reason: OverrideReason::CacheMiss,
             detail: String::new(),
-            candidate_nixpkgs_rev: None,
         },
     )]);
     let record = build_history_record(
@@ -1141,7 +1141,6 @@ fn build_history_record_requires_resolvable_input_override() {
             },
             reason: OverrideReason::CacheMiss,
             detail: String::new(),
-            candidate_nixpkgs_rev: None,
         },
     )]);
     let err = build_history_record(
@@ -1367,9 +1366,6 @@ fn build_approval_errors_identify_published_links() {
 
 #[test]
 fn preview_and_update_predict_identical_lock_changes() {
-    use crate::lockfile::{OverrideEntry, OverrideReason};
-    use crate::resolution::tests::FLAKE_LOCK_WITH_SECONDARY;
-
     // 1. Absent nfu.lock + fallback.enable = false + unchanged flake.lock -> both true, the preview keeps nfu.lock absent.
     let disabled_toml =
         CONFIG_TOML.replace("[fallback]\nenable = true", "[fallback]\nenable = false");
@@ -1443,82 +1439,6 @@ fn preview_and_update_predict_identical_lock_changes() {
     assert!(!plan_same.flake_lock_changed);
     assert!(!plan_same.nfu_lock_changed);
     assert_eq!(plan_same.nfu_lock_changed, upd_same.nfu_lock_changed);
-
-    // 3. Multi-target with legacy global override in nfu.lock and identical selected overrides -> both true.
-    let multi_toml = format!(
-        "{CONFIG_TOML}\n[targets.server]\ntype = \"nixos\"\nattr = \"nixosConfigurations.server\"\nchecks = false\n"
-    );
-    let legacy_global = NfuLock::new(
-        1,
-        BTreeMap::from([(
-            "firefox".to_string(),
-            OverrideEntry {
-                source: OverrideSource::Input {
-                    input: "nixpkgs-stable".to_string(),
-                },
-                reason: OverrideReason::CacheMiss,
-                detail: String::new(),
-                candidate_nixpkgs_rev: None,
-            },
-        )]),
-        BTreeMap::new(),
-    )
-    .unwrap()
-    .to_pretty_string()
-    .unwrap();
-    let base_with_secondary = FLAKE_LOCK_WITH_SECONDARY.replace("candidate", "base");
-    let repo_multi = MemoryWorkspace {
-        files: RefCell::new(BTreeMap::from([
-            ("/base/nfu.toml".to_string(), multi_toml),
-            ("/base/flake.lock".to_string(), base_with_secondary.clone()),
-            ("/base/nfu.lock".to_string(), legacy_global.clone()),
-        ])),
-        snapshot_intact: true,
-        head: "base1111".to_string(),
-        ..Default::default()
-    };
-    let nix_multi = MockNix {
-        files: Some(&repo_multi.files),
-        updated_flake_lock: Some(base_with_secondary),
-        dry_runs: queue([
-            cache_miss(),
-            cache_miss(),
-            Ok(DryRunPlan::default()),
-            Ok(DryRunPlan::default()),
-        ]),
-        ..Default::default()
-    };
-    let plan_multi = deps(&repo_multi, &nix_multi, &mut history, &diagnostics)
-        .update(&UpdateOptions {
-            target: Some("host".to_string()),
-            inputs: Vec::new(),
-            locked: false,
-            dry_run: true,
-            verbose: false,
-        })
-        .unwrap();
-    assert!(!plan_multi.flake_lock_changed);
-    assert!(plan_multi.nfu_lock_changed);
-    assert_eq!(repo_multi.files.borrow()["/base/nfu.lock"], legacy_global);
-
-    let upd_multi = deps(&repo_multi, &nix_multi, &mut history, &diagnostics)
-        .update(&UpdateOptions {
-            target: Some("host".to_string()),
-            inputs: Vec::new(),
-            locked: false,
-            dry_run: false,
-            verbose: false,
-        })
-        .unwrap();
-    assert_eq!(plan_multi.flake_lock_changed, upd_multi.flake_lock_changed);
-    assert_eq!(plan_multi.nfu_lock_changed, upd_multi.nfu_lock_changed);
-    let rewritten: NfuLock = repo_multi.files.borrow()["/base/nfu.lock"].parse().unwrap();
-    assert!(rewritten.global_overrides().is_empty());
-    assert!(
-        rewritten
-            .effective_overrides("host")
-            .contains_key("firefox")
-    );
 }
 
 #[test]

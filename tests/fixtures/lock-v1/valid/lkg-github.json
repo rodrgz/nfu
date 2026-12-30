@@ -1,16 +1,20 @@
 {
-  "overrides": {
-    "qutebrowser": {
-      "source": "last-known-good",
-      "locked": {
-        "type": "github",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "narHash": "sha256-test-hash-aaaa="
-      },
-      "approvedCommit": "deadbeef",
-      "reason": "build-failure"
+  "targets": {
+    "host": {
+      "overrides": {
+        "qutebrowser": {
+          "detail": "primary (nixpkgs) failed evaluation",
+          "locked": {
+            "narHash": "sha256-test-hash-aaaa=",
+            "owner": "NixOS",
+            "repo": "nixpkgs",
+            "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "type": "github"
+          },
+          "reason": "eval-failure",
+          "source": "last-known-good"
+        }
+      }
     }
   },
   "version": 1

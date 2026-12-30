@@ -296,7 +296,6 @@ impl HistoryReadPort for TestHistory {
                 "rev": "known-good", "narHash": "sha256-good="
             }))
             .unwrap(),
-            approved_commit: Some("baseline".to_string()),
         }))
     }
 
@@ -518,7 +517,6 @@ fn combined_check_runs_only_with_overrides_and_lists_them_when_the_cause_is_unkn
                 },
                 reason: OverrideReason::CacheMiss,
                 detail: String::new(),
-                candidate_nixpkgs_rev: None,
             },
         );
     }
@@ -610,7 +608,7 @@ fn fallback_priority_controls_probe_order() {
             let result = evaluate_with_config(&nix, &history, cfg, &mut writes).unwrap();
             assert_eq!(
                 matches!(
-                    writes[2].global_overrides()["firefox"].source,
+                    writes[2].effective_overrides("host")["firefox"].source,
                     OverrideSource::Input { .. }
                 ),
                 prefer_secondary_over_last_known_good
@@ -678,7 +676,11 @@ fn aborts_without_fallback(failure_kind: NixFailureKind, expected_kind: FailureK
     let history = TestHistory::default();
     let result = evaluate(&nix, &history, &mut writes);
     assert!(matches!(result, Err(ref diag) if diag.kind == expected_kind));
-    assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
+    assert!(
+        writes
+            .iter()
+            .all(|lock| lock.effective_overrides("host").is_empty())
+    );
     assert_eq!(history.lookups.get(), 0);
 }
 
@@ -800,7 +802,11 @@ fn failed_primary_dry_run_of_an_evaluated_package_aborts_without_fallback() {
         .expect("a package that evaluates must not fall back");
     assert_eq!(diag.kind, FailureKind::Machine);
     assert!(diag.headline.contains("qutebrowser"), "{}", diag.headline);
-    assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
+    assert!(
+        writes
+            .iter()
+            .all(|lock| lock.effective_overrides("host").is_empty())
+    );
     assert_eq!(history.lookups.get(), 0);
     assert!(nix.dry_runs.borrow().is_empty());
 }
@@ -845,7 +851,11 @@ fn batch_eval_failure_aborts_without_fallback_on_global_preflight_error() {
     let history = TestHistory::default();
     let result = evaluate(&nix, &history, &mut writes);
     assert!(matches!(result, Err(ref diag) if diag.kind == FailureKind::Failure));
-    assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
+    assert!(
+        writes
+            .iter()
+            .all(|lock| lock.effective_overrides("host").is_empty())
+    );
     assert_eq!(history.lookups.get(), 0);
     assert_eq!(nix.preflight_calls.get(), 2);
     assert_eq!(nix.dry_run_calls.get(), 1);
@@ -871,7 +881,11 @@ fn batch_network_and_interrupted_abort_without_fallback() {
         let history = TestHistory::default();
         let result = evaluate(&nix, &history, &mut writes);
         assert!(matches!(result, Err(ref diag) if diag.kind == expected_kind));
-        assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
+        assert!(
+            writes
+                .iter()
+                .all(|lock| lock.effective_overrides("host").is_empty())
+        );
         assert_eq!(history.lookups.get(), 0);
         assert_eq!(nix.preflight_calls.get(), 1);
         assert_eq!(nix.dry_run_calls.get(), 1);
@@ -1114,7 +1128,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         writes
             .borrow()
             .iter()
-            .all(|lock| lock.global_overrides().is_empty())
+            .all(|lock| lock.effective_overrides("host").is_empty())
     );
 
     // 2. secondary = "absent", order = ["primary", "secondary", "last_known_good"] -> skips to LKG.
@@ -1748,11 +1762,9 @@ fn missing_or_mismatched_provenance_markers_fail_update_and_build() {
         OverrideEntry {
             source: OverrideSource::LastKnownGood {
                 locked: tarball_locked,
-                approved_commit: None,
             },
             reason: OverrideReason::CacheMiss,
             detail: String::new(),
-            candidate_nixpkgs_rev: None,
         },
     )]);
     let roots = tempfile::tempdir().unwrap();
@@ -2487,7 +2499,6 @@ fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_
             },
             reason: OverrideReason::CacheMiss,
             detail: "cached".to_string(),
-            candidate_nixpkgs_rev: None,
         },
     )]);
 
