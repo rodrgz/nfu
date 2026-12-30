@@ -230,10 +230,7 @@ fn init_accepts_explicit_flake_attr_and_package_root() {
     assert!(h.repo_dir.join("nfu.lock").is_file());
 
     h.clear_state("nix-calls");
-    assert_eq!(
-        json_success(h.run_nfu(&["update", "--json"]))["target"],
-        "default"
-    );
+    assert!(json_success(h.run_nfu(&["update", "--json"]))["targets"]["default"].is_object());
     assert_eq!(
         json_success(h.run_nfu(&["build", "--json"]))["outPaths"],
         serde_json::json!([FIXTURE_OUT_PATH])

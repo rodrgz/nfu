@@ -117,7 +117,7 @@ qb_override_source() {{
   fi
   if [ ! -f "$lock_file" ]; then echo "primary"; return; fi
   if [ "$(grep -c '^\[targets\.' nfu.toml 2>/dev/null)" -gt 1 ] && grep -q '^  "targets": {{$' "$lock_file"; then
-    lock_content=$(sed -n '/^    "host": {{/,/^    }}/p' "$lock_file")
+    lock_content=$(sed -n '/^    "'"${{TARGET_BLOCK:-host}}"'": {{/,/^    }}/p' "$lock_file")
   else
     lock_content=$(cat "$lock_file")
   fi
@@ -145,6 +145,8 @@ if [ "$sub" = "--version" ]; then
   exit 0
 fi
 printf '%s %s\n' "$sub" "$*" >> "$STATE_DIR/nix-calls"
+# The target that this call is about, when its installable or expression says.
+TARGET_BLOCK=$(printf '%s' "$*" | grep -o 'Configurations\.[A-Za-z0-9_-]*' | head -n 1 | cut -d. -f2 || true)
 
 case "$sub" in
   flake)
@@ -944,7 +946,7 @@ pub(super) fn write_stable_override(h: &TestHarness, attr: &str) {
 }
 
 pub(super) fn removal_reason<'a>(report: &'a serde_json::Value, package: &str) -> &'a str {
-    report["transitions"]
+    report["targets"]["host"]["transitions"]
         .as_array()
         .unwrap()
         .iter()

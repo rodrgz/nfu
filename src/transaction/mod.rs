@@ -295,14 +295,22 @@ pub(crate) struct InputDiff {
 pub(crate) struct RunReport {
     pub(crate) action: RunAction,
     pub(crate) phase: RunPhase,
-    pub(crate) target: String,
     pub(crate) input_diffs: Vec<InputDiff>,
-    pub(crate) transitions: Vec<OverrideTransition>,
-    pub(crate) active_overrides: BTreeMap<String, OverrideEntry>,
     pub(crate) flake_lock_changed: bool,
     pub(crate) nfu_lock_changed: bool,
-    pub(crate) planned_local_builds: Vec<String>,
     pub(crate) preview_reused: bool,
+    /// Notes about the whole run.
+    pub(crate) notes: Vec<String>,
+    /// The targets that were rechecked.
+    pub(crate) targets: BTreeMap<String, TargetReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TargetReport {
+    pub(crate) transitions: Vec<OverrideTransition>,
+    pub(crate) active_overrides: BTreeMap<String, OverrideEntry>,
+    pub(crate) planned_local_builds: Vec<String>,
     pub(crate) notes: Vec<String>,
 }
 

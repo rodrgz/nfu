@@ -911,7 +911,7 @@ fn build_seeds_last_known_good_and_update_preserves_approval() {
     assert_eq!(history.records.len(), 1);
     assert!(history.records[0].commit.is_none());
     assert!(matches!(
-        &report.active_overrides["firefox"].source,
+        &report.targets["host"].active_overrides["firefox"].source,
         OverrideSource::LastKnownGood { locked } if locked.rev() == Some("base")
     ));
     assert!(nix.dry_runs.borrow().is_empty());

@@ -98,7 +98,7 @@ pub(super) enum Commands {
         long_about = "Resolve flake inputs and per-package fallbacks in an isolated worktree with tracked and staged edits. Writes the candidate locks for review. Use nfu build to realize and validate the current pair."
     )]
     Update {
-        /// Target name from nfu.toml
+        /// Recheck only this target from nfu.toml (default: every target)
         #[arg(long, value_name = "NAME", value_parser = parse_name)]
         target: Option<String>,
         /// Update only the named input (repeatable; omit to update all)

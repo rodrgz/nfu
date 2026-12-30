@@ -12,9 +12,11 @@ pub(super) struct CandidateLockPairInput<'a> {
     pub(super) candidate_flake: &'a str,
     pub(super) current_nfu_bytes: Option<&'a str>,
     pub(super) old_nfu_lock: &'a NfuLock,
-    pub(super) old_overrides: &'a BTreeMap<String, OverrideEntry>,
-    pub(super) selected_overrides: &'a BTreeMap<String, OverrideEntry>,
-    pub(super) target_name: &'a str,
+    /// The overrides chosen for each rechecked target.
+    pub(super) selected: &'a BTreeMap<&'a str, &'a BTreeMap<String, OverrideEntry>>,
+    /// Set when every configured target was rechecked, so that the entries of
+    /// other targets are dropped.
+    pub(super) drop_other_targets: bool,
 }
 
 pub(super) struct CandidateLockPairPlan {
@@ -27,17 +29,31 @@ pub(super) fn plan_candidate_lock_pair(
     input: CandidateLockPairInput<'_>,
 ) -> Result<CandidateLockPairPlan> {
     let flake_lock_changed = input.current_flake != Some(input.candidate_flake);
-    let overrides_changed =
-        !NfuLock::semantic_overrides_eq(input.old_overrides, input.selected_overrides);
-    let should_write_nfu_lock =
-        flake_lock_changed || overrides_changed || input.current_nfu_bytes.is_none();
+    let overrides_changed = input.selected.iter().any(|(target, selected)| {
+        !NfuLock::semantic_overrides_eq(&input.old_nfu_lock.effective_overrides(target), selected)
+    });
+    let drops_targets = input.drop_other_targets
+        && input
+            .old_nfu_lock
+            .target_names()
+            .any(|target| !input.selected.contains_key(target));
+    let should_write_nfu_lock = flake_lock_changed
+        || overrides_changed
+        || drops_targets
+        || input.current_nfu_bytes.is_none();
 
     let new_nfu_bytes = match input.current_nfu_bytes {
         Some(current) if !should_write_nfu_lock => current.to_owned(),
         _ => {
-            let mut lock = input.old_nfu_lock.clone();
-            lock.set_overrides_for_target(input.target_name, input.selected_overrides.clone());
-            lock.validate_paths(input.target_name)?;
+            let mut lock = if input.drop_other_targets {
+                NfuLock::empty()
+            } else {
+                input.old_nfu_lock.clone()
+            };
+            for (target, selected) in input.selected {
+                lock.set_overrides_for_target(target, (*selected).clone());
+                lock.validate_paths(target)?;
+            }
             lock.to_pretty_string()?
         }
     };

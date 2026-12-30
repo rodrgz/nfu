@@ -108,7 +108,7 @@ fn update_fast_path_reports_what_the_full_path_reports() {
         assert!(!fast_checked_target, "{scenario}");
         assert!(full_checked_target, "{scenario}");
         assert_eq!(fast, full, "{scenario}");
-        let count = |field: &str| match &full.0[field] {
+        let count = |field: &str| match &full.0["targets"]["host"][field] {
             serde_json::Value::Object(map) => map.len(),
             serde_json::Value::Array(list) => list.len(),
             _ => panic!("{field}: {}", full.0),
@@ -131,8 +131,8 @@ fn update_discards_cache_from_older_discovery_rules() {
     json_success(h.run_nfu(&["update", "--json"]));
     let path = h.repo_dir.join(".git/nfu/last-update.json");
     let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(stored["version"], 2);
-    stored["version"] = 1.into();
+    assert_eq!(stored["host"]["version"], 2);
+    stored["host"]["version"] = 1.into();
     fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     h.clear_state("nix-calls");
     json_success(h.run_nfu(&["update", "--json"]));
@@ -142,7 +142,7 @@ fn update_discards_cache_from_older_discovery_rules() {
         "{calls:?}"
     );
     let replaced: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(replaced["version"], 2);
+    assert_eq!(replaced["host"]["version"], 2);
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
 
     // 1st run resolves qutebrowser to release (cccccccccccc) 2/10 and persists both caches.
     let first = json_success(h.run_nfu(&["update", "--json"]));
-    assert_eq!(first["transitions"][0]["kind"], "opened");
+    assert_eq!(first["targets"]["host"]["transitions"][0]["kind"], "opened");
     assert!(h.repo_dir.join(".git/nfu/release-cache.json").is_file());
     assert!(h.repo_dir.join(".git/nfu/last-update.json").is_file());
 
@@ -197,13 +197,16 @@ fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
 
     // JSON output preserves both `from` and `to` on `kept`.
     let second_json = json_success(h.run_nfu(&["update", "--json"]));
-    assert_eq!(second_json["transitions"][0]["kind"], "kept");
     assert_eq!(
-        second_json["transitions"][0]["from"],
+        second_json["targets"]["host"]["transitions"][0]["kind"],
+        "kept"
+    );
+    assert_eq!(
+        second_json["targets"]["host"]["transitions"][0]["from"],
         format!("release ({expected_rev})")
     );
     assert_eq!(
-        second_json["transitions"][0]["to"],
+        second_json["targets"]["host"]["transitions"][0]["to"],
         format!("release ({expected_rev})")
     );
 
@@ -211,8 +214,14 @@ fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
     h.set_state("allow-bbbb", "1");
     h.clear_state("nix-calls");
     let switched = json_success(h.run_nfu(&["update", "--json"]));
-    assert_eq!(switched["transitions"][0]["kind"], "switched");
-    assert_eq!(switched["transitions"][0]["to"], "release (bbbbbbbbbbbb)");
+    assert_eq!(
+        switched["targets"]["host"]["transitions"][0]["kind"],
+        "switched"
+    );
+    assert_eq!(
+        switched["targets"]["host"]["transitions"][0]["to"],
+        "release (bbbbbbbbbbbb)"
+    );
     assert!(
         nix_calls(&h)
             .iter()
@@ -223,9 +232,12 @@ fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
     h.clear_state("allow-bbbb");
     h.clear_state("nix-calls");
     let switched_back = json_success(h.run_nfu(&["update", "--json"]));
-    assert_eq!(switched_back["transitions"][0]["kind"], "switched");
     assert_eq!(
-        switched_back["transitions"][0]["to"],
+        switched_back["targets"]["host"]["transitions"][0]["kind"],
+        "switched"
+    );
+    assert_eq!(
+        switched_back["targets"]["host"]["transitions"][0]["to"],
         "release (cccccccccccc)"
     );
     assert!(
@@ -246,8 +258,14 @@ fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
     h.clear_state(&format!("rule-{}:primary", "a".repeat(40)));
     h.clear_state("nix-calls");
     let recovered = json_success(h.run_nfu(&["update", "--json"]));
-    assert_eq!(recovered["transitions"][0]["kind"], "removed");
-    assert_eq!(recovered["transitions"][0]["to"], "primary");
+    assert_eq!(
+        recovered["targets"]["host"]["transitions"][0]["kind"],
+        "removed"
+    );
+    assert_eq!(
+        recovered["targets"]["host"]["transitions"][0]["to"],
+        "primary"
+    );
     assert!(
         nix_calls(&h)
             .iter()

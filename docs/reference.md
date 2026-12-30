@@ -30,8 +30,9 @@ directory that can't be used.
 | [`nfu status`](#status) | Inspect the lock pair, active overrides, and recent failures. |
 | [`nfu rollback`](#recovery) | Restore locks in the working tree from Git history. |
 
-If `nfu.toml` defines more than one target, pass `--target NAME` to `update`,
-`build`, and `status`. [Rollback](#recovery) affects the shared lockfiles.
+`update` resolves every target in `nfu.toml`, or one with `--target NAME`.
+`build` and `status` work on one target: pass `--target NAME` when there are
+several. [Rollback](#recovery) affects the shared lockfiles.
 
 ### Initialization
 
@@ -82,6 +83,7 @@ writes the proposed lock pair to the working tree. It can create the first
 
 | Option | Effect |
 | --- | --- |
+| `--target NAME` | Recalculate the overrides of this target alone. |
 | `--input NAME` | Refresh just this input. Repeat for multiple inputs. |
 | `--locked` | Keep `flake.lock` byte for byte and recalculate overrides. Requires an existing `flake.lock`. |
 | `--dry-run` | Save a local preview. Leave both checkout locks untouched. Combine with either option above. |
@@ -90,6 +92,15 @@ writes the proposed lock pair to the working tree. It can create the first
 You can run successive updates for different inputs without losing earlier
 uncommitted lock changes. Empty, flag-like, and unmatched input names fail
 before either lock changes. `--locked` conflicts with `--input`.
+
+Without `--target`, `update` refreshes the inputs once, resolves every target
+against that `flake.lock`, and writes one pair of locks. If any target fails,
+nothing is written and the error names the target. Entries of targets that
+`nfu.toml` no longer defines are dropped from `nfu.lock`.
+
+With `--target`, the other entries stay as they are. When `flake.lock`
+changes, a note lists the targets that weren't rechecked: their overrides were
+chosen for the previous pins.
 
 #### Previews
 
@@ -101,7 +112,7 @@ nfu update --input nixpkgs --dry-run
 nfu update --input nixpkgs
 ```
 
-Reuse requires the same target, input selection, refresh mode, `HEAD`, lock
+Reuse requires the same `--target` choice, input selection, refresh mode, `HEAD`, lock
 contents, tracked source, configuration, history, and Nix settings. A match
 skips upstream and cache queries. A mismatch triggers fresh preparation.
 A successful update consumes or replaces the preview. Run another dry run
@@ -181,9 +192,17 @@ credential helper, or set `access-tokens` in your Nix configuration.
 
 | Command | Useful JSON fields |
 | --- | --- |
-| `update` | `phase` (`preview` or `prepared`), `inputDiffs`, `transitions`, `activeOverrides`, `plannedLocalBuilds`, `previewReused` |
+| `update` | `phase` (`preview` or `prepared`), `inputDiffs`, `flakeLockChanged`, `nfuLockChanged`, `previewReused`, `notes`, and `targets` |
 | `build` | `phase` (`validated`), `outPaths`, `outLinks` (empty by default) |
 | `status` | `lockPairStatus`, `lockPresent` (override lock only), `lastSuccessfulBuild`, `overrides`, `activeCount`, `lastFailureLog` |
+
+`update` reports every target that it rechecked under `targets.<name>`, with
+`transitions`, `activeOverrides`, `plannedLocalBuilds` and `notes`. The shape
+is the same for one target and for several.
+
+```bash
+nfu update --dry-run --json | jq '.targets.myhost.activeOverrides'
+```
 
 #### Errors
 
@@ -510,20 +529,18 @@ example with `allow_local_build = true`, or stop managing one of the two.
 Packages that you don't manage aren't checked.
 
 For multiple hosts, add a `[targets.NAME]` table and a matching overlay for
-each host. Prepare every target before building any of them. A later edit to either
-shared lock changes the pair for every target.
-
-For example, refresh inputs once for `desktop` and reuse those pins for
-`laptop`. To keep all existing pins during migration, add `--locked` to the
-first command too.
+each host. The hosts share `flake.lock`, so update them together and then
+build each one. To keep the existing pins, add `--locked`.
 
 ```bash
-nfu update --target desktop
-nfu update --locked --target laptop
+nfu update
 git diff HEAD -- flake.lock nfu.lock
 nfu build --target desktop
 nfu build --target laptop
 ```
+
+A validation belongs to one target. It survives a change to another target's
+overrides, but not a change to the shared `flake.lock` or to tracked files.
 
 ## Standalone application flakes
 

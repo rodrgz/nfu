@@ -4,7 +4,9 @@ use anstyle::{AnsiColor, Effects, Style};
 use serde::Serialize;
 
 use crate::lockfile::TransitionKind;
-use crate::transaction::{BuildReport, InitReport, RollbackReport, RunReport, StatusReport};
+use crate::transaction::{
+    BuildReport, InitReport, RollbackReport, RunReport, StatusReport, TargetReport,
+};
 
 use super::Result;
 
@@ -102,12 +104,18 @@ pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
 
 pub(super) fn format_run_human(r: &RunReport, verbose: bool) -> String {
     let mut out = String::new();
+    let names: Vec<&str> = r.targets.keys().map(String::as_str).collect();
     let _ = writeln!(
         out,
-        "{BOLD}Action:{BOLD:#} {} ({}, target: {CYAN}{}{CYAN:#})",
+        "{BOLD}Action:{BOLD:#} {} ({}, {}: {CYAN}{}{CYAN:#})",
         r.action,
         r.phase.as_str(),
-        r.target
+        if names.len() == 1 {
+            "target"
+        } else {
+            "targets"
+        },
+        names.join(", ")
     );
 
     if r.input_diffs.is_empty() {
@@ -123,26 +131,45 @@ pub(super) fn format_run_human(r: &RunReport, verbose: bool) -> String {
         }
     }
 
-    if r.transitions.is_empty() {
+    for (name, target) in &r.targets {
+        if r.targets.len() > 1 {
+            let _ = writeln!(out, "\n{BOLD}Target {CYAN}{name}{CYAN:#}");
+        }
+        format_target(&mut out, target, verbose);
+    }
+    if r.targets.len() > 1 && !r.notes.is_empty() {
+        out.push('\n');
+    }
+    for note in &r.notes {
+        let _ = writeln!(out, "{YELLOW}Note:{YELLOW:#} {note}");
+    }
+    if r.preview_reused {
+        let _ = writeln!(out, "{GREEN}Reused the saved preview.{GREEN:#}");
+    }
+    out
+}
+
+fn format_target(out: &mut String, target: &TargetReport, verbose: bool) {
+    if target.transitions.is_empty() {
         let _ = writeln!(
             out,
             "{BOLD}Overrides:{BOLD:#} {GREEN}none active (all managed packages use primary){GREEN:#}"
         );
     } else {
         let _ = writeln!(out, "{BOLD}Overrides:{BOLD:#}");
-        let kind_width = r
+        let kind_width = target
             .transitions
             .iter()
             .map(|t| t.kind.as_str().len())
             .max()
             .unwrap_or(0);
-        let package_width = r
+        let package_width = target
             .transitions
             .iter()
             .map(|t| t.package.chars().count())
             .max()
             .unwrap_or(0);
-        for t in &r.transitions {
+        for t in &target.transitions {
             let badge_style = match t.kind {
                 TransitionKind::Opened | TransitionKind::Switched => YELLOW,
                 TransitionKind::Kept => CYAN,
@@ -170,7 +197,7 @@ pub(super) fn format_run_human(r: &RunReport, verbose: bool) -> String {
                 continue;
             }
 
-            let active = r.active_overrides.get(&t.package);
+            let active = target.active_overrides.get(&t.package);
             match active {
                 Some(entry) => {
                     let _ = writeln!(
@@ -192,20 +219,16 @@ pub(super) fn format_run_human(r: &RunReport, verbose: bool) -> String {
         }
     }
 
-    for note in &r.notes {
+    for note in &target.notes {
         let _ = writeln!(out, "{YELLOW}Note:{YELLOW:#} {note}");
     }
-    if !r.planned_local_builds.is_empty() {
+    if !target.planned_local_builds.is_empty() {
         let _ = writeln!(
             out,
             "{YELLOW}Pending build validation:{YELLOW:#} {}",
-            r.planned_local_builds.join(", ")
+            target.planned_local_builds.join(", ")
         );
     }
-    if r.preview_reused {
-        let _ = writeln!(out, "{GREEN}Reused the saved preview.{GREEN:#}");
-    }
-    out
 }
 
 pub(super) fn format_build_human(r: &BuildReport) -> String {
@@ -291,8 +314,14 @@ mod tests {
         let report = RunReport {
             action: RunAction::Update,
             phase: RunPhase::Prepared,
-            target: "host".to_string(),
             input_diffs: Vec::new(),
+            flake_lock_changed: false,
+            nfu_lock_changed: false,
+            preview_reused: false,
+            notes: Vec::new(),
+            targets: BTreeMap::new(),
+        };
+        let target = TargetReport {
             transitions: vec![
                 OverrideTransition {
                     package: "hello".to_string(),
@@ -358,12 +387,11 @@ mod tests {
                     ),
                 ),
             ]),
-            flake_lock_changed: false,
-            nfu_lock_changed: false,
             planned_local_builds: Vec::new(),
-            preview_reused: false,
             notes: Vec::new(),
         };
+        let mut report = report;
+        report.targets.insert("host".to_owned(), target);
 
         let human = anstream::adapter::strip_str(&format_run_human(&report, false)).to_string();
         assert_eq!(
@@ -391,10 +419,19 @@ mod tests {
 
         let json: serde_json::Value =
             serde_json::from_str(&to_pretty_json(&report).unwrap()).unwrap();
-        assert_eq!(json["transitions"][1]["kind"], "kept");
-        assert_eq!(json["transitions"][1]["from"], "release (23bf3288d87f)");
-        assert_eq!(json["transitions"][1]["to"], "release (23bf3288d87f)");
-        assert_eq!(json["transitions"][1]["reason"], long_detail);
+        assert_eq!(json["targets"]["host"]["transitions"][1]["kind"], "kept");
+        assert_eq!(
+            json["targets"]["host"]["transitions"][1]["from"],
+            "release (23bf3288d87f)"
+        );
+        assert_eq!(
+            json["targets"]["host"]["transitions"][1]["to"],
+            "release (23bf3288d87f)"
+        );
+        assert_eq!(
+            json["targets"]["host"]["transitions"][1]["reason"],
+            long_detail
+        );
     }
 
     #[test]

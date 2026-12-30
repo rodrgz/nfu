@@ -1,6 +1,6 @@
 use std::fs;
 
-use super::harness::{TestHarness, json_failure, json_success, nix_calls, rewrite_config, success};
+use super::harness::{TestHarness, json_success, nix_calls, rewrite_config, success};
 
 #[test]
 fn preview_preserves_checkout_and_reports_fallback() {
@@ -54,7 +54,7 @@ fn preview_isolates_single_broken_package_during_batched_dry_run() {
         String::from_utf8_lossy(&out.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid plan JSON");
-    let overrides = report["activeOverrides"]
+    let overrides = report["targets"]["host"]["activeOverrides"]
         .as_object()
         .expect("activeOverrides object");
     assert_eq!(
@@ -302,6 +302,7 @@ fn update_consumes_exact_preview_even_after_upstream_moves() {
 fn update_preview_explains_invalidation() {
     for (changed, label) in [
         ("target", "target"),
+        ("all", "target"),
         ("input", "input selection"),
         ("locked", "refresh mode"),
         ("head", "HEAD"),
@@ -321,21 +322,24 @@ fn update_preview_explains_invalidation() {
             h.git(&["rm", "--cached", "nfu.toml"]);
             h.git(&["commit", "-m", "test: use checkout-local config"]);
         }
-        if changed == "target" {
+        if changed == "target" || changed == "all" {
             rewrite_config(&h, |cfg| {
                 cfg + "\n[targets.other]\ntype = \"nixos\"\nattr = \"nixosConfigurations.other\"\nchecks = false\n"
             });
-            let no_target = json_failure(h.run_nfu(&["update", "--dry-run", "--json"]), 1);
-            assert!(no_target.contains("--target"), "{no_target}");
         }
         h.set_next_flake_lock("rev-planned", "sha256-planned=", "other-planned");
         let preview =
             json_success(h.run_nfu(&["update", "--target", "host", "--dry-run", "--json"]));
-        assert_eq!(preview["target"], "host");
+        assert!(preview["targets"]["host"].is_object());
         let mut args = vec!["update", "--json"];
+        // A preview of one target is not the preview of all of them.
+        if changed != "all" && changed != "target" {
+            args.extend(["--target", "host"]);
+        }
         let path = h.repo_dir.join(".git/nfu/preview.json");
         match changed {
             "target" => args.extend(["--target", "other"]),
+            "all" => {}
             "input" => args.extend(["--input", "other"]),
             "locked" => args.push("--locked"),
             "head" => {
@@ -412,11 +416,13 @@ fn update_preview_explains_invalidation() {
                 );
             }
         }
-        if changed == "target" {
-            assert_eq!(fresh["target"], "other");
-        } else {
-            assert_eq!(fresh["target"], "host");
-        }
+        let expected: &[&str] = match changed {
+            "target" => &["other"],
+            "all" => &["host", "other"],
+            _ => &["host"],
+        };
+        let checked: Vec<&String> = fresh["targets"].as_object().unwrap().keys().collect();
+        assert_eq!(checked, expected, "{changed}");
     }
 
     // The effective settings enter the preview identity without storing raw cache credentials.

@@ -14,7 +14,7 @@ run_groups() {
   # Every case in run_case() belongs to one group.
   local groups=(
     "update_allows_ifd_by_default a_lock_from_another_version_is_replaced_by_the_printed_command build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
-    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents"
+    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
     "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
     # Slow: it waits for Nix to retry downloads.
@@ -995,7 +995,7 @@ PY2
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     assert json.load(fh)["targets"] == {}
-removed, = json.loads(sys.argv[2])["transitions"]
+removed, = json.loads(sys.argv[2])["targets"]["user"]["transitions"]
 assert removed["kind"] == "removed", removed
 assert removed["reason"] == "override removed (not in managed package list)", removed
 PY2
@@ -1877,11 +1877,138 @@ EOF
   echo "a_lock_from_another_version_is_replaced_by_the_printed_command ok"
 }
 
+# Two targets share flake.lock. Only one needs an override, and a change of its
+# overrides leaves the validation of the other alone.
+two_targets_share_pins_and_keep_their_own_validation() (
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local root="$TMP_ROOT/two-targets" unique channel
+  unique="$(date +%s%N)-$$"
+  for channel in primary stable; do
+    mkdir -p "$root/$channel"
+    cat > "$root/$channel/default.nix" <<EOF
+{ localSystem ? { }, system ? (localSystem.system or "$SYSTEM"), config ? { }, overlays ? [ ] }:
+let
+  drv = pname: builtins.derivation {
+    name = "$unique-$channel-\${pname}";
+    inherit system;
+    builder = "/bin/sh";
+    args = [ "-c" "echo ok > \$out" ];
+  } // { version = "1.0-$channel"; };
+  base = self: {
+    path = ./.;
+    stdenv.hostPlatform.system = system;
+    inherit config;
+    a = drv "a";
+    b = drv "b";
+  };
+  self = builtins.foldl' (prev: overlay: prev // overlay self prev) (base self) overlays;
+in self
+EOF
+  done
+  # The primary 'a' is the only package that has to be built.
+  nix build --no-link --file "$root/primary/default.nix" b
+  nix build --no-link --file "$root/stable/default.nix" a
+
+  local dir="$root/repo"
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs = { url = "path:$root/primary"; flake = false; };
+  inputs.stable = { url = "path:$root/stable"; flake = false; };
+  inputs.nfu = { url = "path:$REPO_ROOT/lib"; flake = false; };
+
+  outputs = { nixpkgs, nfu, ... }@inputs:
+    let
+      pkgsFor = target: import nixpkgs {
+        overlays = [
+          # The laptop uses another package under the name 'a'.
+          (_: prev: if target == "laptop" then { a = prev.b; } else { })
+          ((import nfu).mkOverlay { inherit inputs target; lockFile = ./nfu.lock; })
+        ];
+      };
+    in {
+      legacyPackages.$SYSTEM = { desktop = pkgsFor "desktop"; laptop = pkgsFor "laptop"; };
+      packages.$SYSTEM = { desktop = (pkgsFor "desktop").a; laptop = (pkgsFor "laptop").a; };
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+[inputs]
+primary = "nixpkgs"
+secondary = "stable"
+[targets.desktop]
+type = "flake-attr"
+attr = "packages.$SYSTEM.desktop"
+pkgs_attr = "legacyPackages.$SYSTEM.desktop"
+checks = false
+[targets.laptop]
+type = "flake-attr"
+attr = "packages.$SYSTEM.laptop"
+pkgs_attr = "legacyPackages.$SYSTEM.laptop"
+checks = false
+[fallback]
+order = ["primary", "secondary"]
+[packages]
+include = ["a"]
+EOF
+  printf '{"targets":{},"version":1}\n' > "$dir/nfu.lock"
+  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  (cd "$dir" && nix flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: two targets"
+
+  (cd "$dir" && "$NFU_BIN" update --json) > "$root/update.json"
+  python3 - "$root/update.json" "$dir/nfu.lock" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    report = json.load(fh)
+assert sorted(report["targets"]) == ["desktop", "laptop"], report
+assert report["targets"]["desktop"]["activeOverrides"]["a"]["input"] == "stable", report
+assert report["targets"]["laptop"]["activeOverrides"] == {}, report
+with open(sys.argv[2], encoding="utf-8") as fh:
+    assert list(json.load(fh)["targets"]) == ["desktop"]
+PY
+
+  local target
+  for target in desktop laptop; do
+    (cd "$dir" && "$NFU_BIN" build --target "$target") >"$root/build.log" 2>&1 || {
+      cat "$root/build.log" >&2
+      return 1
+    }
+  done
+  status_of() {
+    (cd "$dir" && "$NFU_BIN" status --target "$1" --json) |
+      python3 -c 'import json, sys; print(json.load(sys.stdin)["lockPairStatus"])'
+  }
+  [ "$(status_of desktop) $(status_of laptop)" = "validated validated" ]
+
+  # Once the primary 'a' is in the store, only the desktop's override goes.
+  nix build --no-link --file "$root/primary/default.nix" a
+  cp "$dir/flake.lock" "$root/flake.lock.before"
+  (cd "$dir" && "$NFU_BIN" update --locked --target desktop) >"$root/update.log" 2>&1 || {
+    cat "$root/update.log" >&2
+    return 1
+  }
+  cmp "$dir/flake.lock" "$root/flake.lock.before"
+  python3 - "$dir/nfu.lock" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    assert json.load(fh)["targets"] == {}
+PY
+  [ "$(status_of desktop) $(status_of laptop)" = "pending validated" ]
+
+  echo "two_targets_share_pins_and_keep_their_own_validation ok"
+)
+
 run_case() {
   local name="$1"
   case "$name" in
     update_allows_ifd_by_default)
       update_allows_ifd_by_default
+      ;;
+    two_targets_share_pins_and_keep_their_own_validation)
+      two_targets_share_pins_and_keep_their_own_validation
       ;;
     a_lock_from_another_version_is_replaced_by_the_printed_command)
       a_lock_from_another_version_is_replaced_by_the_printed_command

@@ -683,16 +683,31 @@ fn build_receipt_matches_exact_pair_and_installable() {
     let preview = json_success(h.run_nfu(&["update", "--dry-run", "--json"]));
     let prepared = json_success(h.run_nfu(&["update", "--json"]));
     for (report, phase, reused) in [(&preview, "preview", false), (&prepared, "prepared", true)] {
-        assert_eq!(report.as_object().unwrap().len(), 11);
+        let keys: Vec<&String> = report.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "action",
+                "flakeLockChanged",
+                "inputDiffs",
+                "nfuLockChanged",
+                "notes",
+                "phase",
+                "previewReused",
+                "targets",
+            ]
+        );
+        assert_eq!(report["targets"].as_object().unwrap().len(), 1);
+        let target = &report["targets"]["host"];
         assert_eq!(report["action"], "update");
         assert_eq!(report["phase"], phase);
-        assert_eq!(report["target"], "host");
         assert_eq!(report["inputDiffs"].as_array().unwrap().len(), 2);
-        assert_eq!(report["transitions"], serde_json::json!([]));
-        assert_eq!(report["activeOverrides"], serde_json::json!({}));
+        assert_eq!(target["transitions"], serde_json::json!([]));
+        assert_eq!(target["activeOverrides"], serde_json::json!({}));
         assert_eq!(report["flakeLockChanged"], true);
         assert!(report["nfuLockChanged"].is_boolean());
-        assert_eq!(report["plannedLocalBuilds"], serde_json::json!([]));
+        assert_eq!(target["plannedLocalBuilds"], serde_json::json!([]));
+        assert!(target["notes"].as_array().unwrap().is_empty());
         assert_eq!(report["previewReused"], reused);
         assert!(
             report["notes"]

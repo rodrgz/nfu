@@ -18,7 +18,8 @@ pub(super) struct PreviewFingerprint {
     pub(super) override_lock: Option<String>,
     pub(super) source: String,
     pub(super) configuration: String,
-    pub(super) target: String,
+    /// The target asked for, or all of them.
+    pub(super) target: Option<String>,
     pub(super) inputs: Vec<String>,
     pub(super) locked: bool,
     pub(super) history: Option<String>,
@@ -92,37 +93,30 @@ impl UpdateCache {
         })
     }
 
-    pub(super) fn parse(raw: &str) -> Option<Self> {
-        let cache: Self = serde_json::from_str(raw).ok()?;
-        if cache.version != UPDATE_CACHE_VERSION || cache.policy.has_sensitive_cache_urls() {
-            return None;
+    /// The saved checks of each target, without those that can't be trusted.
+    pub(super) fn parse_all(raw: &str) -> BTreeMap<String, Self> {
+        let mut caches: BTreeMap<String, Self> = serde_json::from_str(raw).unwrap_or_default();
+        caches.retain(|target, cache| *target == cache.fingerprint.target && cache.is_usable());
+        caches
+    }
+
+    fn is_usable(&self) -> bool {
+        if self.version != UPDATE_CACHE_VERSION || self.policy.has_sensitive_cache_urls() {
+            return false;
         }
         let known_packages: HashSet<&str> =
-            cache.packages.iter().map(|pkg| pkg.attr.as_str()).collect();
-        if !cache
-            .active_overrides
-            .keys()
-            .all(|attr| known_packages.contains(attr.as_str()))
+            self.packages.iter().map(|pkg| pkg.attr.as_str()).collect();
+        let known = |attr: &String| known_packages.contains(attr.as_str());
+        if !self.active_overrides.keys().all(known) || !self.planned_local_builds.iter().all(known)
         {
-            return None;
+            return false;
         }
-        if !cache
-            .planned_local_builds
-            .iter()
-            .all(|attr| known_packages.contains(attr.as_str()))
-        {
-            return None;
-        }
-        let mut targets = BTreeMap::new();
-        targets.insert(
-            cache.fingerprint.target.clone(),
-            cache.active_overrides.clone(),
-        );
+        let targets = BTreeMap::from([(
+            self.fingerprint.target.clone(),
+            self.active_overrides.clone(),
+        )]);
         NfuLock::new(1, targets)
-            .ok()?
-            .validate_paths(&cache.fingerprint.target)
-            .ok()?;
-        Some(cache)
+            .is_ok_and(|lock| lock.validate_paths(&self.fingerprint.target).is_ok())
     }
 }
 
@@ -132,8 +126,8 @@ pub(super) struct PreparedUpdate {
     pub(super) flake_lock: String,
     pub(super) nfu_lock: String,
     pub(super) report: RunReport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) update_cache: Option<UpdateCache>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) update_caches: BTreeMap<String, UpdateCache>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -146,13 +140,9 @@ pub(super) struct SavedPreview {
 
 impl SavedPreview {
     pub(super) fn new(fingerprint: PreviewFingerprint, mut candidate: PreparedUpdate) -> Self {
-        if candidate
-            .update_cache
-            .as_ref()
-            .is_some_and(|cache| cache.policy.has_sensitive_cache_urls())
-        {
-            candidate.update_cache = None;
-        }
+        candidate
+            .update_caches
+            .retain(|_, cache| !cache.policy.has_sensitive_cache_urls());
         Self {
             version: VERSION,
             fingerprint,
@@ -162,19 +152,20 @@ impl SavedPreview {
 
     pub(super) fn parse(raw: &str) -> Option<Self> {
         let mut preview: Self = serde_json::from_str(raw).ok()?;
-        if preview
+        preview
             .candidate
-            .update_cache
-            .as_ref()
-            .is_some_and(|cache| cache.policy.has_sensitive_cache_urls())
-        {
-            preview.candidate.update_cache = None;
-        }
+            .update_caches
+            .retain(|_, cache| !cache.policy.has_sensitive_cache_urls());
         let candidate = &preview.candidate;
         if preview.version != VERSION
             || candidate.report.action != RunAction::Update
             || candidate.report.phase != RunPhase::Preview
-            || candidate.report.target != preview.fingerprint.target
+            || candidate.report.targets.is_empty()
+            || preview
+                .fingerprint
+                .target
+                .as_ref()
+                .is_some_and(|target| !candidate.report.targets.keys().eq([target]))
         {
             return None;
         }
@@ -185,12 +176,10 @@ impl SavedPreview {
             .ok()?
             .validate_graph()
             .ok()?;
-        candidate
-            .nfu_lock
-            .parse::<NfuLock>()
-            .ok()?
-            .validate_paths(&preview.fingerprint.target)
-            .ok()?;
+        let nfu_lock = candidate.nfu_lock.parse::<NfuLock>().ok()?;
+        for target in candidate.report.targets.keys() {
+            nfu_lock.validate_paths(target).ok()?;
+        }
         Some(preview)
     }
 }

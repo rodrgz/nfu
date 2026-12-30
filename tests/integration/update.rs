@@ -3,9 +3,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use super::harness::{
-    TestHarness, archive_fixture, failure, history_path, history_records, json_failure,
-    json_success, make_flake_lock, nix_calls, removal_reason, rewrite_config, run_failure,
-    stable_override_bytes, success, verify_concurrent_base_changes, write_stable_override,
+    SYSTEM_INSTALLABLE, TestHarness, archive_fixture, failure, history_path, history_records,
+    json_failure, json_success, make_flake_lock, nix_calls, removal_reason, rewrite_config,
+    run_failure, stable_override_bytes, success, verify_concurrent_base_changes,
+    write_stable_override,
 };
 
 #[test]
@@ -219,7 +220,7 @@ fn update_mirrors_uncommitted_tracked_edits_and_newly_staged_files() {
     assert!(report.get("committedSha").is_none());
     assert!(report.get("validatedRefUpdated").is_none());
     assert!(
-        report["activeOverrides"]["fclones"].is_object(),
+        report["targets"]["host"]["activeOverrides"]["fclones"].is_object(),
         "expected fclones discovered from uncommitted edit, got: {report}"
     );
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-W\""));
@@ -335,15 +336,18 @@ fn update_reports_pending_build_validation() {
     let report: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("valid preview JSON");
     assert!(
-        report["activeOverrides"]
+        report["targets"]["host"]["activeOverrides"]
             .as_object()
             .is_some_and(serde_json::Map::is_empty)
     );
-    assert_eq!(report["plannedLocalBuilds"], serde_json::json!(["firefox"]));
+    assert_eq!(
+        report["targets"]["host"]["plannedLocalBuilds"],
+        serde_json::json!(["firefox"])
+    );
     write_stable_override(&h, "firefox");
     let pending = json_success(h.run_nfu(&["update", "--json"]));
     assert_eq!(
-        pending["plannedLocalBuilds"],
+        pending["targets"]["host"]["plannedLocalBuilds"],
         serde_json::json!(["firefox"])
     );
     let why = removal_reason(&pending, "firefox");
@@ -355,7 +359,10 @@ fn update_reports_pending_build_validation() {
     write_stable_override(&h, "firefox");
     h.clear_state("rule-rev-LB:primary");
     let recovered = json_success(h.run_nfu(&["update", "--locked", "--json"]));
-    assert_eq!(recovered["plannedLocalBuilds"], serde_json::json!([]));
+    assert_eq!(
+        recovered["targets"]["host"]["plannedLocalBuilds"],
+        serde_json::json!([])
+    );
     let why = removal_reason(&recovered, "firefox");
     assert!(why.to_lowercase().contains("probe"), "{why}");
 
@@ -418,7 +425,13 @@ esac
     });
     h.git(&["commit", "-am", "test: allow builds"]);
     let report = json_success(h.run_nfu(&["update", "--json"]));
-    assert_eq!(report["activeOverrides"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        report["targets"]["host"]["activeOverrides"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -515,7 +528,7 @@ fn update_locked_validates_secondary_base_drv_path_even_with_separate_check_attr
     let report: serde_json::Value = serde_json::from_slice(&out_ok.stdout).unwrap();
     assert_eq!(report["phase"], "prepared");
     assert_eq!(
-        report["activeOverrides"]["editor"]["input"],
+        report["targets"]["host"]["activeOverrides"]["editor"]["input"],
         "nixpkgs-stable"
     );
     h.clear_state("rule-check-primary");
@@ -604,12 +617,15 @@ fn update_requires_package_coverage_before_promoting_or_saving_preview() {
     h.set_state("rule-rev-init:primary", "cache-miss");
     let preview = json_success(h.run_nfu(&["update", "--locked", "--dry-run", "--json"]));
     assert_eq!(
-        preview["activeOverrides"]["qutebrowser"]["input"],
+        preview["targets"]["host"]["activeOverrides"]["qutebrowser"]["input"],
         "nixpkgs-stable"
     );
     assert_eq!(h.read_nfu_lock(), before.1);
     let prepared = json_success(h.run_nfu(&["update", "--locked", "--json"]));
-    assert_eq!(prepared["transitions"][0]["kind"], "kept");
+    assert_eq!(
+        prepared["targets"]["host"]["transitions"][0]["kind"],
+        "kept"
+    );
 
     // Changing the policy excludes the pending package from automatic discovery.
     h.clear_state("partial-discovery");
@@ -645,10 +661,16 @@ fn update_locked_reports_accurate_removed_override_reasons() {
         String::from_utf8_lossy(&out_disabled.stderr)
     );
     let json_disabled: serde_json::Value = serde_json::from_slice(&out_disabled.stdout).unwrap();
-    assert_eq!(json_disabled["transitions"][0]["kind"], "removed");
-    assert_eq!(json_disabled["transitions"][0]["to"], "primary");
     assert_eq!(
-        json_disabled["transitions"][0]["reason"],
+        json_disabled["targets"]["host"]["transitions"][0]["kind"],
+        "removed"
+    );
+    assert_eq!(
+        json_disabled["targets"]["host"]["transitions"][0]["to"],
+        "primary"
+    );
+    assert_eq!(
+        json_disabled["targets"]["host"]["transitions"][0]["reason"],
         "override removed (fallback disabled)"
     );
 
@@ -666,10 +688,16 @@ fn update_locked_reports_accurate_removed_override_reasons() {
         String::from_utf8_lossy(&out_unmanaged.stderr)
     );
     let json_unmanaged: serde_json::Value = serde_json::from_slice(&out_unmanaged.stdout).unwrap();
-    assert_eq!(json_unmanaged["transitions"][0]["kind"], "removed");
-    assert_eq!(json_unmanaged["transitions"][0]["to"], "primary");
     assert_eq!(
-        json_unmanaged["transitions"][0]["reason"],
+        json_unmanaged["targets"]["host"]["transitions"][0]["kind"],
+        "removed"
+    );
+    assert_eq!(
+        json_unmanaged["targets"]["host"]["transitions"][0]["to"],
+        "primary"
+    );
+    assert_eq!(
+        json_unmanaged["targets"]["host"]["transitions"][0]["reason"],
         "override removed (not in managed package list)"
     );
 
@@ -683,8 +711,14 @@ fn update_locked_reports_accurate_removed_override_reasons() {
         String::from_utf8_lossy(&out_recovered.stderr)
     );
     let json_recovered: serde_json::Value = serde_json::from_slice(&out_recovered.stdout).unwrap();
-    assert_eq!(json_recovered["transitions"][0]["kind"], "removed");
-    assert_eq!(json_recovered["transitions"][0]["to"], "primary");
+    assert_eq!(
+        json_recovered["targets"]["host"]["transitions"][0]["kind"],
+        "removed"
+    );
+    assert_eq!(
+        json_recovered["targets"]["host"]["transitions"][0]["to"],
+        "primary"
+    );
     assert!(
         removal_reason(&json_recovered, "qutebrowser")
             .to_lowercase()
@@ -781,7 +815,10 @@ fn update_prepares_stable_override_in_configured_lock() {
     let firefox = &lock["targets"]["host"]["overrides"]["firefox"];
     assert_eq!(firefox["source"], "input");
     assert_eq!(firefox["input"], "nixpkgs-stable");
-    assert_eq!(report["activeOverrides"]["firefox"], *firefox);
+    assert_eq!(
+        report["targets"]["host"]["activeOverrides"]["firefox"],
+        *firefox
+    );
     assert_eq!(lock["targets"]["laptop"], existing["targets"]["laptop"]);
     assert!(lock.get("overrides").is_none());
     assert_eq!(h.read_nfu_lock(), default_lock);
@@ -933,7 +970,9 @@ fn update_summarizes_fallbacks_and_keeps_verbose_and_json_details() {
     let json = json_success(h.run_nfu(&["update", "--locked", "--json"]));
     let verbose_json = json_success(h.run_nfu(&["update", "--locked", "-v", "--json"]));
     assert_eq!(json, verbose_json);
-    let detail = json["transitions"][0]["reason"].as_str().unwrap();
+    let detail = json["targets"]["host"]["transitions"][0]["reason"]
+        .as_str()
+        .unwrap();
     assert!(
         detail.contains("requires local build") && detail.contains("; "),
         "{detail}"
@@ -951,7 +990,7 @@ fn update_after_build_does_not_invalidate_nfu_lock_with_history_counts() {
 
     // 1. First update opens secondary because there is no prior primary history.
     let first = json_success(h.run_nfu(&["update", "--json"]));
-    assert_eq!(first["transitions"][0]["kind"], "opened");
+    assert_eq!(first["targets"]["host"]["transitions"][0]["kind"], "opened");
     let lock_after_first = h.read_nfu_lock();
     assert!(
         !lock_after_first.contains("history record(s)"),
@@ -971,4 +1010,160 @@ fn update_after_build_does_not_invalidate_nfu_lock_with_history_counts() {
 
     let status_after = json_success(h.run_nfu(&["status", "--json"]));
     assert_eq!(status_after["lockPairStatus"], "validated");
+}
+
+fn add_second_target(h: &TestHarness) {
+    rewrite_config(h, |cfg| {
+        cfg + "\n[targets.other]\ntype = \"nixos\"\nattr = \"nixosConfigurations.other\"\n"
+    });
+    h.git(&["commit", "-am", "test: two targets"]);
+}
+
+/// Shell for a probe knob: only the probes of `target` run `body`.
+fn only_for(target: &str, body: &str) -> String {
+    format!("if [ \"$TARGET_BLOCK\" = {target} ]; then {body}; fi\n")
+}
+
+const NEEDS_A_BUILD: &str = "echo 'these 1 derivations will be built:' >&2; \
+    echo '  /nix/store/22222222222222222222222222222222-qutebrowser-3.7.0.drv' >&2; exit 0";
+
+fn lock_targets(raw: &str) -> Vec<String> {
+    let lock: serde_json::Value = serde_json::from_str(raw).unwrap();
+    lock["targets"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// An override of a target that `nfu.toml` no longer has, and one of `other`.
+fn seed_two_entries(h: &TestHarness) {
+    let entry: serde_json::Value =
+        serde_json::from_str(&stable_override_bytes("qutebrowser")).unwrap();
+    let entry = entry["targets"]["host"].clone();
+    let lock = serde_json::json!({"version": 1, "targets": {"gone": entry, "other": entry}});
+    fs::write(
+        h.repo_dir.join("nfu.lock"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn update_without_target_resolves_every_target_into_one_pair() {
+    let h = TestHarness::new("all-targets");
+    add_second_target(&h);
+    seed_two_entries(&h);
+    h.set_next_flake_lock("rev-B", "sha256-B=", "other-B");
+    h.set_state("primary-dry-run", &only_for("other", NEEDS_A_BUILD));
+
+    let preview = json_success(h.run_nfu(&["update", "--dry-run", "--json"]));
+    h.clear_state("nix-calls");
+    let report = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(report["previewReused"], true);
+    assert_eq!(report["targets"], preview["targets"]);
+    let checked: Vec<&String> = report["targets"].as_object().unwrap().keys().collect();
+    assert_eq!(checked, ["host", "other"]);
+    assert_eq!(report["flakeLockChanged"], true);
+    assert_eq!(
+        report["targets"]["host"]["activeOverrides"],
+        serde_json::json!({})
+    );
+    assert_eq!(
+        report["targets"]["other"]["activeOverrides"]["qutebrowser"]["input"],
+        "nixpkgs-stable"
+    );
+    // The removed target is gone, and a target without overrides has no entry.
+    assert_eq!(lock_targets(&h.read_nfu_lock()), ["other"]);
+
+    // The inputs are refreshed once, however many targets there are.
+    h.set_next_flake_lock("rev-C", "sha256-C=", "other-C");
+    h.clear_state("nix-calls");
+    json_success(h.run_nfu(&["update", "--json"]));
+    let updates = nix_calls(&h)
+        .iter()
+        .filter(|call| call.starts_with("flake update"))
+        .count();
+    assert_eq!(updates, 1);
+
+    // With nothing changed, `host` needs no evaluation and `other` only probes
+    // its override again.
+    h.clear_state("nix-calls");
+    let again = json_success(h.run_nfu(&["update", "--json"]));
+    assert_eq!(again["nfuLockChanged"], false);
+    let calls = nix_calls(&h);
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.contains("nixosConfigurations.host")),
+        "{calls:?}"
+    );
+
+    let human = success(h.run_nfu(&["update", "--locked"]));
+    assert!(
+        human.contains("targets: host, other") && human.contains("Target other"),
+        "{human}"
+    );
+}
+
+#[test]
+fn update_writes_nothing_when_a_later_target_fails() {
+    let h = TestHarness::new("all-targets-fail");
+    add_second_target(&h);
+    h.set_next_flake_lock("rev-B", "sha256-B=", "other-B");
+    // `host` gets an override, then nothing can provide the package of `other`.
+    h.set_state("rule-rev-B:primary", "cache-miss");
+    let broken = only_for("other", NEEDS_A_BUILD);
+    h.set_state("primary-dry-run", &broken);
+    h.set_state("override-dry-run", &broken);
+    let before = (h.read_flake_lock(), h.read_nfu_lock());
+
+    for args in [
+        ["update", "--json"].as_slice(),
+        &["update", "--dry-run", "--json"],
+    ] {
+        h.clear_state("nix-calls");
+        let stderr = json_failure(h.run_nfu(args), 4);
+        assert!(stderr.contains("target 'other':"), "{stderr}");
+        assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), before);
+        assert!(!h.repo_dir.join(".git/nfu/preview.json").exists());
+        // `host` had already been resolved and checked.
+        assert!(
+            nix_calls(&h).iter().any(|call| {
+                call.starts_with("build --dry-run") && call.ends_with(SYSTEM_INSTALLABLE)
+            }),
+            "{:?}",
+            nix_calls(&h)
+        );
+    }
+}
+
+#[test]
+fn update_with_target_keeps_the_others_and_lists_them() {
+    let h = TestHarness::new("one-of-two");
+    add_second_target(&h);
+    seed_two_entries(&h);
+    let seeded = h.read_nfu_lock();
+    let seeded: serde_json::Value = serde_json::from_str(&seeded).unwrap();
+    let rechecked_note = |report: &serde_json::Value| {
+        report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|note| note.as_str())
+            .find(|note| note.contains("not rechecked"))
+            .map(str::to_owned)
+    };
+
+    // Unchanged pins: the other targets are as valid as before.
+    let same = json_success(h.run_nfu(&["update", "--target", "host", "--locked", "--json"]));
+    assert_eq!(rechecked_note(&same), None);
+
+    h.set_next_flake_lock("rev-B", "sha256-B=", "other-B");
+    let report = json_success(h.run_nfu(&["update", "--target", "host", "--json"]));
+    let note = rechecked_note(&report).expect("a note about the other target");
+    assert!(note.contains(": other. "), "{note}");
+    let lock: serde_json::Value = serde_json::from_str(&h.read_nfu_lock()).unwrap();
+    assert_eq!(lock, seeded);
 }

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry, diff_transitions_with_evidence};
-use crate::policy::{RepoConfig, TargetConfig};
+use crate::lockfile::{
+    FlakeLock, NfuLock, OverrideEntry, OverrideTransition, diff_transitions_with_evidence,
+};
+use crate::policy::{EffectivePolicy, ManagedPackage, RepoConfig, TargetConfig};
 use crate::resolution::{CandidateEvalResult, verify_combined_binaries};
 use crate::shared::signal::check_interrupted;
 
@@ -12,9 +14,9 @@ use super::plan::{
 use super::promote::{CandidateLockPairInput, plan_candidate_lock_pair, write_lock_pair};
 use super::workspace::{GitWorkspacePort, WorktreeHandle};
 use super::{
-    Candidate, CheckoutLocks, Result, RunAction, RunPhase, RunReport, TransactionDeps,
-    TransactionError, UpdateOptions, append_empty_packages_warning, compute_input_diffs,
-    validate_update_inputs,
+    Candidate, CheckoutLocks, Result, RunAction, RunPhase, RunReport, TargetReport,
+    TransactionDeps, TransactionError, UpdateOptions, append_empty_packages_warning,
+    compute_input_diffs, validate_update_inputs,
 };
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
@@ -22,7 +24,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let repo = self.repo;
         let _run_lock = repo.acquire_run_lock()?;
         let (config, raw_config) = self.read_config()?;
-        let target = config.select_target(opts.target.as_deref())?;
+        // Without --target, every configured target is resolved.
+        let targets: Vec<&TargetConfig> = match opts.target.as_deref() {
+            Some(name) => vec![config.select_target(Some(name))?],
+            None => config.targets.values().collect(),
+        };
         validate_update_inputs(&opts.inputs)?;
 
         let snapshot = repo.capture_snapshot(&config.lock_file)?;
@@ -58,6 +64,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         };
         let wt =
             self.prepare_working_tree_worktree(base_head, &config.lock_file, &locks, opts.verbose)?;
+        let run_name = opts.target.as_deref().unwrap_or("all");
 
         let fingerprint = if opts.dry_run || saved.is_some() {
             let mut inputs = opts.inputs.clone();
@@ -69,14 +76,14 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 override_lock: locks.nfu.as_deref().map(digest),
                 source: wt.source_fingerprint(&config.lock_file)?,
                 configuration: digest(&raw_config),
-                target: target.name.clone(),
+                target: opts.target.clone(),
                 inputs,
                 locked: opts.locked,
                 history: self.history.fingerprint()?,
                 nix_settings: self.nix.settings_fingerprint(wt.path()).map_err(|err| {
                     self.map_nix_failure(
                         "update",
-                        &target.name,
+                        run_name,
                         "could not fingerprint Nix settings",
                         &err,
                     )
@@ -112,9 +119,15 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 candidate.report.preview_reused = true;
                 candidate
             }
-            None => {
-                self.prepare_candidate(&wt, &config, &raw_config, target, base_head, &locks, opts)?
-            }
+            None => self.prepare_candidate(
+                &wt,
+                &config,
+                &raw_config,
+                &targets,
+                base_head,
+                &locks,
+                opts,
+            )?,
         };
         candidate.report.notes.extend(note);
         self.clear();
@@ -144,12 +157,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         )?;
         // A completed update consumes or supersedes any saved candidate.
         let _ = repo.remove_file(&preview_path);
-        if let Some(cache) = candidate.update_cache.as_ref()
-            && let Ok(serialized) = serde_json::to_string(cache)
-        {
-            // Persisting the update fast-path cache is best-effort; never fail a completed update.
-            let _ = repo.write_file(&repo.update_cache_path(), &serialized);
-        }
+        self.save_update_caches(&config, &targets, candidate.update_caches);
 
         self.diagnostics.clear();
         let report = &mut candidate.report;
@@ -165,13 +173,39 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         Ok(candidate.report)
     }
 
+    /// Persisting the fast-path cache is best-effort; never fail a completed
+    /// update. Targets that this run did not check keep their entry.
+    fn save_update_caches(
+        &self,
+        config: &RepoConfig,
+        checked: &[&TargetConfig],
+        prepared: BTreeMap<String, UpdateCache>,
+    ) {
+        let path = self.repo.update_cache_path();
+        let mut caches = match self.repo.read_file(&path) {
+            Ok(Some(raw)) => UpdateCache::parse_all(&raw),
+            _ => BTreeMap::new(),
+        };
+        caches.retain(|name, _| {
+            config.targets.contains_key(name) && checked.iter().all(|target| target.name != *name)
+        });
+        caches.extend(prepared);
+        if !caches.is_empty()
+            && let Ok(serialized) = serde_json::to_string(&caches)
+        {
+            let _ = self.repo.write_file(&path, &serialized);
+        }
+    }
+
+    /// Refreshes the inputs once, resolves every target against them and
+    /// combines the results into one pair. Any failure leaves nothing behind.
     #[allow(clippy::too_many_arguments)]
     fn prepare_candidate(
         &self,
         wt: &G::Worktree,
         config: &RepoConfig,
         raw_config: &str,
-        target: &TargetConfig,
+        targets: &[&TargetConfig],
         base_head: &str,
         base_locks: &CheckoutLocks,
         opts: &UpdateOptions,
@@ -181,8 +215,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .parse_flake(&root.join("flake.lock"))?
             .unwrap_or_else(FlakeLock::empty);
         let old_nfu_lock = base_locks.parse_nfu(&root.join(&config.lock_file))?;
-        old_nfu_lock.validate_paths(&target.name)?;
-        let old_overrides = old_nfu_lock.effective_overrides(&target.name);
+        for target in targets {
+            old_nfu_lock.validate_paths(&target.name)?;
+        }
+        let run_name = opts.target.as_deref().unwrap_or("all");
 
         if !opts.locked {
             self.report_progress("Resolving flake inputs in the isolated worktree...");
@@ -195,7 +231,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 ));
             }
             update.map_err(|err| {
-                self.map_nix_failure("update", &target.name, "nix flake update failed", &err)
+                self.map_nix_failure("update", run_name, "nix flake update failed", &err)
             })?;
         } else if opts.verbose {
             self.verbose("Using the existing flake pins.");
@@ -221,95 +257,105 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     source,
                 })?;
 
+        let run = UpdateRun {
+            config,
+            raw_config,
+            base_head,
+            base_locks,
+            old_nfu_lock,
+            flake_lock,
+            parsed_flake,
+            opts,
+        };
+        let saved_caches = self.saved_update_caches(&run)?;
+        // The source and Nix settings digests are the same for every target.
+        let mut digests = None;
+        let mut checked = Vec::with_capacity(targets.len());
+        for target in targets {
+            let result = self.check_target(wt, &run, target, &saved_caches, &mut digests);
+            checked.push(result.map_err(|error| {
+                if targets.len() == 1 || matches!(error, TransactionError::Interrupted) {
+                    error
+                } else {
+                    error.reworded(format!("target '{}': {}", target.name, error.message()))
+                }
+            })?);
+        }
+        build_prepared_update(&old_flake, run, checked)
+    }
+
+    fn saved_update_caches(&self, run: &UpdateRun<'_>) -> Result<BTreeMap<String, UpdateCache>> {
+        let unchanged_pins = !run.opts.locked
+            && !run.opts.dry_run
+            && run.base_locks.flake.as_deref() == Some(run.flake_lock.as_str())
+            && run.base_locks.nfu.is_some();
+        if !unchanged_pins {
+            return Ok(BTreeMap::new());
+        }
+        match self.repo.read_file(&self.repo.update_cache_path()) {
+            Ok(Some(raw)) => Ok(UpdateCache::parse_all(&raw)),
+            Ok(None) => Ok(BTreeMap::new()),
+            Err(err) if err.is_interrupted() => Err(TransactionError::Interrupted),
+            Err(_) => Ok(BTreeMap::new()),
+        }
+    }
+
+    /// Chooses the overrides of one target and checks the target with them,
+    /// reusing what a previous update found when nothing changed for it.
+    fn check_target(
+        &self,
+        wt: &G::Worktree,
+        run: &UpdateRun<'_>,
+        target: &TargetConfig,
+        saved_caches: &BTreeMap<String, UpdateCache>,
+        digests: &mut Option<(String, String)>,
+    ) -> Result<CheckedTarget> {
+        let config = run.config;
+        let old_overrides = run.old_nfu_lock.effective_overrides(&target.name);
         let candidate = Candidate {
             config,
             target,
-            flake_lock: &parsed_flake,
-            base_head,
-            base_locks,
-            verbose: opts.verbose,
+            flake_lock: &run.parsed_flake,
+            base_head: run.base_head,
+            base_locks: run.base_locks,
+            verbose: run.opts.verbose,
         };
-
-        let saved_cache = if !opts.locked
-            && !opts.dry_run
-            && base_locks.flake.as_deref() == Some(flake_lock.as_str())
-            && let Some(base_nfu) = base_locks.nfu.as_deref()
-        {
-            match self.repo.read_file(&self.repo.update_cache_path()) {
-                Ok(Some(raw)) => UpdateCache::parse(&raw).map(|cache| (cache, base_nfu)),
-                Ok(None) => None,
-                Err(err) if err.is_interrupted() => return Err(TransactionError::Interrupted),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-
         // The source and settings digests are filled in once they are known.
         let cache_key = UpdateCacheFingerprint {
-            flake_lock: digest(&flake_lock),
+            flake_lock: digest(&run.flake_lock),
             override_lock: String::new(),
             source_tree: String::new(),
-            configuration: digest(raw_config),
+            configuration: digest(run.raw_config),
             target: target.name.clone(),
             nix_settings: String::new(),
             nfu_build: self.nix.discovery_fingerprint(),
         };
-        let ending = Ending {
-            old_flake,
-            old_nfu_lock,
-            old_overrides,
-            flake_lock,
-            locked: opts.locked,
-            cache_key,
-        };
-        let mut computed_env: Option<(String, String)> = None;
 
-        if let Some((cached, base_nfu)) = saved_cache {
-            let source_tree = wt.tracked_tree_fingerprint(&config.lock_file)?;
-            let nix_settings = self
-                .nix
-                .update_settings_fingerprint(wt.path())
-                .map_err(|err| {
-                    self.map_nix_failure(
-                        "update",
-                        &target.name,
-                        "could not fingerprint Nix settings",
-                        &err,
-                    )
-                })?;
-            let current_fp = UpdateCacheFingerprint {
-                override_lock: digest(base_nfu),
-                source_tree: source_tree.clone(),
-                nix_settings: nix_settings.clone(),
-                ..ending.cache_key.clone()
+        if let Some(cached) = saved_caches.get(&target.name) {
+            let (source_tree, nix_settings) = self.update_digests(wt, run, target, digests)?;
+            let current = UpdateCacheFingerprint {
+                override_lock: overrides_digest(&old_overrides)?,
+                source_tree,
+                nix_settings,
+                ..cache_key.clone()
             };
 
-            if cached.fingerprint == current_fp {
+            if cached.fingerprint == current {
                 if cached.active_overrides.is_empty() && cached.planned_local_builds.is_empty() {
-                    if opts.verbose {
+                    if run.opts.verbose {
                         self.verbose(
                             "Inputs and tracked source unchanged with no active overrides; reusing previous update result.",
                         );
                     }
-                    let report = RunReport {
-                        action: RunAction::Update,
-                        phase: RunPhase::Preview,
-                        target: target.name.clone(),
-                        input_diffs: Vec::new(),
+                    return Ok(CheckedTarget {
+                        name: target.name.clone(),
+                        selected: old_overrides,
                         transitions: Vec::new(),
-                        active_overrides: ending.old_overrides,
-                        flake_lock_changed: false,
-                        nfu_lock_changed: false,
                         planned_local_builds: Vec::new(),
-                        preview_reused: false,
                         notes: cached.notes.clone(),
-                    };
-                    return Ok(PreparedUpdate {
-                        flake_lock: ending.flake_lock,
-                        nfu_lock: base_nfu.to_owned(),
-                        report,
-                        update_cache: Some(cached),
+                        fingerprint: current,
+                        policy: cached.policy.clone(),
+                        packages: cached.packages.clone(),
                     });
                 }
 
@@ -324,77 +370,98 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                         &cached.planned_local_builds,
                     )
                     .map_err(|diag| self.map_eval_diag("update", &target.name, &diag))?;
-                if opts.verbose {
+                if run.opts.verbose {
                     self.verbose(format!(
                         "Targeted fallback re-probe took {:.3}s.",
                         start.elapsed().as_secs_f64()
                     ));
                 }
 
-                return self.finish_candidate(
+                return self.finish_target(
                     wt,
-                    &candidate,
-                    ending,
+                    run,
+                    target,
                     reprobed.eval,
                     Some(reprobed.selections_changed),
-                    Some((source_tree, nix_settings)),
+                    cache_key,
+                    digests,
                 );
             }
-            computed_env = Some((source_tree, nix_settings));
         }
 
         let start = Instant::now();
         let evaluated = self.evaluate_candidate(wt, &candidate);
-        if opts.verbose {
+        if run.opts.verbose {
             self.verbose(format!(
                 "Fallback resolution took {:.3}s.",
                 start.elapsed().as_secs_f64()
             ));
         }
         let eval = evaluated.map_err(|diag| self.map_eval_diag("update", &target.name, &diag))?;
-        self.finish_candidate(wt, &candidate, ending, eval, None, computed_env)
+        self.finish_target(wt, run, target, eval, None, cache_key, digests)
     }
 
-    /// The end of both paths of `prepare_candidate`: writes the pair to the
-    /// worktree, checks the target, and describes the result.
-    fn finish_candidate(
+    fn update_digests(
         &self,
         wt: &G::Worktree,
-        candidate: &Candidate<'_>,
-        ending: Ending,
+        run: &UpdateRun<'_>,
+        target: &TargetConfig,
+        digests: &mut Option<(String, String)>,
+    ) -> Result<(String, String)> {
+        if let Some(known) = digests {
+            return Ok(known.clone());
+        }
+        let source_tree = wt.tracked_tree_fingerprint(&run.config.lock_file)?;
+        let nix_settings = self
+            .nix
+            .update_settings_fingerprint(wt.path())
+            .map_err(|err| {
+                self.map_nix_failure(
+                    "update",
+                    &target.name,
+                    "could not fingerprint Nix settings",
+                    &err,
+                )
+            })?;
+        Ok(digests.insert((source_tree, nix_settings)).clone())
+    }
+
+    /// The end of both paths of `check_target`: writes the target's pair to the
+    /// worktree, checks the target with it, and describes the result.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_target(
+        &self,
+        wt: &G::Worktree,
+        run: &UpdateRun<'_>,
+        target: &TargetConfig,
         eval: CandidateEvalResult,
         // Set on the fast path: whether the re-probe changed a selection.
         reprobed_changes: Option<bool>,
-        // The source and Nix settings digests, when already known.
-        known_digests: Option<(String, String)>,
-    ) -> Result<PreparedUpdate> {
-        let Candidate {
-            config,
-            target,
-            base_locks,
-            ..
-        } = *candidate;
+        cache_key: UpdateCacheFingerprint,
+        digests: &mut Option<(String, String)>,
+    ) -> Result<CheckedTarget> {
+        let lock_file = &run.config.lock_file;
+        let old_overrides = run.old_nfu_lock.effective_overrides(&target.name);
         let pair = plan_candidate_lock_pair(CandidateLockPairInput {
-            current_flake: base_locks.flake.as_deref(),
-            candidate_flake: &ending.flake_lock,
-            current_nfu_bytes: base_locks.nfu.as_deref(),
-            old_nfu_lock: &ending.old_nfu_lock,
-            old_overrides: &ending.old_overrides,
-            selected_overrides: &eval.selected_overrides,
-            target_name: &target.name,
+            current_flake: run.base_locks.flake.as_deref(),
+            candidate_flake: &run.flake_lock,
+            current_nfu_bytes: run.base_locks.nfu.as_deref(),
+            old_nfu_lock: &run.old_nfu_lock,
+            selected: &BTreeMap::from([(target.name.as_str(), &eval.selected_overrides)]),
+            drop_other_targets: false,
         })?;
 
         // The cached result was checked with an unchanged pair.
         if reprobed_changes.is_none_or(|changed| changed || pair.nfu_lock_changed) {
-            let nfu_path = wt.path().join(&config.lock_file);
+            let nfu_path = wt.path().join(lock_file);
             if self.repo.read_file(&nfu_path)?.as_deref() != Some(&pair.new_nfu_bytes) {
                 self.repo.write_file(&nfu_path, &pair.new_nfu_bytes)?;
             }
-            wt.ensure_tracked_in_worktree(&config.lock_file)?;
+            wt.ensure_tracked_in_worktree(lock_file)?;
             self.nix
                 .dry_run_installables(wt.path(), &[target.build_installable()])
                 .map_err(|err| {
-                    let prefix = if ending.locked {
+                    let prefix = if run.opts.locked {
                         "could not evaluate the target with existing pins (run nfu update if the input graph changed)"
                     } else {
                         "could not evaluate the prepared target"
@@ -403,106 +470,144 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 })?;
             verify_combined_binaries(self.nix, wt.path(), target, &eval)
                 .map_err(|diag| self.map_eval_diag("update", &target.name, &diag))?;
-        } else if candidate.verbose {
+        } else if run.opts.verbose {
             self.verbose("Active overrides unchanged; skipping full target dry-run.");
         }
 
-        let (source_tree, nix_settings) = match known_digests {
-            Some(digests) => digests,
-            None => (
-                wt.tracked_tree_fingerprint(&config.lock_file)?,
-                self.nix
-                    .update_settings_fingerprint(wt.path())
-                    .map_err(|err| {
-                        self.map_nix_failure(
-                            "update",
-                            &target.name,
-                            "could not fingerprint Nix settings",
-                            &err,
-                        )
-                    })?,
-            ),
-        };
-
-        build_prepared_update(
-            &ending.old_flake,
-            candidate.flake_lock,
-            ending.flake_lock,
-            &ending.old_overrides,
-            eval,
-            pair,
-            UpdateCacheFingerprint {
+        let (source_tree, nix_settings) = self.update_digests(wt, run, target, digests)?;
+        let mut notes = eval.notes.clone();
+        append_empty_packages_warning(&eval, &mut notes);
+        let transitions = diff_transitions_with_evidence(
+            &old_overrides,
+            &eval.selected_overrides,
+            eval.removal_evidence(),
+        );
+        Ok(CheckedTarget {
+            name: target.name.clone(),
+            transitions,
+            selected: eval.selected_overrides,
+            planned_local_builds: eval.planned_local_builds,
+            notes,
+            fingerprint: UpdateCacheFingerprint {
                 source_tree,
                 nix_settings,
-                ..ending.cache_key
+                ..cache_key
             },
-        )
+            policy: eval.policy,
+            packages: eval.packages,
+        })
     }
 }
 
-/// What both paths of `prepare_candidate` finish with, apart from their
-/// evaluation.
-struct Ending {
-    old_flake: FlakeLock,
+/// What every target of a run is checked against.
+struct UpdateRun<'a> {
+    config: &'a RepoConfig,
+    raw_config: &'a str,
+    base_head: &'a str,
+    base_locks: &'a CheckoutLocks,
     old_nfu_lock: NfuLock,
-    old_overrides: BTreeMap<String, OverrideEntry>,
     flake_lock: String,
-    locked: bool,
-    cache_key: UpdateCacheFingerprint,
+    parsed_flake: FlakeLock,
+    opts: &'a UpdateOptions,
+}
+
+/// One target, resolved and checked.
+struct CheckedTarget {
+    name: String,
+    selected: BTreeMap<String, OverrideEntry>,
+    transitions: Vec<OverrideTransition>,
+    planned_local_builds: Vec<String>,
+    notes: Vec<String>,
+    fingerprint: UpdateCacheFingerprint,
+    policy: EffectivePolicy,
+    packages: Vec<ManagedPackage>,
 }
 
 fn build_prepared_update(
     old_flake: &FlakeLock,
-    parsed_flake: &FlakeLock,
-    flake_lock: String,
-    old_overrides: &BTreeMap<String, OverrideEntry>,
-    eval: CandidateEvalResult,
-    pair: super::promote::CandidateLockPairPlan,
-    mut cache_fingerprint: UpdateCacheFingerprint,
+    run: UpdateRun<'_>,
+    checked: Vec<CheckedTarget>,
 ) -> Result<PreparedUpdate> {
+    let drop_other_targets = run.opts.target.is_none();
+    let selected = checked
+        .iter()
+        .map(|target| (target.name.as_str(), &target.selected))
+        .collect();
+    let pair = plan_candidate_lock_pair(CandidateLockPairInput {
+        current_flake: run.base_locks.flake.as_deref(),
+        candidate_flake: &run.flake_lock,
+        current_nfu_bytes: run.base_locks.nfu.as_deref(),
+        old_nfu_lock: &run.old_nfu_lock,
+        selected: &selected,
+        drop_other_targets,
+    })?;
+    drop(selected);
+    let lock = pair.new_nfu_bytes.parse::<NfuLock>()?;
+
     let mut notes = Vec::new();
-    notes.extend(eval.notes.iter().cloned());
-    append_empty_packages_warning(&eval, &mut notes);
-    let active_overrides = pair
-        .new_nfu_bytes
-        .parse::<NfuLock>()?
-        .effective_overrides(&cache_fingerprint.target);
-    let transitions = diff_transitions_with_evidence(
-        old_overrides,
-        &eval.selected_overrides,
-        eval.removal_evidence(),
-    );
-    let planned_local_builds = eval.planned_local_builds;
-    cache_fingerprint.override_lock = digest(&pair.new_nfu_bytes);
-    let update_cache = UpdateCache::new(
-        cache_fingerprint.clone(),
-        eval.policy,
-        eval.packages,
-        active_overrides.clone(),
-        planned_local_builds.clone(),
-        notes.clone(),
-    );
+    let unchecked: Vec<&str> = run
+        .config
+        .targets
+        .keys()
+        .map(String::as_str)
+        .filter(|name| checked.iter().all(|target| target.name != *name))
+        .collect();
+    if pair.flake_lock_changed && !unchecked.is_empty() {
+        notes.push(format!(
+            "flake.lock changed, and these targets were not rechecked: {}. Run `nfu update` without --target to recheck them.",
+            unchecked.join(", ")
+        ));
+    }
+
+    let mut targets = BTreeMap::new();
+    let mut update_caches = BTreeMap::new();
+    for mut target in checked {
+        let active_overrides = lock.effective_overrides(&target.name);
+        target.fingerprint.override_lock = overrides_digest(&active_overrides)?;
+        if let Some(cache) = UpdateCache::new(
+            target.fingerprint,
+            target.policy,
+            target.packages,
+            active_overrides.clone(),
+            target.planned_local_builds.clone(),
+            target.notes.clone(),
+        ) {
+            update_caches.insert(target.name.clone(), cache);
+        }
+        targets.insert(
+            target.name,
+            TargetReport {
+                transitions: target.transitions,
+                active_overrides,
+                planned_local_builds: target.planned_local_builds,
+                notes: target.notes,
+            },
+        );
+    }
     let report = RunReport {
         action: RunAction::Update,
         phase: RunPhase::Preview,
-        target: cache_fingerprint.target,
-        input_diffs: compute_input_diffs(old_flake, parsed_flake),
-        transitions,
-        active_overrides,
+        input_diffs: compute_input_diffs(old_flake, &run.parsed_flake),
         flake_lock_changed: pair.flake_lock_changed,
         nfu_lock_changed: pair.nfu_lock_changed,
-        planned_local_builds,
         preview_reused: false,
         notes,
+        targets,
     };
     Ok(PreparedUpdate {
-        flake_lock,
+        flake_lock: run.flake_lock,
         nfu_lock: pair.new_nfu_bytes,
         report,
-        update_cache,
+        update_caches,
     })
 }
 
 fn digest(raw: &str) -> String {
     blake3::hash(raw.as_bytes()).to_hex().to_string()
+}
+
+/// A target's cached checks depend on its own overrides, not on the rest of the
+/// lock.
+fn overrides_digest(overrides: &BTreeMap<String, OverrideEntry>) -> Result<String> {
+    Ok(digest(&serde_json::to_string(overrides)?))
 }

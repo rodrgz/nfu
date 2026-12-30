@@ -372,6 +372,10 @@ impl NfuLock {
             })
     }
 
+    pub(crate) fn target_names(&self) -> impl Iterator<Item = &str> {
+        self.targets.keys().map(String::as_str)
+    }
+
     pub(crate) fn effective_overrides(&self, target: &str) -> BTreeMap<String, OverrideEntry> {
         self.targets.get(target).cloned().unwrap_or_default()
     }
