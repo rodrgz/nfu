@@ -32,7 +32,7 @@ fn cli_lists_new_workflow_and_rejects_old_commands() {
         (vec![], "Environment:"),
         (vec!["-h"], "FLAKE"),
         (vec!["--help"], "-v, --verbose"),
-        (vec!["rollback", "--help"], "discards"),
+        (vec!["rollback", "--help"], "Discards"),
         (vec!["update", "--help"], "repeatable"),
     ] {
         let out = h.run_nfu(&args);

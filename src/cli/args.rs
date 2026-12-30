@@ -2,10 +2,9 @@ use std::path::PathBuf;
 
 use anstyle::{AnsiColor, Style};
 use clap::builder::styling::Styles;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::policy::PackageMode;
-use crate::transaction::RollbackMode;
 
 use super::format::{BOLD, CYAN};
 
@@ -143,23 +142,13 @@ pub(super) enum Commands {
         long_about = "Restore flake.lock and nfu.lock in the working tree without committing. Discards uncommitted lock edits against HEAD first; when locks are clean, restores the state prior to the last lock-modifying commit."
     )]
     Rollback {
-        #[command(flatten)]
-        mode: RollbackModeArgs,
+        /// Restore only this flake input (default: both lockfiles)
+        #[arg(long, value_name = "NAME", value_parser = parse_input)]
+        input: Option<String>,
         /// Emit machine-readable JSON on stdout
         #[arg(long)]
         json: bool,
     },
-}
-
-#[derive(Debug, Args)]
-#[group(required = false, multiple = false)]
-pub(super) struct RollbackModeArgs {
-    /// Restore both lockfiles (default; discards uncommitted lock edits first)
-    #[arg(long)]
-    all: bool,
-    /// Restore a single flake input (or 'all')
-    #[arg(long, value_name = "NAME", value_parser = parse_input)]
-    input: Option<String>,
 }
 
 impl Commands {
@@ -171,20 +160,6 @@ impl Commands {
             | Self::Build { json, .. }
             | Self::Status { json, .. }
             | Self::Rollback { json, .. } => *json,
-        }
-    }
-}
-
-impl RollbackModeArgs {
-    pub(super) fn into_mode(self) -> RollbackMode {
-        if let Some(inp) = self.input {
-            if inp == "all" {
-                RollbackMode::All
-            } else {
-                RollbackMode::Input(inp)
-            }
-        } else {
-            RollbackMode::All
         }
     }
 }

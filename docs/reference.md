@@ -807,11 +807,11 @@ git diff --cached -- flake.lock nfu.lock
 git diff -- flake.lock nfu.lock
 ```
 
-`nfu rollback` defaults to `--all`. It works offline and restores files in
-the working tree. **Staged changes remain in the index.** For example,
-`git status --short` can show `MM nfu.lock` even when `git diff HEAD` is
-empty. In that case, review both diffs again. Use `git add nfu.lock` if
-you want the index to match the restored file.
+`nfu rollback` restores both locks, or one input with `--input NAME`. It works
+offline and restores files in the working tree. **Staged changes remain in the
+index.** For example, `git status --short` can show `MM nfu.lock` even when
+`git diff HEAD` is empty. In that case, review both diffs again. Use
+`git add nfu.lock` if you want the index to match the restored file.
 
 | Current state | `nfu rollback` | `nfu rollback --input NAME` |
 | --- | --- | --- |
@@ -825,7 +825,8 @@ changes nothing.
 
 The selected Git revision must contain `flake.lock`. If it predates
 `nfu.lock`, rollback uses an empty override lock. To recover a deleted
-`flake.lock`, use `--all`. A single-input rollback needs the current file.
+`flake.lock`, leave out `--input`: a single-input rollback needs the current
+file.
 
 Rollback refuses to restore an override lock that this version can't read. The
 message names the revision and gives the command that restores only
@@ -835,5 +836,5 @@ again.
 `--input NAME` includes the input's transitive dependencies. It also
 restores the override lock if you revert the primary or secondary input,
 if either version of the override lock references that input, or if either
-contains a release or last-known-good pin. `--input all` is an alias for
-`--all`. Review the restored pair and run `nfu build` before activating.
+contains a release or last-known-good pin. Review the restored pair and run
+`nfu build` before activating.

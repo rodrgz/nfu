@@ -14,8 +14,8 @@ use crate::nix::{NixCliAdapter, S3ReleaseArchiveAdapter};
 use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::install_signal_handlers;
 use crate::transaction::{
-    BuildOptions, InitOptions, RollbackOptions, StatusOptions, TransactionDeps, TransactionError,
-    UpdateOptions,
+    BuildOptions, InitOptions, RollbackMode, RollbackOptions, StatusOptions, TransactionDeps,
+    TransactionError, UpdateOptions,
 };
 
 use self::args::{Cli, Commands, PackageModeArg};
@@ -251,9 +251,9 @@ fn dispatch_command(
                 Ok(format_status_human(&report, verbose))
             }
         }
-        Commands::Rollback { mode, json } => {
+        Commands::Rollback { input, json } => {
             let opts = RollbackOptions {
-                mode: mode.into_mode(),
+                mode: input.map_or(RollbackMode::All, RollbackMode::Input),
             };
             let report = deps.rollback(&opts).map_err(|error| failed(error, json))?;
             if json {
@@ -268,29 +268,17 @@ fn dispatch_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transaction::RollbackMode;
 
     #[test]
     fn clap_rejects_removed_and_conflicting_flags() {
         for argv in [
-            vec!["nfu", "rollback", "--all", "--input", "nixpkgs"],
+            vec!["nfu", "rollback", "--all"],
             vec!["nfu", "rollback", "--to-validated"],
             vec!["nfu", "rollback", "--no-commit"],
             vec!["nfu", "update", "--no-commit"],
             vec!["nfu", "retry", "--no-commit"],
         ] {
             assert!(Cli::try_parse_from(argv).is_err());
-        }
-    }
-
-    #[test]
-    fn clap_parses_rollback_input_all_as_all_mode() {
-        let cli = Cli::try_parse_from(["nfu", "rollback", "--input", "all"]).unwrap();
-        match cli.command {
-            Some(Commands::Rollback { mode, .. }) => {
-                assert_eq!(mode.into_mode(), RollbackMode::All);
-            }
-            other => panic!("unexpected command: {other:?}"),
         }
     }
 

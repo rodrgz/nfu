@@ -52,7 +52,7 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
     assert!(h.read_nfu_lock().contains("last-known-good"));
     // Rollback uncommitted changes restores both files together from HEAD.
-    let out_rb_u = h.run_nfu(&["rollback", "--all"]);
+    let out_rb_u = h.run_nfu(&["rollback"]);
     assert!(out_rb_u.status.success());
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-init\""));
     assert!(!h.read_nfu_lock().contains("qutebrowser"));
@@ -81,7 +81,7 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     assert!(!h.read_nfu_lock().contains("last-known-good"));
     h.git(&["commit", "-am", "chore: keep partial rollback"]);
 
-    // 3. After another lock update + a later unrelated commit, rollback --all finds the last
+    // 3. After another lock update + a later unrelated commit, rollback finds the last
     // lock-modifying commit and restores both locks to its parent in the working tree.
     h.set_next_flake_lock("rev-R2", "sha256-hash-R2=", "other-R2");
     let out_r2 = h.run_nfu(&["update"]);
@@ -92,7 +92,7 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     h.git(&["commit", "-am", "docs: unrelated commit after lock update"]);
     let head3 = h.git(&["rev-parse", "HEAD"]).trim().to_string();
 
-    let out_rb_all = h.run_nfu(&["rollback", "--all", "--json"]);
+    let out_rb_all = h.run_nfu(&["rollback", "--json"]);
     assert!(
         out_rb_all.status.success(),
         "{}",
@@ -152,10 +152,10 @@ fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
     let _restore_guard = RestoreDirMode(locks_dir.clone());
     fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
-    let out_rb = h.run_nfu(&["rollback", "--all"]);
+    let out_rb = h.run_nfu(&["rollback"]);
     assert!(
         !out_rb.status.success(),
-        "rollback --all should fail when locks/ is read-only"
+        "rollback should fail when locks/ is read-only"
     );
 
     assert_eq!(h.read_flake_lock(), pre_flake);
@@ -468,7 +468,7 @@ fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
     h.git(&["add", "-A"]);
     h.git(&["commit", "-m", "chore: move nfu lock under locks/"]);
 
-    // Delete flake.lock and dirty locks/nfu.lock while locks/ is read-only -> rollback --all
+    // Delete flake.lock and dirty locks/nfu.lock while locks/ is read-only -> rollback
     // recreates flake.lock, fails writing locks/nfu.lock, and must unlink recreated flake.lock!
     fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
     fs::write(
@@ -479,7 +479,7 @@ fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
     let _restore_guard = RestoreDirMode(locks_dir.clone());
     fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
-    let out = h.run_nfu(&["rollback", "--all"]);
+    let out = h.run_nfu(&["rollback"]);
     assert_eq!(out.status.code(), Some(3));
     assert!(
         !h.repo_dir.join("flake.lock").exists(),
@@ -509,14 +509,14 @@ fn rollback_preserves_locks_when_git_show_fails_and_handles_historically_missing
     .unwrap();
     fs::set_permissions(&git_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let failed = h.run_nfu(&["rollback", "--all", "--json"]);
+    let failed = h.run_nfu(&["rollback", "--json"]);
     assert_eq!(failed.status.code(), Some(1));
     assert_eq!(h.read_flake_lock(), dirty_flake);
     assert_eq!(h.read_nfu_lock(), dirty_nfu);
 
     // Without the injected failure, rollback restores the committed override.
     fs::remove_file(&git_wrapper).unwrap();
-    let recovered = json_success(h.run_nfu(&["rollback", "--all", "--json"]));
+    let recovered = json_success(h.run_nfu(&["rollback", "--json"]));
     assert_eq!(recovered["mode"], "uncommitted");
     assert_eq!(h.read_nfu_lock(), committed_nfu);
 
@@ -533,7 +533,7 @@ fn rollback_preserves_locks_when_git_show_fails_and_handles_historically_missing
     h_missing.git(&["add", "flake.lock", "nfu.lock"]);
     h_missing.git(&["commit", "-m", "chore: add nfu.lock"]);
 
-    let rb_missing = json_success(h_missing.run_nfu(&["rollback", "--all", "--json"]));
+    let rb_missing = json_success(h_missing.run_nfu(&["rollback", "--json"]));
     assert_eq!(rb_missing["mode"], "previous-lock");
     assert_eq!(
         h_missing.read_nfu_lock(),
