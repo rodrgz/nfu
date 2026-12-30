@@ -434,6 +434,15 @@ impl BuildProbePort for NixCliAdapter {
         Ok(stdout.trim().to_string())
     }
 
+    fn eval_package(
+        &self,
+        cwd: &Path,
+        target: &TargetConfig,
+        attr: &str,
+    ) -> Result<(), NixFailure> {
+        inspect::eval_package(cwd, target, attr)
+    }
+
     fn inspect_packages(
         &self,
         cwd: &Path,

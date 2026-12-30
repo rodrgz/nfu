@@ -66,6 +66,17 @@ impl FlakeInspectorPort for TestNix {
     }
 }
 
+fn eval_package_by_eval(
+    nix: &dyn BuildProbePort,
+    cwd: &Path,
+    target: &TargetConfig,
+    attr: &str,
+) -> Result<(), NixFailure> {
+    let installable = target.pkg_installable(attr).unwrap();
+    nix.eval_raw(cwd, &format!("{installable}.drvPath"))
+        .map(drop)
+}
+
 /// Answers an inspection from a fake's scripted evaluations, one attribute at
 /// a time.
 fn inspect_by_eval(
@@ -158,6 +169,15 @@ impl PackageDiscoveryPort for TestNix {
 }
 
 impl BuildProbePort for TestNix {
+    fn eval_package(
+        &self,
+        cwd: &Path,
+        target: &TargetConfig,
+        attr: &str,
+    ) -> Result<(), NixFailure> {
+        eval_package_by_eval(self, cwd, target, attr)
+    }
+
     fn inspect_packages(
         &self,
         _: &Path,
@@ -2165,6 +2185,15 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
     }
 
     impl BuildProbePort for AutoDiscoveryNix {
+        fn eval_package(
+            &self,
+            cwd: &Path,
+            target: &TargetConfig,
+            attr: &str,
+        ) -> Result<(), NixFailure> {
+            eval_package_by_eval(self, cwd, target, attr)
+        }
+
         fn inspect_packages(
             &self,
             _: &Path,

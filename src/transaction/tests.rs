@@ -560,6 +560,12 @@ impl PackageDiscoveryPort for MockNix<'_> {
 }
 
 impl BuildProbePort for MockNix<'_> {
+    fn eval_package(&self, cwd: &Path, target: &TargetConfig, attr: &str) -> NixResult<()> {
+        let installable = target.pkg_installable(attr).unwrap();
+        self.eval_raw(cwd, &format!("{installable}.drvPath"))
+            .map(drop)
+    }
+
     fn inspect_packages(
         &self,
         _: &Path,

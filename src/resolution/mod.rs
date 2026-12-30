@@ -186,6 +186,10 @@ pub(crate) trait PackageDiscoveryPort {
 
 pub(crate) trait BuildProbePort {
     fn eval_raw(&self, cwd: &Path, installable: &str) -> Result<String, NixFailure>;
+    /// Evaluates one package of the target, for Nix's own words on why it
+    /// fails.
+    fn eval_package(&self, cwd: &Path, target: &TargetConfig, attr: &str)
+    -> Result<(), NixFailure>;
     /// One evaluation of all `packages`, answered in their order.
     fn inspect_packages(
         &self,

@@ -735,11 +735,8 @@ pub(super) fn evaluation_error(
     target: &TargetConfig,
     attr: &str,
 ) -> Result<Option<NixFailure>, NixFailure> {
-    let installable = target
-        .pkg_installable(attr)
-        .map_err(|error| NixFailure::validation("assemble installable", error.to_string()))?;
-    match nix.eval_raw(cwd, &format!("{installable}.drvPath")) {
-        Ok(_) => Ok(None),
+    match nix.eval_package(cwd, target, attr) {
+        Ok(()) => Ok(None),
         Err(error) if error.aborts_resolution() => Err(error),
         Err(error) => Ok(Some(error)),
     }

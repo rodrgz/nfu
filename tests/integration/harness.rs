@@ -401,14 +401,22 @@ case "$sub" in
       echo "error: unexpected hello.drvPath preflight" >&2
       exit 1
     fi
-    if ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "\.drvPath"; then
+    # The `drvPath` of one package: asked of the installable, or through
+    # `--apply` on the package set.
+    if echo "$all_args" | grep -q 'pkgs: builtins\.seq pkgs\."' ||
+      {{ ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "\.drvPath"; }}; then
       src="$(qb_override_source)"
       # A package that fails on the primary also fails here. A test can name the
       # one attribute that fails, and what Nix says.
       if [ "$src" = primary ] && [ "$(read_flag "rule-$(cur_rev):primary")" = eval-fail ]; then
         failing=$(read_flag eval-fail-attr)
-        if [ -z "$failing" ] || echo "$all_args" | grep -q "$failing\.drvPath"; then
-          if [ -f "$STATE_DIR/eval-fail-stderr" ]; then
+        if [ -z "$failing" ] || echo "$all_args" | grep -q "$failing\"*\.drvPath"; then
+          # Real Nix reports a type error in an installable as a missing
+          # attribute.
+          if ! echo "$all_args" | grep -q -- "--apply" &&
+            grep -qs "unexpected argument" "$STATE_DIR/eval-fail-stderr"; then
+            echo "error: flake does not provide attribute 'pkg.drvPath'" >&2
+          elif [ -f "$STATE_DIR/eval-fail-stderr" ]; then
             cat "$STATE_DIR/eval-fail-stderr" >&2
           else
             cat "{inspect_fixtures}/broken.stderr" >&2
@@ -420,11 +428,15 @@ case "$sub" in
         cat "{inspect_fixtures}/broken.stderr" >&2
         exit 1
       fi
-      if echo "$all_args" | grep -q "editor\.drvPath" && [ "$src" = "stable" ] && [ -f "$STATE_DIR/fail-secondary-editor-drv" ]; then
+      if echo "$all_args" | grep -q "editor\"*\.drvPath" && [ "$src" = "stable" ] && [ -f "$STATE_DIR/fail-secondary-editor-drv" ]; then
         echo "error: attribute 'editor' missing from stable" >&2
         exit 1
       fi
-      printf '/nix/store/11111111111111111111111111111111-pkg.drv\n'
+      if echo "$all_args" | grep -q -- "--apply"; then
+        echo true
+      else
+        printf '/nix/store/11111111111111111111111111111111-pkg.drv\n'
+      fi
       exit 0
     fi
     if echo "$all_args" | grep -q "_internal.spec"; then

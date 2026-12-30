@@ -68,6 +68,22 @@ pub(super) fn inspect_packages(
         .collect())
 }
 
+/// `nix eval` of the package's own installable can report a type error as a
+/// missing attribute, so this goes through the package set.
+pub(super) fn eval_package(
+    cwd: &Path,
+    target: &TargetConfig,
+    attr: &str,
+) -> Result<(), NixFailure> {
+    let path = quoted_path(attr, ".");
+    eval_json(
+        cwd,
+        &pkgs_root(target)?,
+        Some(&format!("pkgs: builtins.seq pkgs.{path}.drvPath true")),
+    )
+    .map(drop)
+}
+
 /// Forces the package set without any package of its own choosing.
 pub(super) fn check_package_set(cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
     eval_json(
@@ -89,20 +105,22 @@ fn pkgs_root(target: &TargetConfig) -> Result<String, NixFailure> {
 
 /// Package names go into the expression as quoted strings, one per attribute
 /// of their path.
+/// `attr` as Nix strings, one for each attribute level.
+fn quoted_path(attr: &str, separator: &str) -> String {
+    attr.split('.')
+        .map(nix_string)
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
 fn expression(packages: &[PackageQuery]) -> String {
-    let path = |attr: &str| {
-        attr.split('.')
-            .map(nix_string)
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     let mut queries = String::new();
     for package in packages {
         let _ = writeln!(
             queries,
             "  {{ base = [ {} ]; check = [ {} ]; }}",
-            path(&package.attr),
-            path(&package.check_attr)
+            quoted_path(&package.attr, " "),
+            quoted_path(&package.check_attr, " ")
         );
     }
     format!("(\n{INSPECT_NIX}) [\n{queries}]")

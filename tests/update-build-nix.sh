@@ -2093,11 +2093,13 @@ assert list(report["activeOverrides"]) == ["typed"], report
 assert report["activeOverrides"]["typed"]["reason"] == "eval-failure", report
 assert report["plannedLocalBuilds"] == ["picky"], report
 PY
-  # What Nix said about the throw reaches the user.
-  grep -q "picky is broken here" "$root/update.log" || {
+  # What Nix said about the throw reaches the user, and so does what it said
+  # about the type error on the primary.
+  if ! grep -q "picky is broken here" "$root/update.log" ||
+    ! grep -q "primary (nixpkgs) failed evaluation (.*unexpected argument" "$root/update.log"; then
     cat "$root/update.log" >&2
     return 1
-  }
+  fi
 
   (cd "$dir" && "$NFU_BIN" build) >"$root/build.log" 2>&1 || {
     cat "$root/build.log" >&2

@@ -157,6 +157,19 @@ fn a_primary_that_does_not_evaluate_says_why() {
 }
 
 #[test]
+fn a_primary_with_a_type_error_says_why() {
+    let h = broken_on_primary("primary-type-error");
+    h.set_state(
+        "eval-fail-stderr",
+        include_str!("../fixtures/nix-inspect/type-error.stderr"),
+    );
+    let out = h.run_nfu(&["update"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    success(out);
+    assert!(stderr.contains("unexpected argument"), "{stderr}");
+}
+
+#[test]
 fn a_primary_whose_check_does_not_evaluate_says_why() {
     let h = TestHarness::new("primary-check-broken");
     rewrite_config(&h, |cfg| {
