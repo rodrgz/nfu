@@ -37,7 +37,9 @@ nix flake check
 The Rust CLI tests use a stub for `nix`. For the end-to-end tests with real
 Nix, use Bash and Python 3.11 or newer. Without arguments the script runs every
 case in parallel groups; pass case names from its `run_case()` to run only
-those.
+those. Some cases build in a throwaway store, which needs unprivileged user
+namespaces; on Ubuntu, run
+`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` first.
 
 ```bash
 package="$(nix build --no-link --print-out-paths .#nfu)"

@@ -47,10 +47,12 @@ index.
 
 ## Failures
 
-Only an evaluation or build failure moves on to the next fallback
-(`NixFailureKind::EvalOrBuildFailure`). Every other kind stops the run,
-because it says nothing about the package. Messages that Nix retried are
-dropped before a failure is classified.
+A fallback step fails only for something about its package: it doesn't
+evaluate there, it needs a local build where a binary is required, or the
+named cache lacks part of its closure. A `NixFailureKind` other than
+`EvalOrBuildFailure` stops the run, because it says nothing about the package.
+So does a failed dry run of a package that evaluates. Messages that Nix
+retried are dropped before a failure is classified.
 
 Whether a package evaluates comes from data, not from Nix's messages.
 `src/nix/inspect.nix` asks under `tryEval`, with the version and the overlay's
@@ -92,24 +94,9 @@ Keep `panic = "unwind"`: guards remove the worktree and release the run lock.
 - Unit tests sit next to the code.
 - Integration tests in `tests/integration` use real `git` and a fake `nix`
   script from `harness.rs`. A new `nix` call may need support there.
-- `tests/fixtures/nix-output` holds output recorded from real Nix.
+- `tests/fixtures/nix-output` and `tests/fixtures/nix-inspect` hold output
+  recorded from real Nix.
 - `nix flake check` runs the Nix tests in `tests/nix`, rustfmt, Clippy, and the
   package tests.
 - `tests/update-build-nix.sh` runs `update` and `build` with real Nix.
-
-To run every real-Nix case, in parallel groups:
-
-```bash
-package="$(nix build --no-link --print-out-paths .#nfu)"
-NFU_BIN="$package/bin/nfu" bash tests/update-build-nix.sh
-```
-
-To run some of them, name the cases from `run_case()` in the script:
-
-```bash
-NFU_BIN="$package/bin/nfu" bash tests/update-build-nix.sh standalone_example_workflow
-```
-
-The script needs Bash and Python 3.11 or newer. One case needs unprivileged
-user namespaces; on Ubuntu, run
-`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` first.
+  [Contributing](../CONTRIBUTING.md#run-the-checks) says how to run it.
