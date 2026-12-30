@@ -44,8 +44,51 @@ type InputCountsByPackage = HashMap<String, BTreeMap<String, usize>>;
 type PrimaryByInputPackage = HashMap<String, HashMap<String, LastKnownGood>>;
 type ValidationsByInstallable = HashMap<String, HashSet<LockPairIdentity>>;
 
+/// How many line numbers the warning about skipped lines lists.
+const LISTED_LINES: usize = 5;
+
+/// Lines that could not be read. They stay in the file as they are.
+struct SkippedLines {
+    total: usize,
+    first: Vec<usize>,
+    reason: String,
+}
+
+impl SkippedLines {
+    fn add(skipped: &mut Option<Self>, line: usize, reason: impl FnOnce() -> String) {
+        let skipped = skipped.get_or_insert_with(|| Self {
+            total: 0,
+            first: Vec::new(),
+            reason: reason(),
+        });
+        skipped.total += 1;
+        if skipped.first.len() < LISTED_LINES {
+            skipped.first.push(line);
+        }
+    }
+}
+
+fn parse_record(line: &[u8]) -> std::result::Result<ApprovedBuildRecord, String> {
+    let record: ApprovedBuildRecord = serde_json::from_slice(line).map_err(|error| {
+        // The position is within the line, which the warning already names.
+        let message = error.to_string();
+        message
+            .split_once(" at line ")
+            .map_or(message.as_str(), |(reason, _)| reason)
+            .to_owned()
+    })?;
+    if record.installable.is_some() != record.lock_pair.is_some() {
+        return Err("installable and lockPair must appear together".to_owned());
+    }
+    if record.primary_locked.is_none() && !record.packages.is_empty() {
+        return Err("package history requires primaryLocked".to_owned());
+    }
+    Ok(record)
+}
+
 #[derive(Default)]
 struct HistoryIndex {
+    skipped: Option<SkippedLines>,
     latest_by_target: HashMap<String, ApprovedBuildRecord>,
     inputs_by_target: HashMap<String, InputCountsByPackage>,
     primary_by_target: HashMap<String, PrimaryByInputPackage>,
@@ -129,43 +172,52 @@ impl JsonlHistoryStore {
             Err(source) => return Err(FsError::new("open", &path, source).into()),
         };
         let mut reader = BufReader::new(file);
-        let mut line = String::new();
+        let mut line = Vec::new();
         let mut line_no = 0usize;
         let mut index = HistoryIndex::default();
         loop {
             line.clear();
             let bytes = reader
-                .read_line(&mut line)
+                .read_until(b'\n', &mut line)
                 .map_err(|source| FsError::new("read", &path, source))?;
             if bytes == 0 {
                 break;
             }
             line_no += 1;
-            let trimmed = line.trim();
+            let trimmed = line.trim_ascii();
             if trimmed.is_empty() {
                 continue;
             }
-            let record: ApprovedBuildRecord = serde_json::from_str(trimmed).map_err(|source| {
-                HistoryError::Invalid(format!(
-                    "corrupt JSONL in '{}' line {line_no}: {source}",
-                    path.display()
-                ))
-            })?;
-            if record.installable.is_some() != record.lock_pair.is_some() {
-                return Err(HistoryError::Invalid(format!(
-                    "corrupt JSONL in '{}' line {line_no}: installable and lockPair must appear together",
-                    path.display()
-                )));
+            match parse_record(trimmed) {
+                Ok(record) => index.insert(record),
+                Err(reason) => SkippedLines::add(&mut index.skipped, line_no, || reason),
             }
-            if record.primary_locked.is_none() && !record.packages.is_empty() {
-                return Err(HistoryError::Invalid(format!(
-                    "corrupt JSONL in '{}' line {line_no}: package history requires primaryLocked",
-                    path.display()
-                )));
-            }
-            index.insert(record);
         }
         Ok(index)
+    }
+
+    /// What to tell the user about the lines this run could not read, if it
+    /// read the history at all.
+    pub(crate) fn warning(&self) -> Option<String> {
+        let index = self.index.borrow();
+        let skipped = index.as_ref()?.skipped.as_ref()?;
+        let lines = skipped
+            .first
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match skipped.total - skipped.first.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        Some(format!(
+            "skipped {} unreadable line(s) of '{}' (line {lines}{more}); first: {}. \
+             The file is left as it is, but last_known_good may miss a build.",
+            skipped.total,
+            self.history_path().display(),
+            skipped.reason,
+        ))
     }
 
     fn load_index(&self) -> Result<Ref<'_, HistoryIndex>> {
@@ -292,7 +344,7 @@ impl JsonlHistoryStore {
 
 impl HistoryLedgerPort for JsonlHistoryStore {
     fn prepare_append(&mut self) -> Result<PreparedHistoryAppend> {
-        // A corrupt terminated record also prevents the new receipt from being read.
+        // Reading first makes a build report the lines that it skips.
         drop(self.load_index()?);
         self.ensure_dir()?;
         let path = self.history_path();
@@ -317,42 +369,8 @@ impl HistoryLedgerPort for JsonlHistoryStore {
             let mut tail = [0_u8; 1];
             file.read_exact(&mut tail)
                 .map_err(|source| FsError::new("read", &path, source))?;
-            if tail[0] != b'\n' {
-                file.seek(SeekFrom::Start(0))
-                    .map_err(|source| FsError::new("seek", &path, source))?;
-                let mut reader = BufReader::new(&mut file);
-                let mut buf = Vec::new();
-                let mut last_buf = Vec::new();
-                let mut line_no = 0usize;
-                loop {
-                    buf.clear();
-                    let bytes = reader
-                        .read_until(b'\n', &mut buf)
-                        .map_err(|source| FsError::new("read", &path, source))?;
-                    if bytes == 0 {
-                        break;
-                    }
-                    line_no += 1;
-                    last_buf.clear();
-                    last_buf.extend_from_slice(&buf);
-                }
-                let text = std::str::from_utf8(&last_buf).map_err(|source| {
-                    HistoryError::Invalid(format!(
-                        "corrupt JSONL in '{}' line {line_no}: {source}",
-                        path.display()
-                    ))
-                })?;
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    serde_json::from_str::<ApprovedBuildRecord>(trimmed).map_err(|source| {
-                        HistoryError::Invalid(format!(
-                            "corrupt JSONL in '{}' line {line_no}: {source}",
-                            path.display()
-                        ))
-                    })?;
-                }
-                needs_leading_newline = true;
-            }
+            // A truncated last line stays as it is; the record starts a new one.
+            needs_leading_newline = tail[0] != b'\n';
             file.seek(SeekFrom::End(0))
                 .map_err(|source| FsError::new("seek", &path, source))?;
         }
@@ -588,41 +606,51 @@ mod tests {
     }
 
     #[test]
-    fn rejects_corrupt_or_incomplete_jsonl_line() {
+    fn skips_unreadable_lines_and_reports_them_without_rewriting() {
         let valid_line =
             serde_json::to_string(&record(PackageSource::Primary, "hello")).expect("serialize");
-
-        let mut unknown = record(PackageSource::Primary, "hello");
+        let mut unknown = record(PackageSource::Primary, "world");
         unknown.schema_version = 2;
-        for (content, expected_line) in [
-            (serde_json::to_string(&unknown).unwrap(), "line 1"),
-            (format!("{valid_line}\n{{not-json\n"), "line 2"),
-            (
-                r#"{"schemaVersion":1,"target":"host"}"#.to_string(),
-                "line 1",
-            ),
-        ] {
-            let temp = tempfile::tempdir().expect("tempdir");
-            let store = JsonlHistoryStore::new(temp.path());
-            store.ensure_dir().expect("ensure dir");
-            fs::write(store.history_path(), content).expect("write corrupt history");
+        let mut content = format!("{}\n", serde_json::to_string(&unknown).unwrap()).into_bytes();
+        content.extend_from_slice(b"{not-json\n\xff\xfe\n");
+        content.extend_from_slice(b"{\"schemaVersion\":1,\"target\":\"host\"}\n");
+        content.extend_from_slice(format!("\n{valid_line}\n").as_bytes());
+        content.extend_from_slice("1\n2\n3\n".as_bytes());
 
-            let error = store
-                .latest_for_target("host")
-                .expect_err("corrupt or incomplete JSONL must fail");
-            assert!(
-                matches!(
-                    &error,
-                    HistoryError::Invalid(msg)
-                        if msg.contains("corrupt JSONL") && msg.contains(expected_line)
-                ),
-                "unexpected error: {error:?}"
-            );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = JsonlHistoryStore::new(temp.path());
+        store.ensure_dir().expect("ensure dir");
+        fs::write(store.history_path(), &content).expect("write history");
+
+        assert_eq!(store.warning(), None, "nothing was read yet");
+        assert!(store.latest_for_target("host").unwrap().is_some());
+        assert!(
+            store
+                .last_working_primary("host", "nixpkgs", "hello")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .last_working_primary("host", "nixpkgs", "world")
+                .unwrap()
+                .is_none()
+        );
+        let warning = store.warning().expect("warning");
+        for expected in [
+            "skipped 7 unreadable line(s)",
+            "history.jsonl",
+            "(line 1, 2, 3, 4, 7 and 2 more)",
+            "first: unsupported history schemaVersion 2.",
+            "last_known_good may miss a build",
+        ] {
+            assert!(warning.contains(expected), "{expected}: {warning}");
         }
+        assert_eq!(fs::read(store.history_path()).unwrap(), content);
     }
 
     #[test]
-    fn prepare_and_commit_repair_newline_boundary_and_reject_corrupt_tail() {
+    fn prepare_and_commit_start_the_record_on_a_new_line() {
         let first = record(PackageSource::Primary, "hello");
         let second = record(PackageSource::Primary, "world");
         let first_json = serde_json::to_string(&first).unwrap();
@@ -667,21 +695,21 @@ mod tests {
                 .is_some()
         );
 
-        // 4. Truncated/corrupt tail without `\n` -> rejected with HistoryError::Invalid and file unchanged.
+        // 4. Truncated tail without `\n` -> kept; the record starts a new line.
         let temp_bad = tempfile::tempdir().unwrap();
         let mut store_bad = JsonlHistoryStore::new(temp_bad.path());
         store_bad.ensure_dir().unwrap();
         let truncated = r#"{"schemaVersion":1"#;
         fs::write(store_bad.history_path(), truncated).unwrap();
-        let err = store_bad
-            .prepare_append()
-            .err()
-            .expect("truncated tail must fail");
-        assert!(matches!(err, HistoryError::Invalid(_)), "{err:?}");
+        let prep = store_bad.prepare_append().unwrap();
+        store_bad.commit_append(prep, &first).unwrap();
         assert_eq!(
             fs::read_to_string(store_bad.history_path()).unwrap(),
-            truncated
+            format!("{truncated}\n{first_json}\n")
         );
+        let reloaded = JsonlHistoryStore::new(temp_bad.path());
+        assert!(reloaded.latest_for_target("host").unwrap().is_some());
+        assert!(reloaded.warning().unwrap().contains("(line 1)"));
     }
 
     #[test]
@@ -742,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_pinless_release_and_lkg_entries_while_accepting_primary() {
+    fn skips_pinless_release_and_lkg_entries_while_accepting_primary() {
         for source in ["last-known-good", "release"] {
             let temp = tempfile::tempdir().unwrap();
             let store = JsonlHistoryStore::new(temp.path());
@@ -767,17 +795,18 @@ mod tests {
                 }
             });
             fs::write(store.history_path(), format!("{line}\n")).unwrap();
-            let err_latest = store
-                .latest_for_target("host")
-                .expect_err("pinless fallback history must fail");
+            assert!(store.latest_for_target("host").unwrap().is_none());
             assert!(
-                matches!(err_latest, HistoryError::Invalid(_)),
-                "{err_latest:?}"
+                store
+                    .last_working_primary("host", "nixpkgs", "hello")
+                    .unwrap()
+                    .is_none()
             );
-            let err_lkg = store
-                .last_working_primary("host", "nixpkgs", "hello")
-                .expect_err("pinless fallback history must fail lookup");
-            assert!(matches!(err_lkg, HistoryError::Invalid(_)), "{err_lkg:?}");
+            let warning = store.warning().expect("warning");
+            assert!(
+                warning.contains("requires a 'locked' source pin"),
+                "{warning}"
+            );
         }
 
         // Primary entry with `locked: null` and `commit: null` is accepted and resolves via primary_locked.

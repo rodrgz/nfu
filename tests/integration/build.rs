@@ -199,6 +199,66 @@ fn build_mirrors_git_flake_source() {
 }
 
 #[test]
+fn damaged_history_lines_are_skipped_kept_and_reported() {
+    let h = TestHarness::new("history-damaged");
+    success(h.run_nfu(&["build"]));
+    let history_path = history_path(&h);
+    let good = fs::read_to_string(&history_path).unwrap();
+    assert!(!String::from_utf8_lossy(&h.run_nfu(&["status"]).stderr).contains("warning:"));
+    // A garbled line, a version from another nfu, a missing field and a write
+    // that was cut short.
+    let damaged = format!(
+        "garbage\n{}{}{{\"schemaVersion\":1}}\n{{\"schemaVersion\":1,",
+        good.replace("\"schemaVersion\":1", "\"schemaVersion\":2"),
+        good,
+    );
+    fs::write(&history_path, &damaged).unwrap();
+
+    let out = h.run_nfu(&["status", "--json"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(json_success(out)["lockPairStatus"], "validated");
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    for expected in [
+        "skipped 4 unreadable line(s)",
+        "history.jsonl",
+        "(line 1, 2, 4, 5)",
+        "first: expected value.",
+        "last_known_good may miss a build",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert_eq!(fs::read_to_string(&history_path).unwrap(), damaged);
+
+    // The build appends on a new line and leaves what was there.
+    let out = h.run_nfu(&["build", "--json"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    json_success(out);
+    assert_eq!(
+        stderr.matches("skipped 4 unreadable").count(),
+        1,
+        "{stderr}"
+    );
+    let after = fs::read_to_string(&history_path).unwrap();
+    let appended = after
+        .strip_prefix(&format!("{damaged}\n"))
+        .unwrap_or_else(|| panic!("history was rewritten: {after}"));
+    serde_json::from_str::<serde_json::Value>(appended).unwrap();
+
+    // A command that reads the history and then fails reports them too.
+    h.set_next_flake_lock("rev-H", "sha256-hash-H=", "other-H");
+    h.set_state("rule-rev-H:primary", "cache-miss");
+    h.set_state("rule-rev-H:stable", "cache-miss");
+    // Neither does the last known good revision.
+    h.set_state("rule-rev-H:lkg:rev-init", "cache-miss");
+    let stderr = json_failure(h.run_nfu(&["update", "--json"]), 4);
+    assert_eq!(
+        stderr.matches("skipped 4 unreadable").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
 fn build_repairs_history_jsonl_missing_trailing_newline() {
     let h = TestHarness::new("history-no-trailing-nl");
     let seed = h.run_nfu(&["build"]);

@@ -627,6 +627,12 @@ installable, and BLAKE3 digests of the exact lockfile contents
 each managed package used. A validated earlier release can become the last
 known good source. A secondary build preserves the previous primary record.
 
+A history line that `nfu` can't read, because it is damaged, has an unknown
+`schemaVersion` or lacks a required field, is skipped and left in the file.
+Each run that reads the history warns about such lines on stderr, also with
+`--json`. A build that one of them recorded no longer counts, so `status` can
+show `pending` and `last_known_good` may miss it.
+
 ### NixOS and native command comparison
 
 | Task | Native Nix or NixOS | With `nfu` |
@@ -648,7 +654,7 @@ share some files through Git's common directory.
 | `last-update.json` | Checkout | Package checks from a previous update. |
 | `run.lock` | Repository | Prevents concurrent writes. |
 | `release-cache.json` | Repository | Cached release archive data. |
-| `history.jsonl` | Repository | Successful build receipts and per-package sources. |
+| `history.jsonl` | Repository | Successful build receipts and per-package sources. It is only appended to. |
 | `last-failure.log` | Repository | Diagnostics for the last recorded failure, when available. |
 
 When the pins, locks, tracked sources, configuration, and Nix settings match,

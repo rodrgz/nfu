@@ -11,7 +11,7 @@ use clap::{CommandFactory, Parser};
 use crate::git::{DiagnosticLog, GitCliAdapter};
 use crate::history::JsonlHistoryStore;
 use crate::nix::{NixCliAdapter, S3ReleaseArchiveAdapter};
-use crate::shared::observer::RunObserverPort;
+use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::install_signal_handlers;
 use crate::transaction::{
     BuildOptions, InitOptions, RollbackOptions, StatusOptions, TransactionDeps, TransactionError,
@@ -154,7 +154,13 @@ where
         diagnostics: &diagnostics,
     };
 
-    dispatch_command(&mut deps, command, cli.verbose)
+    let output = dispatch_command(&mut deps, command, cli.verbose);
+    // On stderr even with `--json`, whether or not the command succeeded.
+    if let Some(warning) = history.warning() {
+        observer.emit(RunEvent::Clear);
+        anstream::eprintln!("warning: {warning}");
+    }
+    output
 }
 
 fn failed(error: TransactionError, json: bool) -> CliError {
