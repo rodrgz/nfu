@@ -167,7 +167,8 @@ only to managed packages.
 
 **Review staged and unstaged changes before rollback.** `nfu rollback`
 discards uncommitted lock edits in the working tree. With clean locks, it
-restores the state before the last commit that changed either lock.
+restores the state before the last commit that changed either lock, or,
+with `--input`, before the last commit that changed that input.
 
 ## Contributing
 

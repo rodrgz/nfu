@@ -96,13 +96,20 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             changed_paths.push("flake.lock".to_string());
         }
         if outcome.nfu_written {
-            changed_paths.push(config.lock_file);
+            changed_paths.push(config.lock_file.clone());
         }
 
         if changed_paths.is_empty() {
+            let message = match &opts.mode {
+                RollbackMode::Input(name) => format!(
+                    "No uncommitted change of input '{name}' to revert. Commit or restore {} to look further back.",
+                    config.lock_file
+                ),
+                RollbackMode::All => "No changes to revert.".to_string(),
+            };
             return Ok(RollbackReport {
                 mode: RollbackOutcomeMode::Noop,
-                message: "No changes to revert.".to_string(),
+                message,
             });
         }
 
@@ -115,14 +122,22 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     changed_paths.join(", ")
                 ),
             ),
-            BaselineSource::PreviousLock(commit) => (
-                RollbackOutcomeMode::PreviousLock,
-                format!(
-                    "Restored {} in working tree to state before commit {}; review with git diff and commit when ready.",
-                    changed_paths.join(", "),
-                    short_sha(&commit)
-                ),
-            ),
+            BaselineSource::PreviousLock(commit) => {
+                let changed = match &opts.mode {
+                    RollbackMode::Input(name) => {
+                        format!(", the last to change input '{name}'")
+                    }
+                    RollbackMode::All => String::new(),
+                };
+                (
+                    RollbackOutcomeMode::PreviousLock,
+                    format!(
+                        "Restored {} in working tree to state before commit {}{changed}; review with git diff and commit when ready.",
+                        changed_paths.join(", "),
+                        short_sha(&commit)
+                    ),
+                )
+            }
         };
         Ok(RollbackReport { mode, message })
     }
@@ -138,6 +153,22 @@ struct RollbackBaseline {
     rev: String,
 }
 
+impl RollbackBaseline {
+    fn uncommitted() -> Self {
+        Self {
+            source: BaselineSource::Uncommitted,
+            rev: "HEAD".to_string(),
+        }
+    }
+
+    fn before(commit: String) -> Self {
+        Self {
+            rev: format!("{commit}^"),
+            source: BaselineSource::PreviousLock(commit),
+        }
+    }
+}
+
 fn latest_update_baseline(
     repo: &impl GitWorkspacePort,
     lock_file: &str,
@@ -145,32 +176,81 @@ fn latest_update_baseline(
 ) -> Result<RollbackBaseline> {
     let flake_dirty = repo.is_file_dirty("flake.lock")?;
     let nfu_dirty = repo.is_file_dirty(lock_file)?;
+    if let RollbackMode::Input(input_name) = mode {
+        return input_baseline(repo, input_name, flake_dirty, nfu_dirty);
+    }
     if flake_dirty || nfu_dirty {
-        return Ok(RollbackBaseline {
-            source: BaselineSource::Uncommitted,
-            rev: "HEAD".to_string(),
-        });
+        return Ok(RollbackBaseline::uncommitted());
     }
 
-    let lookup_paths: Vec<&str> = match mode {
-        RollbackMode::All => vec!["flake.lock", lock_file],
-        RollbackMode::Input(_) => vec!["flake.lock"],
-    };
-    let last_commit = repo.last_commit_touching(&lookup_paths)?.ok_or_else(|| {
-        TransactionError::failure(format!(
-            "no commit modifying {} found in Git history to roll back",
-            lookup_paths.join(" or ")
-        ))
-    })?;
-    let parent_rev = format!("{last_commit}^");
-    if !repo.rev_exists(&parent_rev)? {
+    let lookup_paths = ["flake.lock", lock_file];
+    let last_commit = repo
+        .commits_touching(&lookup_paths)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            TransactionError::failure(format!(
+                "no commit modifying {} found in Git history to roll back",
+                lookup_paths.join(" or ")
+            ))
+        })?;
+    if !repo.rev_exists(&format!("{last_commit}^"))? {
         return Err(TransactionError::failure(format!(
             "cannot find parent commit {} for rollback",
             short_sha(&last_commit)
         )));
     }
-    Ok(RollbackBaseline {
-        source: BaselineSource::PreviousLock(last_commit),
-        rev: parent_rev,
-    })
+    Ok(RollbackBaseline::before(last_commit))
+}
+
+/// The last step of one input: its uncommitted change, or else the last commit
+/// that changed what it resolves to. Changes of other inputs don't count.
+fn input_baseline(
+    repo: &impl GitWorkspacePort,
+    input_name: &str,
+    flake_dirty: bool,
+    nfu_dirty: bool,
+) -> Result<RollbackBaseline> {
+    // The override lock is restored whole, so never reach past its
+    // uncommitted changes into history.
+    if nfu_dirty {
+        return Ok(RollbackBaseline::uncommitted());
+    }
+    let pins = |raw: Option<String>, rev: &str| match raw {
+        Some(raw) => FlakeLock::from_str(&raw)
+            .and_then(|lock| lock.input_pins(input_name))
+            .map_err(|e| TransactionError::failure(format!("{rev}:flake.lock: {e}"))),
+        None => Ok(None),
+    };
+    let pins_at = |rev: &str| pins(repo.show_file_at(rev, "flake.lock")?, rev);
+    let current = pins(
+        repo.read_file(&repo.root().join("flake.lock"))?,
+        "working tree",
+    )?;
+    if flake_dirty && current != pins_at("HEAD")? {
+        return Ok(RollbackBaseline::uncommitted());
+    }
+
+    for commit in repo.commits_touching(&["flake.lock"])? {
+        let parent = format!("{commit}^");
+        if !repo.rev_exists(&parent)? {
+            break;
+        }
+        let before = pins_at(&parent)?;
+        if before == pins_at(&commit)? {
+            continue;
+        }
+        // Nothing to restore from before the commit that added the input.
+        if before.is_none() {
+            break;
+        }
+        return Ok(RollbackBaseline::before(commit));
+    }
+    Err(TransactionError::failure(if current.is_none() {
+        format!("input '{input_name}' not found in flake.lock")
+    } else {
+        format!(
+            "no commit in Git history changed what input '{input_name}' resolves to, so there is nothing to roll back"
+        )
+    }))
 }

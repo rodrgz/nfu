@@ -299,6 +299,46 @@ impl FlakeLock {
             .and_then(|locked| locked.rev().map(str::to_string))
     }
 
+    /// What `rollback --input` would restore for one root input: the locked
+    /// sources of its node and of the nodes it owns, and where its `follows`
+    /// point. Node names don't count. `None` if there is no such input.
+    pub(crate) fn input_pins(&self, input_name: &str) -> Result<Option<Vec<(String, Value)>>> {
+        let Some(nodes) = self.raw.get("nodes").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let Some(reference) = nodes
+            .get(self.root())
+            .and_then(|root| root.get("inputs"))
+            .and_then(|inputs| inputs.get(input_name))
+        else {
+            return Ok(None);
+        };
+
+        let mut pins = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::from([(input_name.to_string(), reference)]);
+        while let Some((path, reference)) = queue.pop_front() {
+            let Some(node_name) = reference.as_str() else {
+                pins.push((path, reference.clone()));
+                continue;
+            };
+            let node = nodes.get(node_name).ok_or_else(|| {
+                LockfileError::Invalid(format!("flake.lock: missing node '{node_name}'"))
+            })?;
+            if seen.insert(node_name)
+                && let Some(inputs) = node.get("inputs").and_then(Value::as_object)
+            {
+                queue.extend(
+                    inputs
+                        .iter()
+                        .map(|(name, child)| (format!("{path}/{name}"), child)),
+                );
+            }
+            pins.push((path, node.get("locked").cloned().unwrap_or(Value::Null)));
+        }
+        Ok(Some(pins))
+    }
+
     /// Restores one root input and all transitive nodes reachable from it in
     /// `baseline`, renaming colliding node keys to preserve sibling root inputs
     /// and validating all `follows` references before returning.
@@ -644,6 +684,35 @@ fn resolve_input_ref_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn input_pins_ignore_node_names_and_see_owned_nodes_and_follows() {
+        let pins = |child_node: &str, child_rev: &str, follows: &str| {
+            let raw = serde_json::json!({
+                "root": "root",
+                "version": 7,
+                "nodes": {
+                    "root": {"inputs": {"a": "a", "b": "b"}},
+                    "a": {
+                        "locked": {"rev": "a1"},
+                        "inputs": {"child": child_node, "shared": [follows]},
+                    },
+                    child_node: {"locked": {"rev": child_rev}},
+                    "b": {"locked": {"rev": "b1"}},
+                },
+            });
+            raw.to_string()
+                .parse::<super::FlakeLock>()
+                .unwrap()
+                .input_pins("a")
+                .unwrap()
+        };
+        let base = pins("child", "c1", "b");
+        assert!(base.is_some());
+        assert_eq!(pins("child_2", "c1", "b"), base);
+        assert_ne!(pins("child", "c2", "b"), base);
+        assert_ne!(pins("child", "c1", "elsewhere"), base);
+    }
+
     use super::*;
 
     fn source_json(source: &str) -> Value {

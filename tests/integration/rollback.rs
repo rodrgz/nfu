@@ -588,3 +588,54 @@ fn rollback_refuses_an_unreadable_lock_and_its_way_out_works() {
     assert_eq!(h.read_flake_lock(), old_flake);
     assert_eq!(h.read_nfu_lock(), new_nfu);
 }
+
+fn input_revs(h: &TestHarness) -> (bool, bool) {
+    let lock = h.read_flake_lock();
+    (
+        lock.contains("\"rev\": \"other-init\""),
+        lock.contains("\"rev\": \"rev-init\""),
+    )
+}
+
+#[test]
+fn rollback_input_goes_to_the_last_commit_that_changed_that_input() {
+    let h = TestHarness::new("rollback-input-history");
+    let commit = |nixpkgs: &str, other: &str, subject: &str| {
+        let lock = make_flake_lock(nixpkgs, "sha256-pin=", other);
+        fs::write(h.repo_dir.join("flake.lock"), lock).unwrap();
+        h.git(&["commit", "-am", subject]);
+        h.git(&["rev-parse", "HEAD"])[..12].to_string()
+    };
+    let changed_other = commit("rev-init", "other-new", "test: bump other");
+    commit("rev-new", "other-new", "test: bump nixpkgs");
+
+    // The last commit that touched flake.lock left `other` alone.
+    let message = success(h.run_nfu(&["rollback", "--input", "other"]));
+    assert!(
+        message.contains(&changed_other[..7]) && message.contains("input 'other'"),
+        "{message}"
+    );
+    assert_eq!(input_revs(&h), (true, false));
+    h.git(&["checkout", "--", "flake.lock"]);
+
+    // An uncommitted change of another input stays.
+    let pending = make_flake_lock("rev-pending", "sha256-pin=", "other-new");
+    fs::write(h.repo_dir.join("flake.lock"), pending).unwrap();
+    success(h.run_nfu(&["rollback", "--input", "other"]));
+    assert_eq!(input_revs(&h), (true, false));
+    assert!(h.read_flake_lock().contains("rev-pending"));
+    h.git(&["checkout", "--", "flake.lock"]);
+
+    let before = h.read_flake_lock();
+    let stderr = run_failure(&h, &["rollback", "--input", "nixpkgs-stable"], 1);
+    assert!(
+        stderr.contains("no commit in Git history changed"),
+        "{stderr}"
+    );
+    let stderr = run_failure(&h, &["rollback", "--input", "typo"], 1);
+    assert!(
+        stderr.contains("input 'typo' not found in flake.lock"),
+        "{stderr}"
+    );
+    assert_eq!(h.read_flake_lock(), before);
+}

@@ -297,8 +297,8 @@ impl GitWorkspacePort for MemoryWorkspace {
             .cloned())
     }
 
-    fn last_commit_touching(&self, _: &[&str]) -> GitResult<Option<String>> {
-        Ok(self.last_lock_commit.clone())
+    fn commits_touching(&self, _: &[&str]) -> GitResult<Vec<String>> {
+        Ok(self.last_lock_commit.clone().into_iter().collect())
     }
 
     fn rev_exists(&self, rev: &str) -> GitResult<bool> {

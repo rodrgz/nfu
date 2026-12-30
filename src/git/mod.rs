@@ -313,17 +313,12 @@ impl GitWorkspacePort for GitCliAdapter {
         self.run_git_checked(&["show", &specification]).map(Some)
     }
 
-    fn last_commit_touching(&self, paths: &[&str]) -> Result<Option<String>, GitError> {
-        let mut args = Vec::with_capacity(6 + paths.len());
-        args.extend(["--literal-pathspecs", "log", "-n", "1", "--format=%H", "--"]);
+    fn commits_touching(&self, paths: &[&str]) -> Result<Vec<String>, GitError> {
+        let mut args = Vec::with_capacity(4 + paths.len());
+        args.extend(["--literal-pathspecs", "log", "--format=%H", "--"]);
         args.extend_from_slice(paths);
         let output = self.run_git_checked(&args)?;
-        let sha = output.trim();
-        if sha.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(sha.to_owned()))
-        }
+        Ok(output.lines().map(str::to_owned).collect())
     }
 
     fn rev_exists(&self, revision: &str) -> Result<bool, GitError> {

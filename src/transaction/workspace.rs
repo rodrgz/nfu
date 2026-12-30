@@ -142,6 +142,7 @@ pub(crate) trait GitWorkspacePort {
         changes: &[TrackedFileChange],
     ) -> Result<()>;
     fn show_file_at(&self, commit: &str, path: &str) -> Result<Option<String>>;
-    fn last_commit_touching(&self, paths: &[&str]) -> Result<Option<String>>;
+    /// The commits that changed any of `paths`, newest first.
+    fn commits_touching(&self, paths: &[&str]) -> Result<Vec<String>>;
     fn rev_exists(&self, rev: &str) -> Result<bool>;
 }

@@ -787,8 +787,13 @@ you want the index to match the restored file.
 
 | Current state | `nfu rollback` | `nfu rollback --input NAME` |
 | --- | --- | --- |
-| Either lock has staged or unstaged changes, including a tracked deletion | Restore both locks from `HEAD`. | Restore the named input from `HEAD`. |
-| Both locks are clean | Restore both from the parent of the last commit that changed either lock. | Restore the input from the parent of the last commit that changed `flake.lock`. |
+| Either lock has staged or unstaged changes, including a tracked deletion | Restore both locks from `HEAD`. | If the override lock or what the input resolves to changed, restore from `HEAD`. Otherwise, as for clean locks. |
+| Both locks are clean | Restore both from the parent of the last commit that changed either lock. | Restore the input from the parent of the last commit that changed what it resolves to. |
+
+`rollback` undoes one step. With `--input`, commits that changed only other
+inputs don't count, and the message names the commit that it went back
+before. If no commit changed what the input resolves to, it says so and
+changes nothing.
 
 The selected Git revision must contain `flake.lock`. If it predates
 `nfu.lock`, rollback uses an empty override lock. To recover a deleted
