@@ -1,9 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::history::{
-    ApprovedBuildRecord, BuildIdentity, HistoryCommitError, PackageHistoryEntry, PackageSource,
-};
+use crate::history::{ApprovedBuildRecord, BuildIdentity, PackageHistoryEntry, PackageSource};
 use crate::lockfile::{FlakeLock, OverrideEntry, OverrideSource};
 use crate::policy::{ManagedPackage, RepoConfig, TargetConfig};
 use crate::resolution::{
@@ -162,7 +160,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         self.history
             .commit_append(prepared, &receipt)
             .map_err(|error| {
-                let message = approval_failure_message(&error, &out_links);
+                let message = with_published_links(
+                    format!("{error}. Run `nfu build` again to record approval."),
+                    &out_links,
+                );
                 self.record_failure("build", name, error.kind(), &message, &message)
             })?;
         self.diagnostics.clear();
@@ -212,25 +213,6 @@ fn with_published_links(message: String, links: &[String]) -> String {
             links.join(", ")
         )
     }
-}
-
-fn approval_failure_message(error: &HistoryCommitError, links: &[String]) -> String {
-    let message = match error {
-        HistoryCommitError::Serialize(_) => error.to_string(),
-        HistoryCommitError::Write {
-            rollback_error: None,
-            ..
-        } => format!("{error}. Run `nfu build` again to record approval."),
-        HistoryCommitError::Write { .. } => {
-            format!("{error}. Inspect history before running `nfu build` again.")
-        }
-        HistoryCommitError::Sync(_) => {
-            format!(
-                "{error}. Approval durability is unconfirmed. Check `nfu status` before running `nfu build` again."
-            )
-        }
-    };
-    with_published_links(message, links)
 }
 
 pub(super) fn build_history_record(

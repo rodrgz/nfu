@@ -3,7 +3,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
 use super::harness::{
-    FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, archive_fixture, history_path,
+    FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, archive_fixture, failure, history_path,
     history_records, json_failure, json_success, make_flake_lock, nix_calls, pause_at,
     rewrite_config, stable_override_bytes, success, target_realizations, write_stable_override,
 };
@@ -342,6 +342,31 @@ fn build_readonly_history_fails_before_mutating_locks() {
         "nfu.lock must stay unchanged when history prepare fails"
     );
     assert!(fs::read(&history_path).unwrap().is_empty());
+}
+
+#[test]
+fn a_record_that_does_not_fit_is_taken_back() {
+    let h = TestHarness::new("history-full");
+    let history = history_path(&h);
+    fs::create_dir_all(history.parent().unwrap()).unwrap();
+    // A limit on the size of files stops a write halfway, as a full disk does.
+    let limited = |script: &str| {
+        h.command("sh")
+            .args(["-c", &format!("trap '' XFSZ; ulimit -f 4096; {script}")])
+            .env("NFU", env!("CARGO_BIN_EXE_nfu"))
+            .env("HISTORY", &history)
+            .output()
+            .unwrap()
+    };
+    // Shells differ in the unit of the limit, so a blank line finds it out.
+    limited(r#"tr '\0' ' ' </dev/zero >"$HISTORY""#);
+    let file = fs::File::options().write(true).open(&history).unwrap();
+    let earlier = file.metadata().unwrap().len() - 100;
+    file.set_len(earlier).unwrap();
+
+    let message = failure(limited(r#"exec "$NFU" build"#), 3);
+    assert!(message.contains("Run `nfu build` again"), "{message}");
+    assert_eq!(fs::metadata(&history).unwrap().len(), earlier);
 }
 
 #[test]

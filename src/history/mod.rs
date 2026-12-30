@@ -1,7 +1,6 @@
 //! Approved-build ledger and its in-memory lookup index.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use crate::lockfile::{LockedSource, OverrideEntry, OverrideSource};
 use crate::shared::failure::FailureKind;
@@ -19,49 +18,12 @@ pub(crate) enum HistoryError {
     Invalid(String),
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum HistoryCommitError {
-    #[error("failed to serialize history record: {0}")]
-    Serialize(#[from] serde_json::Error),
-
-    #[error(
-        "failed to write history '{path}': {write_error}{}",
-        rollback_suffix(.rollback_error.as_ref())
-    )]
-    Write {
-        path: PathBuf,
-        #[source]
-        write_error: FsError,
-        rollback_error: Option<FsError>,
-    },
-
-    #[error(transparent)]
-    Sync(FsError),
-}
-
 impl HistoryError {
     pub(crate) fn kind(&self) -> FailureKind {
         match self {
             Self::Fs(error) => error.kind(),
             Self::Json(_) | Self::Invalid(_) => FailureKind::Failure,
         }
-    }
-}
-
-impl HistoryCommitError {
-    pub(crate) fn kind(&self) -> FailureKind {
-        match self {
-            Self::Serialize(_) => FailureKind::Failure,
-            Self::Write { write_error, .. } => write_error.kind(),
-            Self::Sync(error) => error.kind(),
-        }
-    }
-}
-
-fn rollback_suffix(err: Option<&FsError>) -> String {
-    match err {
-        Some(err) => format!("; rollback to pre-write length also failed: {err}"),
-        None => String::new(),
     }
 }
 
@@ -222,7 +184,7 @@ pub(crate) trait HistoryLedgerPort: HistoryReadPort {
         &mut self,
         prepared: PreparedHistoryAppend,
         record: &ApprovedBuildRecord,
-    ) -> std::result::Result<(), HistoryCommitError>;
+    ) -> Result<()>;
 }
 
 mod jsonl_store;

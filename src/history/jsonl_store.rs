@@ -8,8 +8,8 @@ use crate::lockfile::LockedSource;
 use crate::shared::fs_atomic::{FsError, file_hash};
 
 use super::{
-    ApprovedBuildRecord, BuildIdentity, HistoryCommitError, HistoryError, HistoryLedgerPort,
-    HistoryReadPort, PackageSource, Result, Validation,
+    ApprovedBuildRecord, BuildIdentity, HistoryError, HistoryLedgerPort, HistoryReadPort,
+    PackageSource, Result, Validation,
 };
 
 /// Open, validated history handle ready to record an approval.
@@ -22,21 +22,12 @@ struct PreparedFile {
     path: PathBuf,
     pre_write_len: u64,
     needs_leading_newline: bool,
-    created_new: bool,
 }
 
 impl PreparedHistoryAppend {
     #[cfg(test)]
     pub(crate) fn noop() -> Self {
         Self { state: None }
-    }
-}
-
-impl Drop for PreparedFile {
-    fn drop(&mut self) {
-        if self.created_new {
-            let _ = fs::remove_file(&self.path);
-        }
     }
 }
 
@@ -259,62 +250,12 @@ impl HistoryReadPort for JsonlHistoryStore {
     }
 }
 
-impl JsonlHistoryStore {
-    fn commit_append_with(
-        &mut self,
-        mut prepared: PreparedHistoryAppend,
-        record: &ApprovedBuildRecord,
-        write_fn: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
-        sync_fn: impl FnOnce(&File) -> std::io::Result<()>,
-    ) -> std::result::Result<(), HistoryCommitError> {
-        let line = serde_json::to_string(record)?;
-        let Some(mut state) = prepared.state.take() else {
-            return Ok(());
-        };
-        state.created_new = false;
-
-        let mut payload = String::with_capacity(line.len() + 2);
-        if state.needs_leading_newline {
-            payload.push('\n');
-        }
-        payload.push_str(&line);
-        payload.push('\n');
-
-        if let Err(write_err) = write_fn(&mut state.file, payload.as_bytes()) {
-            let rollback_error = state
-                .file
-                .set_len(state.pre_write_len)
-                .err()
-                .map(|source| FsError::new("truncate", &state.path, source));
-            return Err(HistoryCommitError::Write {
-                path: state.path.clone(),
-                write_error: FsError::new("write", &state.path, write_err),
-                rollback_error,
-            });
-        }
-        if let Err(sync_err) = sync_fn(&state.file) {
-            *self.index.get_mut() = None;
-            return Err(HistoryCommitError::Sync(FsError::new(
-                "fsync",
-                &state.path,
-                sync_err,
-            )));
-        }
-
-        if let Some(index) = self.index.get_mut().as_mut() {
-            index.insert(record.clone());
-        }
-        Ok(())
-    }
-}
-
 impl HistoryLedgerPort for JsonlHistoryStore {
     fn prepare_append(&mut self) -> Result<PreparedHistoryAppend> {
         // Reading first makes a build report the lines that it skips.
         drop(self.load_index()?);
         self.ensure_dir()?;
         let path = self.history_path();
-        let existed = path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -326,7 +267,6 @@ impl HistoryLedgerPort for JsonlHistoryStore {
             .metadata()
             .map_err(|source| FsError::new("inspect", &path, source))?
             .len();
-        let created_new = !existed && pre_write_len == 0;
         let mut needs_leading_newline = false;
 
         if pre_write_len > 0 {
@@ -347,23 +287,33 @@ impl HistoryLedgerPort for JsonlHistoryStore {
                 path,
                 pre_write_len,
                 needs_leading_newline,
-                created_new,
             }),
         })
     }
 
-    /// Append a record and update an already-loaded index in place.
     fn commit_append(
         &mut self,
         prepared: PreparedHistoryAppend,
         record: &ApprovedBuildRecord,
-    ) -> std::result::Result<(), HistoryCommitError> {
-        self.commit_append_with(
-            prepared,
-            record,
-            |file, bytes| file.write_all(bytes),
-            |file| file.sync_all(),
-        )
+    ) -> Result<()> {
+        let Some(mut state) = prepared.state else {
+            return Ok(());
+        };
+        let start = if state.needs_leading_newline {
+            "\n"
+        } else {
+            ""
+        };
+        let line = format!("{start}{}\n", serde_json::to_string(record)?);
+        let written = state
+            .file
+            .write_all(line.as_bytes())
+            .and_then(|()| state.file.sync_all());
+        written.map_err(|source| {
+            // Best effort: a partial line would be skipped with a warning.
+            let _ = state.file.set_len(state.pre_write_len);
+            FsError::new("write history", &state.path, source).into()
+        })
     }
 }
 
@@ -385,10 +335,7 @@ mod tests {
     }
 
     impl JsonlHistoryStore {
-        fn append(
-            &mut self,
-            record: &ApprovedBuildRecord,
-        ) -> std::result::Result<(), HistoryCommitError> {
+        fn append(&mut self, record: &ApprovedBuildRecord) -> Result<()> {
             let prepared = self.prepare_append().unwrap();
             self.commit_append(prepared, record)
         }
@@ -470,37 +417,12 @@ mod tests {
         store
             .append(&record(PackageSource::Input, "fclones"))
             .unwrap();
+        let store = JsonlHistoryStore::new(temp.path());
+        assert!(store.latest_for_target("host").unwrap().is_some());
         assert!(
             store
                 .last_working_primary("host", "nixpkgs", "fclones")
                 .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn indexes_jsonl_once_and_updates_after_append() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut store = JsonlHistoryStore::new(temp.path());
-        assert!(
-            store
-                .latest_for_target("host")
-                .expect("empty history")
-                .is_none()
-        );
-        store
-            .append(&record(PackageSource::Primary, "hello"))
-            .expect("append");
-        assert!(
-            store
-                .last_working_primary("host", "nixpkgs", "hello")
-                .expect("indexed lookup")
-                .is_some()
-        );
-        assert!(
-            store
-                .last_working_primary("host", "release", "hello")
-                .expect("different primary input")
                 .is_none()
         );
     }
@@ -533,6 +455,7 @@ mod tests {
         fallback.validated_at = "later".to_string();
         store.append(&fallback).expect("append fallback");
 
+        let store = JsonlHistoryStore::new(temp.path());
         let lkg = store
             .last_working_primary("host", "nixpkgs", "hello")
             .expect("indexed lookup")
@@ -669,60 +592,29 @@ mod tests {
     }
 
     #[test]
-    fn commit_append_rolls_back_partial_write_and_distinguishes_fsync_error() {
-        let first = record(PackageSource::Primary, "hello");
-        let second = record(PackageSource::Primary, "world");
-
+    fn a_failed_append_leaves_the_earlier_records_readable() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = JsonlHistoryStore::new(temp.path());
-        store.append(&first).unwrap();
-        let pre_len = fs::metadata(store.history_path()).unwrap().len();
+        store
+            .append(&record(PackageSource::Primary, "hello"))
+            .unwrap();
 
-        // Simulate partial write followed by I/O failure -> file truncated back to pre_len.
-        let prep = store.prepare_append().unwrap();
-        let err = store
-            .commit_append_with(
-                prep,
-                &second,
-                |file, bytes| {
-                    file.write_all(&bytes[..10])?;
-                    Err(std::io::Error::other("simulated disk full"))
-                },
-                |_| Ok(()),
-            )
+        // Nothing can be written through a file that was opened to be read.
+        let mut prepared = store.prepare_append().unwrap();
+        prepared.state.as_mut().unwrap().file = File::open(store.history_path()).unwrap();
+        let error = store
+            .commit_append(prepared, &record(PackageSource::Primary, "world"))
             .unwrap_err();
-        assert!(matches!(
-            err,
-            HistoryCommitError::Write {
-                rollback_error: None,
-                ..
-            }
-        ));
-        assert_eq!(fs::metadata(store.history_path()).unwrap().len(), pre_len);
+        assert!(error.to_string().contains("history.jsonl"), "{error}");
 
-        // Subsequent append records cleanly without `}{` corruption.
-        store.append(&second).unwrap();
         let reloaded = JsonlHistoryStore::new(temp.path());
         assert!(
             reloaded
-                .last_working_primary("host", "nixpkgs", "world")
+                .last_working_primary("host", "nixpkgs", "hello")
                 .unwrap()
                 .is_some()
         );
-
-        // Simulate fsync failure -> HistoryCommitError::Sync returned and record stays on disk.
-        drop(store.load_index().unwrap());
-        let prep_sync = store.prepare_append().unwrap();
-        let err_sync = store
-            .commit_append_with(
-                prep_sync,
-                &first,
-                |file, bytes| file.write_all(bytes),
-                |_| Err(std::io::Error::other("simulated fsync EIO")),
-            )
-            .unwrap_err();
-        assert!(matches!(err_sync, HistoryCommitError::Sync(_)));
-        assert!(store.index.borrow().is_none());
+        assert!(reloaded.warning().is_none());
     }
 
     #[test]

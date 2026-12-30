@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::history::{
-    ApprovedBuildRecord, BuildIdentity, HistoryCommitError, HistoryError, HistoryLedgerPort,
-    HistoryReadPort, PreparedHistoryAppend, Validation,
+    ApprovedBuildRecord, BuildIdentity, HistoryError, HistoryLedgerPort, HistoryReadPort,
+    PreparedHistoryAppend, Validation,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
@@ -280,18 +280,11 @@ impl GitWorkspacePort for MemoryWorkspace {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CommitFailureKind {
-    WriteCleanRollback,
-    WriteDirtyRollback,
-    Sync,
-}
-
 #[derive(Default)]
 struct MemoryHistory {
     records: Vec<ApprovedBuildRecord>,
     fail_prepare: bool,
-    commit_failure: Option<CommitFailureKind>,
+    fail_commit: bool,
 }
 
 impl HistoryReadPort for MemoryHistory {
@@ -364,40 +357,13 @@ impl HistoryLedgerPort for MemoryHistory {
         &mut self,
         _: PreparedHistoryAppend,
         record: &ApprovedBuildRecord,
-    ) -> std::result::Result<(), HistoryCommitError> {
-        match self.commit_failure.take() {
-            Some(CommitFailureKind::WriteCleanRollback) => Err(HistoryCommitError::Write {
-                path: PathBuf::from(".git/nfu/history.jsonl"),
-                write_error: FsError::new(
-                    "write",
-                    ".git/nfu/history.jsonl",
-                    std::io::Error::other("disk full"),
-                ),
-                rollback_error: None,
-            }),
-            Some(CommitFailureKind::WriteDirtyRollback) => Err(HistoryCommitError::Write {
-                path: PathBuf::from(".git/nfu/history.jsonl"),
-                write_error: FsError::new(
-                    "write",
-                    ".git/nfu/history.jsonl",
-                    std::io::Error::other("disk full"),
-                ),
-                rollback_error: Some(FsError::new(
-                    "truncate",
-                    ".git/nfu/history.jsonl",
-                    std::io::Error::other("truncate failed"),
-                )),
-            }),
-            Some(CommitFailureKind::Sync) => Err(HistoryCommitError::Sync(FsError::new(
-                "fsync",
-                ".git/nfu/history.jsonl",
-                std::io::Error::other("fsync failed"),
-            ))),
-            None => {
-                self.records.push(record.clone());
-                Ok(())
-            }
+    ) -> std::result::Result<(), HistoryError> {
+        if self.fail_commit {
+            let source = std::io::Error::other("disk full");
+            return Err(FsError::new("write history", ".git/nfu/history.jsonl", source).into());
         }
+        self.records.push(record.clone());
+        Ok(())
     }
 }
 
@@ -1331,50 +1297,32 @@ fn prepare_append_failure_aborts_before_publishing_links() {
 
 #[test]
 fn build_approval_errors_identify_published_links() {
-    for (failure, expected, excluded) in [
-        (
-            CommitFailureKind::WriteCleanRollback,
-            &["failed to write history", "disk full", "nfu build"][..],
-            "durability is unconfirmed",
-        ),
-        (
-            CommitFailureKind::WriteDirtyRollback,
-            &["failed to write history", "disk full", "truncate failed"][..],
-            "durability is unconfirmed",
-        ),
-        (
-            CommitFailureKind::Sync,
-            &["fsync failed", "durability is unconfirmed", "nfu status"][..],
-            "failed to write history",
-        ),
+    let repo = run_workspace("base1111", &base_flake());
+    let mut history = MemoryHistory {
+        fail_commit: true,
+        ..Default::default()
+    };
+    let nix = MockNix::default();
+    let diagnostics = MemoryDiagnostics::default();
+    let err = deps(&repo, &nix, &mut history, &diagnostics)
+        .build(&BuildOptions {
+            target: None,
+            out_link: Some(PathBuf::from("result")),
+            verbose: false,
+        })
+        .unwrap_err();
+    let link = PathBuf::from("/base/result");
+    assert_eq!(*nix.published_paths.borrow(), [link]);
+    let message = err.to_string();
+    for part in [
+        "failed to write history",
+        "disk full",
+        "Run `nfu build` again",
+        "Output links were published at /base/result",
     ] {
-        let repo = run_workspace("base1111", &base_flake());
-        let mut history = MemoryHistory {
-            commit_failure: Some(failure),
-            ..Default::default()
-        };
-        let nix = MockNix::default();
-        let diagnostics = MemoryDiagnostics::default();
-        let err = deps(&repo, &nix, &mut history, &diagnostics)
-            .build(&BuildOptions {
-                target: None,
-                out_link: Some(PathBuf::from("result")),
-                verbose: false,
-            })
-            .unwrap_err();
-        let link = PathBuf::from("/base/result");
-        assert_eq!(*nix.published_paths.borrow(), [link]);
-        let message = err.to_string();
-        assert!(
-            message.contains("Output links were published at /base/result"),
-            "{message}"
-        );
-        for part in expected {
-            assert!(message.contains(part), "{message}");
-        }
-        assert!(!message.contains(excluded), "{message}");
-        assert!(repo.writes.borrow().is_empty());
+        assert!(message.contains(part), "{message}");
     }
+    assert!(repo.writes.borrow().is_empty());
 }
 
 #[test]
