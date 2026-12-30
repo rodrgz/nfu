@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn clap_help_and_version_render_cleanly() {
         let ver = run(["--version"]).unwrap();
-        assert!(ver.contains("nfu 0.1.0"));
+        assert!(ver.contains(concat!("nfu ", env!("CARGO_PKG_VERSION"))));
         let short_help = run(std::iter::empty::<&str>()).unwrap();
         assert!(short_help.contains("Environment:"));
         assert!(short_help.contains("FLAKE"));

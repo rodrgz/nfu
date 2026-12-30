@@ -1295,7 +1295,7 @@ in
 
   nfu-cli-smoke = pkgs.runCommand "nfu-cli-smoke" { } ''
     set -eu
-    "${nfuPackage}/bin/nfu" --version | grep -q "nfu 0.1.0"
+    "${nfuPackage}/bin/nfu" --version | grep -qF "nfu ${nfuPackage.version}"
     "${nfuPackage}/bin/nfu" --help | grep -q "rollback"
     touch "$out"
   '';
