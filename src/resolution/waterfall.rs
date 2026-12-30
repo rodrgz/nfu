@@ -13,11 +13,14 @@ use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::check_interrupted;
 
 use super::probe::{
-    ProbeContext, ProbeOutcome, discover_packages, package_probe_installables, provenance_marker,
-    recover_discovery, resolve_effective_policy, verify_override_provenance,
-    verify_primary_input_locked,
+    ProbeContext, ProbeOutcome, discover_packages, evaluation_error, overlay_missing,
+    package_probe_installables, provenance_marker, recover_discovery, resolve_effective_policy,
+    verify_overrides, verify_primary_input_locked,
 };
-use super::{DryRunPlan, EvalDiag, NixFailure, NixResolutionPort, ReleaseArchivePort};
+use super::{
+    DryRunPlan, EvalDiag, Inspection, NixFailure, NixResolutionPort, PackageQuery,
+    ReleaseArchivePort,
+};
 
 pub(crate) struct CandidateEvalResult {
     pub(crate) policy: EffectivePolicy,
@@ -69,7 +72,7 @@ struct BatchDryRunSummary {
 
 #[derive(Default)]
 struct ProbeCache {
-    evaluated: HashMap<String, Result<String, NixFailure>>,
+    evaluated: HashMap<String, Result<Vec<Inspection>, NixFailure>>,
     plans: HashMap<String, Result<DryRunPlan, NixFailure>>,
 }
 
@@ -736,87 +739,89 @@ impl PackageResolver<'_> {
         cache: &mut ProbeCache,
     ) -> Result<ProbeOutcome, EvalDiag> {
         let Some(entry) = probe_entry else {
+            // The `build` step: the primary package again.
+            if !pkg.eval_ok {
+                return Ok(does_not_evaluate(label, None));
+            }
             return self
                 .probe
                 .probe_package_candidate(installables, pkg, label, step, None);
         };
+        let context = self.context;
         let marker = provenance_marker(&entry.source)
             .map_err(|err| EvalDiag::from_error(err, FailureKind::Failure))?;
-        let base = package_installable(self.context.target, &pkg.attr)?;
-        let cache_key = format!("{}:{}", marker.attr, marker.expected);
-        let result = cache.evaluated.entry(cache_key.clone()).or_insert_with(|| {
-            self.context.nix.eval_raw(
-                self.context.worktree,
-                &format!("{base}.passthru.{}", marker.attr),
+        let inconclusive = |error: NixFailure| {
+            EvalDiag::from_nix(
+                &error,
+                &format!(
+                    "inconclusive network error evaluating '{}' ({label})",
+                    pkg.attr
+                ),
+                "",
+                FailureKind::Failure,
             )
+        };
+        let cache_key = format!("{}:{}", marker.attr, marker.expected);
+        let inspected = cache.evaluated.entry(cache_key.clone()).or_insert_with(|| {
+            context
+                .nix
+                .inspect_packages(context.worktree, context.target, &[PackageQuery::of(pkg)])
         });
-        match result {
-            Ok(actual) if actual.trim() == marker.expected => {
-                if matches!(entry.source, OverrideSource::Input { .. }) {
-                    match self
-                        .context
-                        .nix
-                        .eval_raw(self.context.worktree, &format!("{base}.drvPath"))
-                    {
-                        Ok(_) => {}
-                        Err(e) if e.aborts_resolution() => {
-                            return Err(EvalDiag::from_nix(
-                                &e,
-                                &format!(
-                                    "inconclusive network error evaluating '{}' ({label})",
-                                    pkg.attr
-                                ),
-                                "",
-                                FailureKind::Failure,
-                            ));
-                        }
-                        Err(e) => {
-                            return Ok(ProbeOutcome::Failed {
-                                reason: OverrideReason::EvalFailure,
-                                detail: format!("{label} failed evaluation"),
-                                cause: Some(e.summary.clone()),
-                                log: e.format_diagnostic(),
-                            });
-                        }
-                    }
-                    return self.probe.probe_package_candidate(
-                        installables,
-                        pkg,
-                        label,
-                        step,
-                        None,
-                    );
+        match inspected.as_ref().map(Vec::as_slice) {
+            Ok([Inspection::Evaluated(found)]) => {
+                if found.marker(marker.attr) != marker.expected {
+                    return Err(overlay_failure(&pkg.attr, marker.expected));
                 }
-                let plan = cache.plans.entry(cache_key).or_insert_with(|| {
-                    self.context
-                        .nix
-                        .dry_run_installables(self.context.worktree, installables)
+                let plan = (!matches!(entry.source, OverrideSource::Input { .. })).then(|| {
+                    cache
+                        .plans
+                        .entry(cache_key)
+                        .or_insert_with(|| {
+                            context
+                                .nix
+                                .dry_run_installables(context.worktree, installables)
+                        })
+                        .clone()
                 });
-                self.probe.probe_package_candidate(
-                    installables,
-                    pkg,
-                    label,
-                    step,
-                    Some(plan.clone()),
-                )
+                self.probe
+                    .probe_package_candidate(installables, pkg, label, step, plan)
             }
-            Err(e)
-                if !e.aborts_resolution()
-                    && (e.stderr.contains("not found in fallback package set")
-                        || e.stderr.contains("is marked as broken")
-                        || e.stderr
-                            .contains("is not available on the requested hostPlatform")) =>
-            {
-                Ok(ProbeOutcome::Failed {
-                    reason: OverrideReason::EvalFailure,
-                    detail: format!("{label}: package unavailable"),
-                    cause: None,
-                    log: e.format_diagnostic(),
-                })
+            Ok([Inspection::Failed { attr }]) => {
+                let error = evaluation_error(context.nix, context.worktree, context.target, attr)
+                    .map_err(inconclusive)?;
+                Ok(does_not_evaluate(label, error.as_ref()))
             }
-            Ok(_) => Err(overlay_failure(&pkg.attr, marker.expected, None)),
-            Err(err) => Err(overlay_failure(&pkg.attr, marker.expected, Some(err))),
+            Ok(_) => Err(overlay_failure(&pkg.attr, marker.expected)),
+            // Exit status 0 means that the answer was unreadable.
+            Err(error) if error.aborts_resolution() || error.exit_code == Some(0) => {
+                Err(inconclusive(error.clone()))
+            }
+            // `tryEval` does not catch type errors. When the package set still
+            // evaluates, the error is this package's.
+            Err(error) => {
+                context
+                    .nix
+                    .check_package_set(context.worktree, context.target)
+                    .map_err(|set_error| {
+                        EvalDiag::from_nix(
+                            &set_error,
+                            "inconclusive network error during evaluation",
+                            "local module or flake evaluation error",
+                            FailureKind::Failure,
+                        )
+                    })?;
+                Ok(does_not_evaluate(label, Some(error)))
+            }
         }
+    }
+}
+
+fn does_not_evaluate(label: &str, error: Option<&NixFailure>) -> ProbeOutcome {
+    ProbeOutcome::Failed {
+        reason: OverrideReason::EvalFailure,
+        detail: format!("{label} failed evaluation"),
+        cause: error.map(|error| error.summary.clone()),
+        log: error.map_or_else(String::new, NixFailure::format_diagnostic),
     }
 }
 
@@ -827,46 +832,34 @@ fn verify_combined_lock_and_versions(
 ) -> Result<(), EvalDiag> {
     // Check the combined lock again. Another overlay may have replaced a
     // package after the isolated probe, even with a successful system build.
-    for pkg in packages {
-        let Some(entry) = selected_overrides.get(&pkg.attr) else {
-            continue;
-        };
-        let base = package_installable(context.target, &pkg.attr)?;
-        verify_override_provenance(
-            context.nix,
-            context.worktree,
-            context.candidate_flake_lock,
-            &base,
-            &entry.source,
-            &format!("'{}'", pkg.attr),
+    let overridden: Vec<_> = packages
+        .iter()
+        .filter_map(|pkg| {
+            let entry = selected_overrides.get(&pkg.attr)?;
+            Some((PackageQuery::of(pkg), &entry.source))
+        })
+        .collect();
+    let versions = verify_overrides(
+        context.nix,
+        context.worktree,
+        context.candidate_flake_lock,
+        context.target,
+        &overridden,
+    )
+    .map_err(|e| {
+        EvalDiag::from_nix(
+            &e,
+            "network error verifying the overrides",
+            "override verification failed",
+            FailureKind::Failure,
         )
-        .map_err(|e| {
-            EvalDiag::from_nix(
-                &e,
-                &format!(
-                    "network error verifying '{}' ({})",
-                    pkg.attr,
-                    entry.source.display_label()
-                ),
-                "override verification failed",
-                FailureKind::Failure,
-            )
-        })?;
-        match context
-            .nix
-            .eval_raw(context.worktree, &format!("{base}.version"))
-        {
-            Ok(version) => pkg.version = version,
-            Err(e) if e.aborts_resolution() => {
-                return Err(EvalDiag::from_nix(
-                    &e,
-                    "reading package version",
-                    "",
-                    FailureKind::Failure,
-                ));
-            }
-            Err(_) => pkg.version.clear(),
-        }
+    })?;
+    for (pkg, version) in packages
+        .iter_mut()
+        .filter(|pkg| selected_overrides.contains_key(&pkg.attr))
+        .zip(versions)
+    {
+        pkg.version = version;
     }
     Ok(())
 }
@@ -932,19 +925,11 @@ fn package_installable(target: &TargetConfig, attr: &str) -> Result<String, Eval
         .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))
 }
 
-fn overlay_failure(attr: &str, rev: &str, error: Option<&NixFailure>) -> EvalDiag {
-    let message = format!(
-        "cannot verify '{attr}' at {rev}: check that the target applies nfu.lib.mkOverlay with the candidate lock and matching target"
-    );
-    match error {
-        Some(e) => EvalDiag::from_nix(
-            e,
-            "network error verifying overlay",
-            &message,
-            FailureKind::Failure,
-        ),
-        None => EvalDiag::from_error(message, FailureKind::Failure),
-    }
+fn overlay_failure(attr: &str, rev: &str) -> EvalDiag {
+    EvalDiag::from_error(
+        overlay_missing(&format!("'{attr}'"), rev),
+        FailureKind::Failure,
+    )
 }
 
 enum Candidate {

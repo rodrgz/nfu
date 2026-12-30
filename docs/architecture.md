@@ -52,6 +52,12 @@ Only an evaluation or build failure moves on to the next fallback
 because it says nothing about the package. Messages that Nix retried are
 dropped before a failure is classified.
 
+Whether a package evaluates comes from data, not from Nix's messages.
+`src/nix/inspect.nix` asks under `tryEval`, with the version and the overlay's
+markers. A type error gets past `tryEval` and fails the whole evaluation, so
+nfu then evaluates the package set on its own to tell whose error it is.
+Explicit discovery halves its list to find the packages with such an error.
+
 One `FailureKind` says why a run ended: `failure`, `network`, `machine`,
 `no-acceptable-source` or `interrupted`. It is set where the cause is still
 known, and `TransactionError` carries it to the CLI with the path of the

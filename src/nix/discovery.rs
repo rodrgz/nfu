@@ -57,6 +57,7 @@ pub(crate) fn resolve_explicit_packages(
     target: &TargetConfig,
     packages_cfg: &PackagesConfig,
     discovered_checks: &BTreeMap<String, String>,
+    unevaluable: &[String],
 ) -> Result<Vec<ManagedPackage>, NixFailure> {
     if packages_cfg.include.is_empty() {
         return Ok(Vec::new());
@@ -86,10 +87,12 @@ in discovery.discoverExplicit {{
   include = [ {include} ];
   policy = {{ {policy} }};
   discoveredChecks = {{ {checks} }};
+  unevaluable = [ {unevaluable} ];
 }}",
         discovery = discovery_expression(),
         include = nix_strings(&packages_cfg.include),
         policy = policy_map(packages_cfg),
+        unevaluable = nix_strings(unevaluable),
     );
     let value = eval_json(cwd, &pkgs_root, Some(&apply))?;
     parse_managed_packages(&value, &format!("nix eval {pkgs_root} --apply <explicit>"))

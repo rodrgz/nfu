@@ -118,6 +118,32 @@ pub(crate) struct BuildOutput {
     pub(crate) link_suffix: OsString,
 }
 
+/// A package and the attribute that checks it, to be inspected together.
+#[derive(Debug, Clone)]
+pub(crate) struct PackageQuery {
+    pub(crate) attr: String,
+    pub(crate) check_attr: String,
+}
+
+/// What `tryEval` could tell about one package.
+#[derive(Debug, Clone)]
+pub(crate) enum Inspection {
+    /// `attr`, the package or its check, does not evaluate.
+    Failed {
+        attr: String,
+    },
+    Evaluated(Evaluated),
+}
+
+/// The version and the markers that `mkOverlay` leaves, empty when missing.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Evaluated {
+    pub(crate) version: String,
+    pub(crate) nfu_input: String,
+    pub(crate) nfu_revision: String,
+    pub(crate) nfu_nar_hash: String,
+}
+
 pub(crate) trait FlakeInspectorPort {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure>;
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure>;
@@ -132,6 +158,9 @@ pub(crate) trait FlakeInspectorPort {
 pub(crate) trait PackageDiscoveryPort {
     fn discovery_fingerprint(&self) -> String;
     fn preflight_target_eval(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure>;
+    /// Whether the target's package set evaluates on its own. It tells an error
+    /// of one package, which `tryEval` can't catch, from a broken flake.
+    fn check_package_set(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure>;
     fn try_eval_module_spec(
         &self,
         cwd: &Path,
@@ -150,11 +179,20 @@ pub(crate) trait PackageDiscoveryPort {
         target: &TargetConfig,
         packages: &PackagesConfig,
         discovered_checks: &BTreeMap<String, String>,
+        // Listed as not evaluating, without evaluating them.
+        unevaluable: &[String],
     ) -> Result<Vec<ManagedPackage>, NixFailure>;
 }
 
 pub(crate) trait BuildProbePort {
     fn eval_raw(&self, cwd: &Path, installable: &str) -> Result<String, NixFailure>;
+    /// One evaluation of all `packages`, answered in their order.
+    fn inspect_packages(
+        &self,
+        cwd: &Path,
+        target: &TargetConfig,
+        packages: &[PackageQuery],
+    ) -> Result<Vec<Inspection>, NixFailure>;
     fn dry_run_installables(
         &self,
         cwd: &Path,

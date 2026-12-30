@@ -137,6 +137,48 @@ read_flag() {{
   if [ -f "$STATE_DIR/$1" ]; then cat "$STATE_DIR/$1"; else echo "${{2:-}}"; fi
 }}
 
+# What the candidate under test does: `broken`, `type-error` or `dry-run-fails`,
+# set for each source that qb_override_source can name.
+candidate() {{ read_flag "candidate-$(qb_override_source)"; }}
+
+# The recorded answer of real Nix, without the brackets of its list.
+recorded() {{ sed 's/^\[//; s/\]$//' "{inspect_fixtures}/$1.json"; }}
+
+# One element of the answer to the inspection of the package named `$1`.
+inspect_one() {{
+  src="$(qb_override_source)"
+  case "$(candidate)" in
+    broken) recorded broken; return ;;
+    type-error) cat "{inspect_fixtures}/type-error.stderr" >&2; exit 1 ;;
+  esac
+  if [ "$1" = editor ] && [ "$src" = stable ] && [ -f "$STATE_DIR/fail-secondary-editor-drv" ]; then
+    recorded broken; return
+  fi
+  version=""
+  case "$1" in
+    qutebrowser | firefox) version=3.6.0 ;;
+    editor) if [ ! -f "$STATE_DIR/fail-editor-version" ]; then version=2.0.0; fi ;;
+  esac
+  lock_file="nfu.lock"
+  if [ -f nfu.toml ]; then
+    cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
+    if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
+  fi
+  input=$(sed -n 's/.*"input": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1)
+  nar_hash=$(sed -n 's/.*"narHash": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1)
+  revision="${{src#lkg:}}"
+  if [ -f "$STATE_DIR/ignore-overlay" ]; then
+    input=ignored; nar_hash=ignored; revision=ignored
+  fi
+  drv=/nix/store/11111111111111111111111111111111-pkg.drv
+  recorded evaluates | sed "s|\"drvPath\":\"[^\"]*\"|\"drvPath\":\"$drv\"|; \
+    s|\"checkDrvPath\":\"[^\"]*\"|\"checkDrvPath\":\"$drv\"|; \
+    s|\"version\":\"[^\"]*\"|\"version\":\"$version\"|; \
+    s|\"nfuInput\":\"[^\"]*\"|\"nfuInput\":\"$input\"|; \
+    s|\"nfuRevision\":\"[^\"]*\"|\"nfuRevision\":\"$revision\"|; \
+    s|\"nfuNarHash\":\"[^\"]*\"|\"nfuNarHash\":\"$nar_hash\"|"
+}}
+
 sub="${{1:-}}"
 shift || true
 
@@ -258,7 +300,31 @@ case "$sub" in
       if grep -q 'self\.submodules = true' flake.nix; then echo true; else echo false; fi
       exit 0
     fi
+    if echo "$all_args" | grep -q 'map inspect'; then
+      names=$(printf '%s\n' "$all_args" |
+        sed -n 's/^ *{{ base = \[ \(.*\) \]; check = \[ .* \]; }}$/\1/p' |
+        sed 's/" "/./g; s/"//g')
+      answer=""
+      for name in $names; do
+        element=$(inspect_one "$name") || exit 1
+        answer="$answer${{answer:+,}}$element"
+      done
+      printf '[%s]\n' "$answer"
+      exit 0
+    fi
+    if echo "$all_args" | grep -q 'stdenv\.hostPlatform\.system or null'; then
+      if [ -f "$STATE_DIR/fail-package-set" ]; then
+        cat "{inspect_fixtures}/type-error.stderr" >&2
+        exit 1
+      fi
+      echo true
+      exit 0
+    fi
     if echo "$all_args" | grep -q '\.passthru\.nfuInput'; then
+      case "$(candidate)" in
+        broken) cat "{inspect_fixtures}/broken.stderr" >&2; exit 1 ;;
+        type-error) cat "{inspect_fixtures}/type-error.stderr" >&2; exit 1 ;;
+      esac
       if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
       lock_file="nfu.lock"
       if [ -f nfu.toml ]; then
@@ -328,6 +394,10 @@ case "$sub" in
     fi
     if ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "\.drvPath"; then
       src="$(qb_override_source)"
+      if [ "$(candidate)" = broken ]; then
+        cat "{inspect_fixtures}/broken.stderr" >&2
+        exit 1
+      fi
       if echo "$all_args" | grep -q "editor\.drvPath" && [ "$src" = "stable" ] && [ -f "$STATE_DIR/fail-secondary-editor-drv" ]; then
         echo "error: attribute 'editor' missing from stable" >&2
         exit 1
@@ -357,6 +427,17 @@ case "$sub" in
       eval_ok=true
       if [ "$(qb_override_source)" = primary ] && [ "$(read_flag "rule-$rev:primary")" = "eval-fail" ]; then
         eval_ok=false
+      fi
+      include=$(printf '%s\n' "$all_args" | sed -n 's/.*include = \[\(.*\)\];.*/\1/p')
+      unevaluable=$(printf '%s\n' "$all_args" | sed -n 's/.*unevaluable = \[\(.*\)\];.*/\1/p')
+      type_error=$(read_flag type-error-discovery)
+      if [ -n "$type_error" ] && [ "$(qb_override_source)" = primary ]; then
+        if echo "$unevaluable" | grep -q "\"$type_error\""; then
+          eval_ok=false
+        elif echo "$include" | grep -q "\"$type_error\""; then
+          cat "{inspect_fixtures}/type-error.stderr" >&2
+          exit 1
+        fi
       fi
       allow_local="false"
       if echo "$all_args" | grep -q '"qutebrowser" = {{ allowLocalBuild = true;'; then
@@ -468,6 +549,10 @@ case "$sub" in
       exit 1
     fi
     if echo "$all_args" | grep -q -- "--dry-run"; then
+      if echo "$all_args" | grep -q '\.pkgs\.' && [ "$(candidate)" = dry-run-fails ]; then
+        echo "error: cannot substitute a build input of qutebrowser" >&2
+        exit 1
+      fi
       if echo "$all_args" | grep -q '\.pkgs\.'; then
         printf '%s %s\n' "$src" "$all_args" >> "$STATE_DIR/probed-packages"
         if [ "$src" = primary ] && [ -f "$STATE_DIR/primary-dry-run" ]; then
@@ -616,7 +701,8 @@ esac
 echo "fake nix: unhandled args: $sub $*" >&2
 exit 1
 "#,
-            state_dir = self.state_dir.display()
+            state_dir = self.state_dir.display(),
+            inspect_fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/nix-inspect"),
         );
         let nix_path = self.bin_dir.join("nix");
         fs::write(&nix_path, script).unwrap();

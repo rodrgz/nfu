@@ -2,6 +2,7 @@
 
 mod architecture;
 mod build;
+mod candidates;
 mod cli;
 mod discovery;
 mod errors;

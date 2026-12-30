@@ -66,9 +66,51 @@ impl FlakeInspectorPort for TestNix {
     }
 }
 
+/// Answers an inspection from a fake's scripted evaluations, one attribute at
+/// a time.
+fn inspect_by_eval(
+    nix: &dyn BuildProbePort,
+    target: &TargetConfig,
+    packages: &[PackageQuery],
+) -> Result<Vec<Inspection>, NixFailure> {
+    let cwd = Path::new("/unused");
+    let eval = |attr: &str, leaf: &str| {
+        nix.eval_raw(
+            cwd,
+            &format!("{}.{leaf}", target.pkg_installable(attr).unwrap()),
+        )
+    };
+    packages
+        .iter()
+        .map(|package| {
+            for attr in [&package.attr, &package.check_attr] {
+                match eval(attr, "drvPath") {
+                    Ok(_) => {}
+                    Err(error) if error.aborts_resolution() => return Err(error),
+                    Err(_) => return Ok(Inspection::Failed { attr: attr.clone() }),
+                }
+            }
+            let text = |leaf: &str| match eval(&package.attr, leaf) {
+                Err(error) if error.aborts_resolution() => Err(error),
+                result => Ok(result.unwrap_or_default()),
+            };
+            Ok(Inspection::Evaluated(Evaluated {
+                version: text("version")?,
+                nfu_input: text("passthru.nfuInput")?,
+                nfu_revision: text("passthru.nfuRevision")?,
+                nfu_nar_hash: text("passthru.nfuNarHash")?,
+            }))
+        })
+        .collect()
+}
+
 impl PackageDiscoveryPort for TestNix {
     fn discovery_fingerprint(&self) -> String {
         "test-discovery".into()
+    }
+
+    fn check_package_set(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
+        Ok(())
     }
 
     fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
@@ -103,6 +145,7 @@ impl PackageDiscoveryPort for TestNix {
         _: &TargetConfig,
         _: &PackagesConfig,
         _: &BTreeMap<String, String>,
+        _: &[String],
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
         match self.discovery_failure {
             Some(kind) => Err(failure(kind)),
@@ -115,6 +158,15 @@ impl PackageDiscoveryPort for TestNix {
 }
 
 impl BuildProbePort for TestNix {
+    fn inspect_packages(
+        &self,
+        _: &Path,
+        target: &TargetConfig,
+        packages: &[PackageQuery],
+    ) -> Result<Vec<Inspection>, NixFailure> {
+        inspect_by_eval(self, target, packages)
+    }
+
     fn eval_raw(&self, _: &Path, attr: &str) -> Result<String, NixFailure> {
         if let Some(result) = self
             .raw_responses
@@ -1262,9 +1314,13 @@ fn secondary_probe_and_combined_verification_require_base_drv_path() {
                 base_drv_key,
                 VecDeque::from([Ok(DRV.to_string()), Ok(DRV.to_string())]),
             ),
+            // Once for the probe and once for the combined check.
             (
                 base_ver_key,
-                VecDeque::from([Err(failure(NixFailureKind::EvalOrBuildFailure))]),
+                VecDeque::from([
+                    Err(failure(NixFailureKind::EvalOrBuildFailure)),
+                    Err(failure(NixFailureKind::EvalOrBuildFailure)),
+                ]),
             ),
         ])),
         ..Default::default()
@@ -1302,6 +1358,10 @@ attr = "nixosConfigurations.host"
         seen_include: RefCell<Vec<String>>,
     }
     impl PackageDiscoveryPort for SpyDiscoveryNix {
+        fn check_package_set(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
+            Ok(())
+        }
+
         fn discovery_fingerprint(&self) -> String {
             "test-discovery".into()
         }
@@ -1331,6 +1391,7 @@ attr = "nixosConfigurations.host"
             _: &TargetConfig,
             packages: &PackagesConfig,
             _: &BTreeMap<String, String>,
+            _: &[String],
         ) -> Result<Vec<ManagedPackage>, NixFailure> {
             *self.seen_include.borrow_mut() = packages.include.clone();
             Ok(packages
@@ -1998,6 +2059,10 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
     }
 
     impl PackageDiscoveryPort for AutoDiscoveryNix {
+        fn check_package_set(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
+            Ok(())
+        }
+
         fn discovery_fingerprint(&self) -> String {
             "test-discovery".into()
         }
@@ -2034,6 +2099,7 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
             _: &TargetConfig,
             config: &PackagesConfig,
             checks: &BTreeMap<String, String>,
+            _: &[String],
         ) -> Result<Vec<ManagedPackage>, NixFailure> {
             if let Some(kind) = self.recovery_failure {
                 return Err(failure(kind));
@@ -2055,6 +2121,15 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
     }
 
     impl BuildProbePort for AutoDiscoveryNix {
+        fn inspect_packages(
+            &self,
+            _: &Path,
+            target: &TargetConfig,
+            packages: &[PackageQuery],
+        ) -> Result<Vec<Inspection>, NixFailure> {
+            inspect_by_eval(self, target, packages)
+        }
+
         fn eval_raw(&self, _: &Path, attr: &str) -> Result<String, NixFailure> {
             if let Some(broken) = &self.broken_attr
                 && !self.override_active.get()

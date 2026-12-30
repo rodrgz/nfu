@@ -248,6 +248,8 @@ let
       attr,
       discoveredCheckAttr ? null,
       policyOverrides ? { },
+      # Set to false for a package that can't even be evaluated under tryEval.
+      evaluable ? true,
     }:
     let
       userPolicy = policyOverrides.${attr} or { };
@@ -263,7 +265,8 @@ let
       checkRes = builtins.tryEval (getAttrPath checkAttr pkgs);
       # A dry run evaluates both attributes, so both have to evaluate.
       evalOk =
-        baseRes.success
+        evaluable
+        && baseRes.success
         && baseRes.value != null
         && (safeDrvPath baseRes.value) != null
         && checkRes.success
@@ -295,6 +298,8 @@ let
       include ? [ ],
       policy ? { },
       discoveredChecks ? { },
+      # Packages with an error that tryEval can't catch.
+      unevaluable ? [ ],
     }:
     let
       sortedAttrs = builtins.attrNames (
@@ -312,6 +317,7 @@ let
         inherit pkgs attr;
         discoveredCheckAttr = discoveredChecks.${attr} or null;
         policyOverrides = policy;
+        evaluable = !(builtins.elem attr unevaluable);
       }
     ) sortedAttrs;
 

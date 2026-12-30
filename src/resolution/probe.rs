@@ -10,8 +10,8 @@ use crate::policy::{
 use crate::shared::failure::FailureKind;
 
 use super::{
-    BuildProbePort, CandidateEvalResult, EvalDiag, NixFailure, NixFailureKind, NixToolchainPort,
-    PackageDiscoveryPort,
+    BuildProbePort, CandidateEvalResult, EvalDiag, Evaluated, Inspection, NixFailure,
+    NixFailureKind, NixToolchainPort, PackageDiscoveryPort, PackageQuery,
 };
 
 pub(super) enum ProbeOutcome {
@@ -63,17 +63,9 @@ impl ProbeContext<'_> {
                     FailureKind::Failure,
                 ));
             }
-            Err(e) if e.stderr.contains("syntax error,") || e.stderr.contains("The option `") => {
-                return Err(EvalDiag::from_nix(
-                    &e,
-                    "network error evaluating package",
-                    "local module error during package evaluation",
-                    FailureKind::Failure,
-                ));
-            }
-            // Discovery already evaluated this package, so a failing primary
-            // dry-run says nothing about it and must not choose a fallback.
-            Err(e) if pkg.eval_ok && matches!(step, FallbackStep::Primary) => {
+            // The package evaluates, so a failing dry run says nothing about
+            // it and must not choose a fallback.
+            Err(e) => {
                 return Err(EvalDiag::from_nix(
                     &e,
                     "",
@@ -83,14 +75,6 @@ impl ProbeContext<'_> {
                     ),
                     FailureKind::Machine,
                 ));
-            }
-            Err(e) => {
-                return Ok(ProbeOutcome::Failed {
-                    reason: OverrideReason::EvalFailure,
-                    detail: format!("{source_label} failed evaluation"),
-                    cause: Some(e.summary.clone()),
-                    log: e.format_diagnostic(),
-                });
             }
         };
 
@@ -267,15 +251,59 @@ pub(crate) fn discover_packages(
         }
     } else {
         Ok(DiscoveredPackages {
-            packages: nix.resolve_explicit_packages(
-                wt_path,
-                target,
-                &policy.packages,
-                &BTreeMap::new(),
-            )?,
+            packages: resolve_explicit(nix, wt_path, target, &policy.packages, &BTreeMap::new())?,
             unresolved: Vec::new(),
         })
     }
+}
+
+/// Explicit discovery. A type error in one package fails the whole evaluation,
+/// so when the package set itself evaluates, halve the list to find the ones
+/// that fail and report them as not evaluating.
+fn resolve_explicit(
+    nix: &dyn PackageDiscoveryPort,
+    cwd: &Path,
+    target: &TargetConfig,
+    packages: &PackagesConfig,
+    checks: &BTreeMap<String, String>,
+) -> Result<Vec<ManagedPackage>, NixFailure> {
+    let resolve = |include: &[String], unevaluable: &[String]| {
+        let packages = PackagesConfig {
+            include: include.to_vec(),
+            ..packages.clone()
+        };
+        nix.resolve_explicit_packages(cwd, target, &packages, checks, unevaluable)
+    };
+    let error = match resolve(&packages.include, &[]) {
+        Err(error) if !error.aborts_resolution() => error,
+        result => return result,
+    };
+    if let Err(set_error) = nix.check_package_set(cwd, target) {
+        return Err(if set_error.aborts_resolution() {
+            set_error
+        } else {
+            error
+        });
+    }
+
+    let mut unevaluable = Vec::new();
+    // Each group is known to fail as a whole.
+    let mut failing = vec![packages.include.clone()];
+    while let Some(group) = failing.pop() {
+        if let [only] = group.as_slice() {
+            unevaluable.push(only.clone());
+            continue;
+        }
+        let (left, right) = group.split_at(group.len() / 2);
+        for half in [left, right] {
+            match resolve(half, &[]) {
+                Ok(_) => {}
+                Err(error) if error.aborts_resolution() => return Err(error),
+                Err(_) => failing.push(half.to_vec()),
+            }
+        }
+    }
+    resolve(&packages.include, &unevaluable)
 }
 
 pub(super) fn recover_discovery(
@@ -353,9 +381,8 @@ pub(super) fn recover_discovery(
         .into_iter()
         .filter_map(|(attr, check)| check.map(|check| (attr, check)))
         .collect();
-    let recovered = nix
-        .resolve_explicit_packages(cwd, target, &recovery_policy, &checks)
-        .map_err(|error| {
+    let recovered =
+        resolve_explicit(nix, cwd, target, &recovery_policy, &checks).map_err(|error| {
             let context = report.unresolved.first().map_or_else(
                 || format!("resolve locked packages for target '{}'", target.name),
                 |issue| issue.describe(&target.name),
@@ -568,23 +595,28 @@ pub(crate) fn validate_locked_packages(
         }
     }
 
+    let overridden: Vec<_> = packages
+        .iter()
+        .filter_map(|package| {
+            let entry = context.overrides.get(&package.attr)?;
+            Some((PackageQuery::of(package), &entry.source))
+        })
+        .collect();
+    let mut versions = verify_overrides(
+        nix,
+        context.cwd,
+        context.flake_lock,
+        context.target,
+        &overridden,
+    )?
+    .into_iter();
+
     for (index, package) in packages.iter_mut().enumerate() {
         let entry = context.overrides.get(&package.attr);
         let binary_only = entry.is_some() || !may_build_locally(context.policy, package);
         let label = format!("package '{}'", package.attr);
-        let base = context
-            .target
-            .pkg_installable(&package.attr)
-            .map_err(|error| {
-                NixFailure::validation("assemble locked package installable", error.to_string())
-            })?;
-        if let Some(entry) = entry {
-            verify_locked_override(nix, &context, &base, &entry.source, &label)?;
-            match nix.eval_raw(context.cwd, &format!("{base}.version")) {
-                Ok(version) => package.version = version,
-                Err(error) if error.aborts_resolution() => return Err(error),
-                Err(_) => package.version.clear(),
-            }
+        if entry.is_some() {
+            package.version = versions.next().unwrap_or_default();
         }
         let installables =
             package_probe_installables(context.target, package).map_err(|error| {
@@ -658,64 +690,115 @@ pub(super) fn provenance_marker(
     }
 }
 
-pub(super) fn verify_override_provenance(
+impl PackageQuery {
+    pub(super) fn of(package: &ManagedPackage) -> Self {
+        Self {
+            attr: package.attr.clone(),
+            check_attr: package.check_attr.clone(),
+        }
+    }
+}
+
+impl Evaluated {
+    pub(super) fn marker(&self, name: &str) -> &str {
+        match name {
+            "nfuInput" => &self.nfu_input,
+            "nfuRevision" => &self.nfu_revision,
+            _ => &self.nfu_nar_hash,
+        }
+    }
+}
+
+/// What Nix says about an attribute that did not evaluate, because `tryEval`
+/// keeps no message.
+pub(super) fn evaluation_error(
+    nix: &dyn BuildProbePort,
+    cwd: &Path,
+    target: &TargetConfig,
+    attr: &str,
+) -> Result<Option<NixFailure>, NixFailure> {
+    let installable = target
+        .pkg_installable(attr)
+        .map_err(|error| NixFailure::validation("assemble installable", error.to_string()))?;
+    match nix.eval_raw(cwd, &format!("{installable}.drvPath")) {
+        Ok(_) => Ok(None),
+        Err(error) if error.aborts_resolution() => Err(error),
+        Err(error) => Ok(Some(error)),
+    }
+}
+
+pub(super) fn overlay_missing(label: &str, expected: &str) -> String {
+    format!(
+        "cannot verify {label} at {expected}; check that the target applies nfu.lib.mkOverlay with the candidate lock and matching target"
+    )
+}
+
+/// Checks, with one evaluation, that every overridden package comes from the
+/// source its override names. Returns their versions, in order.
+pub(super) fn verify_overrides(
     nix: &dyn BuildProbePort,
     cwd: &Path,
     flake_lock: &FlakeLock,
-    installable: &str,
-    source: &OverrideSource,
-    label: &str,
-) -> Result<(), NixFailure> {
-    if let OverrideSource::Input { input } = source {
-        flake_lock.root_input_locked(input).map_err(|error| {
-            NixFailure::validation(
-                "resolve locked override input",
-                format!("{label} selects input '{input}': {error}. Run nfu update to prepare the lock pair"),
-            )
-        })?;
-        nix.eval_raw(cwd, &format!("{installable}.drvPath"))
-            .map_err(|error| {
-                error.with_context(&format!("cannot verify {label} from input '{input}'"))
+    target: &TargetConfig,
+    overrides: &[(PackageQuery, &OverrideSource)],
+) -> Result<Vec<String>, NixFailure> {
+    for (package, source) in overrides {
+        if let OverrideSource::Input { input } = source {
+            flake_lock.root_input_locked(input).map_err(|error| {
+                NixFailure::validation(
+                    "resolve locked override input",
+                    format!("package '{}' selects input '{input}': {error}. Run nfu update to prepare the lock pair", package.attr),
+                )
             })?;
+        }
     }
-    let marker = provenance_marker(source)?;
-    let cause = format!(
-        "cannot verify {label} at {}; check that the target applies nfu.lib.mkOverlay with the candidate lock and matching target",
-        marker.expected
-    );
-    let actual = nix
-        .eval_raw(cwd, &format!("{installable}.passthru.{}", marker.attr))
+    if overrides.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let queries: Vec<_> = overrides
+        .iter()
+        .map(|(package, _)| package.clone())
+        .collect();
+    let found = nix
+        .inspect_packages(cwd, target, &queries)
         .map_err(|error| {
             if error.aborts_resolution() {
-                error
-            } else {
-                error.with_context(&cause)
+                return error;
             }
+            let names: Vec<&str> = queries.iter().map(|query| query.attr.as_str()).collect();
+            error.with_context(&format!(
+                "cannot verify the override(s) of {}",
+                names.join(", ")
+            ))
         })?;
-    if actual.trim() != marker.expected {
-        return Err(NixFailure::validation(
-            "verify locked package provenance",
-            cause,
-        ));
-    }
-    Ok(())
-}
-
-fn verify_locked_override(
-    nix: &dyn NixToolchainPort,
-    context: &LockedPackages<'_>,
-    installable: &str,
-    source: &OverrideSource,
-    label: &str,
-) -> Result<(), NixFailure> {
-    verify_override_provenance(
-        nix,
-        context.cwd,
-        context.flake_lock,
-        installable,
-        source,
-        label,
-    )
+    found
+        .into_iter()
+        .zip(overrides)
+        .map(|(inspection, (package, source))| {
+            let label = format!("'{}'", package.attr);
+            let marker = provenance_marker(source)?;
+            let cause = overlay_missing(&label, marker.expected);
+            match inspection {
+                Inspection::Evaluated(found) if found.marker(marker.attr) == marker.expected => {
+                    Ok(found.version)
+                }
+                Inspection::Evaluated(_) => Err(NixFailure::validation(
+                    "verify locked package provenance",
+                    cause,
+                )),
+                Inspection::Failed { attr } => {
+                    Err(match evaluation_error(nix, cwd, target, &attr)? {
+                        Some(error) => error.with_context(&format!(
+                            "cannot verify {label} from {}",
+                            source.display_label()
+                        )),
+                        None => NixFailure::validation("verify locked package provenance", cause),
+                    })
+                }
+            }
+        })
+        .collect()
 }
 
 fn realize_locked_binary(

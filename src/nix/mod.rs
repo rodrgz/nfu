@@ -10,13 +10,14 @@ use serde_json::Value;
 use crate::lockfile::FlakeLock;
 use crate::policy::{DiscoveredPackages, ManagedPackage, PackagesConfig, TargetConfig, TargetType};
 use crate::resolution::{
-    BuildOutput, BuildProbePort, DryRunPlan, FlakeInspectorPort, NixFailure, NixFailureKind,
-    PackageDiscoveryPort,
+    BuildOutput, BuildProbePort, DryRunPlan, FlakeInspectorPort, Inspection, NixFailure,
+    NixFailureKind, PackageDiscoveryPort, PackageQuery,
 };
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
 
 mod discovery;
 mod dry_run;
+mod inspect;
 mod realize;
 mod releases;
 mod remote_cache;
@@ -322,6 +323,7 @@ impl PackageDiscoveryPort for NixCliAdapter {
         hash.update(b"\0");
         hash.update(discovery::DISCOVERY_NIX.as_bytes());
         hash.update(discovery::CHANNEL_PKGS_NIX.as_bytes());
+        hash.update(inspect::INSPECT_NIX.as_bytes());
         hash.finalize().to_hex().to_string()
     }
 
@@ -346,6 +348,10 @@ impl PackageDiscoveryPort for NixCliAdapter {
         } else {
             self.check_locked_inputs(cwd)
         }
+    }
+
+    fn check_package_set(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
+        inspect::check_package_set(cwd, target)
     }
 
     fn try_eval_module_spec(
@@ -403,8 +409,15 @@ impl PackageDiscoveryPort for NixCliAdapter {
         target: &TargetConfig,
         packages_cfg: &PackagesConfig,
         discovered_checks: &BTreeMap<String, String>,
+        unevaluable: &[String],
     ) -> Result<Vec<ManagedPackage>, NixFailure> {
-        discovery::resolve_explicit_packages(cwd, target, packages_cfg, discovered_checks)
+        discovery::resolve_explicit_packages(
+            cwd,
+            target,
+            packages_cfg,
+            discovered_checks,
+            unevaluable,
+        )
     }
 }
 
@@ -419,6 +432,15 @@ impl BuildProbePort for NixCliAdapter {
             NetworkCheckMode::AlsoWarnOnSuccess,
         )?;
         Ok(stdout.trim().to_string())
+    }
+
+    fn inspect_packages(
+        &self,
+        cwd: &Path,
+        target: &TargetConfig,
+        packages: &[PackageQuery],
+    ) -> Result<Vec<Inspection>, NixFailure> {
+        inspect::inspect_packages(cwd, target, packages)
     }
 
     fn dry_run_installables(

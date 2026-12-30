@@ -14,7 +14,7 @@ run_groups() {
   # Every case in run_case() belongs to one group.
   local groups=(
     "update_allows_ifd_by_default a_lock_from_another_version_is_replaced_by_the_printed_command build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
-    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation"
+    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
     "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
     # Slow: it waits for Nix to retry downloads.
@@ -2001,11 +2001,124 @@ PY
   echo "two_targets_share_pins_and_keep_their_own_validation ok"
 )
 
+# A package that does not evaluate falls back, whether tryEval can catch its
+# error (a throw, as for a broken package) or not (a type error).
+packages_that_do_not_evaluate_fall_back() (
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local root="$TMP_ROOT/unevaluable" unique channel typed picky
+  unique="$(date +%s%N)-$$"
+  for channel in primary stable; do
+    mkdir -p "$root/$channel"
+    if [ "$channel" = primary ]; then
+      # Called with an argument that it does not take.
+      typed='({ }: drv "typed") { unexpected = 1; }'
+      picky='drv "picky"'
+    else
+      typed='drv "typed"'
+      picky='throw "picky is broken here"'
+    fi
+    cat > "$root/$channel/default.nix" <<EOF
+{ localSystem ? { }, system ? (localSystem.system or "$SYSTEM"), config ? { }, overlays ? [ ] }:
+let
+  drv = pname: builtins.derivation {
+    name = "$unique-$channel-\${pname}";
+    inherit system;
+    builder = "/bin/sh";
+    args = [ "-c" "echo ok > \\\$out" ];
+  } // { version = "1.0-$channel"; };
+  base = self: {
+    path = ./.;
+    stdenv.hostPlatform.system = system;
+    inherit config;
+    good = drv "good";
+    typed = $typed;
+    picky = $picky;
+  };
+  self = builtins.foldl' (prev: overlay: prev // overlay self prev) (base self) overlays;
+in self
+EOF
+  done
+  # The primary 'picky' has to be built; the others are in the store.
+  nix build --no-link --file "$root/primary/default.nix" good
+  nix build --no-link --file "$root/stable/default.nix" typed
+
+  local dir="$root/repo"
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs = { url = "path:$root/primary"; flake = false; };
+  inputs.stable = { url = "path:$root/stable"; flake = false; };
+  inputs.nfu = { url = "path:$REPO_ROOT/lib"; flake = false; };
+
+  outputs = { nixpkgs, nfu, ... }@inputs:
+    let
+      pkgs = import nixpkgs {
+        overlays = [ ((import nfu).mkOverlay { inherit inputs; target = "desktop"; lockFile = ./nfu.lock; }) ];
+      };
+    in {
+      legacyPackages.$SYSTEM.desktop = pkgs;
+      packages.$SYSTEM.desktop = pkgs.good;
+    };
+}
+EOF
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+[inputs]
+primary = "nixpkgs"
+secondary = "stable"
+[targets.desktop]
+type = "flake-attr"
+attr = "packages.$SYSTEM.desktop"
+pkgs_attr = "legacyPackages.$SYSTEM.desktop"
+checks = false
+[fallback]
+order = ["primary", "secondary", "build"]
+[packages]
+include = ["good", "typed", "picky"]
+EOF
+  printf '{"targets":{},"version":1}\n' > "$dir/nfu.lock"
+  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  (cd "$dir" && nix flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: packages that do not evaluate"
+
+  (cd "$dir" && "$NFU_BIN" update --dry-run -v) > "$root/update.log" 2>&1 || {
+    cat "$root/update.log" >&2
+    return 1
+  }
+  (cd "$dir" && "$NFU_BIN" update --json) > "$root/update.json"
+  python3 - "$root/update.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    report = json.load(fh)["targets"]["desktop"]
+assert list(report["activeOverrides"]) == ["typed"], report
+assert report["activeOverrides"]["typed"]["reason"] == "eval-failure", report
+assert report["plannedLocalBuilds"] == ["picky"], report
+PY
+  # What Nix said about the throw reaches the user.
+  grep -q "picky is broken here" "$root/update.log" || {
+    cat "$root/update.log" >&2
+    return 1
+  }
+
+  (cd "$dir" && "$NFU_BIN" build) >"$root/build.log" 2>&1 || {
+    cat "$root/build.log" >&2
+    return 1
+  }
+  [ "$(cd "$dir" && "$NFU_BIN" status --json |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["lockPairStatus"])')" = "validated" ]
+
+  echo "packages_that_do_not_evaluate_fall_back ok"
+)
+
 run_case() {
   local name="$1"
   case "$name" in
     update_allows_ifd_by_default)
       update_allows_ifd_by_default
+      ;;
+    packages_that_do_not_evaluate_fall_back)
+      packages_that_do_not_evaluate_fall_back
       ;;
     two_targets_share_pins_and_keep_their_own_validation)
       two_targets_share_pins_and_keep_their_own_validation

@@ -1,0 +1,25 @@
+error:
+       … while evaluating list element at index 0
+
+       … while evaluating a branch condition
+         at «string»:10:9:
+            9|     { base, check }:
+           10|     if !evaluates base then
+             |         ^
+           11|       { failed = "base"; }
+
+       … in the argument of '!'
+         at «string»:10:9:
+            9|     { base, check }:
+           10|     if !evaluates base then
+             |         ^
+           11|       { failed = "base"; }
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: function 'anonymous lambda' called with unexpected argument 'unexpected'
+       at /fixture/flake.nix:6:33:
+            5|       broken = prev.hello.overrideAttrs (old: { meta = old.meta // { broken = true; }; });
+            6|       typed = prev.callPackage ({ stdenv }: stdenv) { unexpected = 1; };
+             |                                 ^
+            7|       marked = prev.hello // { passthru = (prev.hello.passthru or { }) // { nfuInput = "nixpkgs-stable"; }; };

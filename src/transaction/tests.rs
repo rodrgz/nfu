@@ -13,6 +13,7 @@ use crate::resolution::{
     BuildOutput, BuildProbePort, DryRunPlan, EvalDiag, FlakeInspectorPort, NixFailure,
     NixFailureKind, NixToolchainPort, PackageDiscoveryPort, ReleaseArchivePort,
 };
+use crate::resolution::{Evaluated, Inspection, PackageQuery};
 use crate::shared::fs_atomic::FsError;
 
 use super::build::build_history_record;
@@ -513,6 +514,10 @@ impl PackageDiscoveryPort for MockNix<'_> {
         Ok(())
     }
 
+    fn check_package_set(&self, _: &Path, _: &TargetConfig) -> NixResult<()> {
+        Ok(())
+    }
+
     fn try_eval_module_spec(
         &self,
         _: &Path,
@@ -537,6 +542,7 @@ impl PackageDiscoveryPort for MockNix<'_> {
         _: &TargetConfig,
         config: &PackagesConfig,
         _: &BTreeMap<String, String>,
+        _: &[String],
     ) -> NixResult<Vec<ManagedPackage>> {
         self.discovery_calls.set(self.discovery_calls.get() + 1);
         if config.include.is_empty() {
@@ -554,6 +560,21 @@ impl PackageDiscoveryPort for MockNix<'_> {
 }
 
 impl BuildProbePort for MockNix<'_> {
+    fn inspect_packages(
+        &self,
+        _: &Path,
+        _: &TargetConfig,
+        packages: &[PackageQuery],
+    ) -> NixResult<Vec<Inspection>> {
+        let found = Inspection::Evaluated(Evaluated {
+            version: "1".into(),
+            nfu_input: "nixpkgs-stable".into(),
+            nfu_revision: "base".into(),
+            nfu_nar_hash: "sha256-tarball=".into(),
+        });
+        Ok(vec![found; packages.len()])
+    }
+
     fn eval_raw(&self, _: &Path, attr: &str) -> NixResult<String> {
         if attr.ends_with(".passthru.nfuRevision") {
             return Ok("base".into());
