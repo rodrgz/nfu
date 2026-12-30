@@ -131,36 +131,20 @@ let
         reject "override '${name}' with source 'input' must specify non-empty 'input'"
       else
         checked
-    else if entry.source == "release" then
+    else if entry.source == "release" || entry.source == "last-known-good" then
       let
         checked = validateCommonFields name (assertAllowedKeys path allowedPinnedOverrideFields entry);
         checkedLocked =
-          if builtins.hasAttr "locked" checked && builtins.isAttrs checked.locked then
+          if builtins.isAttrs (checked.locked or null) then
             assertAllowedKeys "${path}.locked" allowedLockedFields checked.locked
           else
             checked.locked or null;
         sanitized = sanitizeLocked name checkedLocked;
       in
-      if !(isNonEmptyString (sanitized.rev or null)) then
+      if entry.source == "release" && !(isNonEmptyString (sanitized.rev or null)) then
         reject "release override '${name}' requires a locked rev"
       else
-        checked
-        // {
-          locked = sanitized;
-        }
-    else if entry.source == "last-known-good" then
-      let
-        checked = validateCommonFields name (assertAllowedKeys path allowedPinnedOverrideFields entry);
-        checkedLocked =
-          if builtins.hasAttr "locked" checked && builtins.isAttrs checked.locked then
-            assertAllowedKeys "${path}.locked" allowedLockedFields checked.locked
-          else
-            checked.locked or null;
-      in
-      checked
-      // {
-        locked = sanitizeLocked name checkedLocked;
-      }
+        checked // { locked = sanitized; }
     else
       reject "override '${name}' has unsupported source '${entry.source}' (expected 'input', 'release' or 'last-known-good')";
 

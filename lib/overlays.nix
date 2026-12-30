@@ -77,60 +77,14 @@ let
         # Shared by every fallback source, so that it is computed once.
         channelConfig = userConfig prev;
 
-        # Collect distinct input names referenced by "input" overrides.
-        inputNames = builtins.attrNames (
-          builtins.listToAttrs (
-            builtins.concatLists (
-              map (
-                attr:
-                let
-                  entry = activeOverrides.${attr};
-                in
-                if entry.source == "input" then
-                  [
-                    {
-                      name = entry.input;
-                      value = true;
-                    }
-                  ]
-                else
-                  [ ]
-              ) (builtins.attrNames activeOverrides)
-            )
-          )
-        );
-
-        inputPkgsByName = builtins.listToAttrs (
-          map (inputName: {
-            name = inputName;
-            value =
-              if !(builtins.hasAttr inputName inputs) then
-                throw "nfu: flake input '${inputName}' referenced by nfu.lock was not passed to nfu.lib.mkOverlay"
-              else
-                mkChannelPkgs inputs.${inputName} system channelConfig;
-          }) inputNames
-        );
-
-        # Memoize historical nixpkgs imports by narHash so multiple overrides
-        # pinned to the same revision share a single package set evaluation.
+        # Attribute values are lazy and evaluated once: an input that no override
+        # uses is never imported, and overrides that share one share its package set.
+        inputPkgsByName = builtins.mapAttrs (_: input: mkChannelPkgs input system channelConfig) inputs;
         pinnedByHash = builtins.listToAttrs (
-          builtins.concatLists (
-            map (
-              attr:
-              let
-                entry = activeOverrides.${attr};
-              in
-              if entry.source != "input" then
-                [
-                  {
-                    name = entry.locked.narHash;
-                    value = mkChannelPkgs (fetchTree entry.locked) system channelConfig;
-                  }
-                ]
-              else
-                [ ]
-            ) (builtins.attrNames activeOverrides)
-          )
+          map (entry: {
+            name = entry.locked.narHash;
+            value = mkChannelPkgs (fetchTree entry.locked) system channelConfig;
+          }) (builtins.filter (entry: entry ? locked) (builtins.attrValues activeOverrides))
         );
         resolve =
           attr:
@@ -139,6 +93,7 @@ let
             source =
               if entry.source == "input" then
                 inputPkgsByName.${entry.input}
+                  or (throw "nfu: flake input '${entry.input}' referenced by nfu.lock was not passed to nfu.lib.mkOverlay")
               else
                 pinnedByHash.${entry.locked.narHash};
             parts = splitPath attr;
@@ -168,14 +123,7 @@ let
                     // {
                       nfuNarHash = entry.locked.narHash;
                     }
-                    // (
-                      if entry.locked ? rev then
-                        {
-                          nfuRevision = entry.locked.rev;
-                        }
-                      else
-                        { }
-                    );
+                    // (if entry.locked ? rev then { nfuRevision = entry.locked.rev; } else { });
                 };
           };
       in
