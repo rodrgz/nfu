@@ -8,6 +8,7 @@ use crate::lockfile::{
 use crate::policy::{
     DiscoveredPackages, EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig,
 };
+use crate::shared::failure::FailureKind;
 use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::check_interrupted;
 
@@ -16,9 +17,7 @@ use super::probe::{
     recover_discovery, resolve_effective_policy, verify_override_provenance,
     verify_primary_input_locked,
 };
-use super::{
-    DryRunPlan, EvalDiag, EvalFailureKind, NixFailure, NixResolutionPort, ReleaseArchivePort,
-};
+use super::{DryRunPlan, EvalDiag, NixFailure, NixResolutionPort, ReleaseArchivePort};
 
 pub(crate) struct CandidateEvalResult {
     pub(crate) policy: EffectivePolicy,
@@ -135,7 +134,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
     };
 
     for pkg in &packages {
-        check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Interrupted))?;
+        check_interrupted().map_err(|e| EvalDiag::from_error(e, FailureKind::Interrupted))?;
         resolver.resolve_package(pkg, &mut selections)?;
     }
 
@@ -171,7 +170,7 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
     cached_planned_local_builds: &[String],
 ) -> Result<TargetedReprobeResult, EvalDiag> {
     verify_primary_input_locked(context.target, policy, context.candidate_flake_lock)
-        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
+        .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
 
     let mut worktree_lock = context.worktree_lock.clone();
     let mut packages = cached_packages.to_vec();
@@ -224,7 +223,7 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
         if !probe_targets.contains(pkg.attr.as_str()) {
             continue;
         }
-        check_interrupted().map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Interrupted))?;
+        check_interrupted().map_err(|e| EvalDiag::from_error(e, FailureKind::Interrupted))?;
         resolver.resolve_package(pkg, &mut selections)?;
     }
 
@@ -291,7 +290,7 @@ fn prepare_candidate_policy(
                 &e,
                 "inconclusive network error during evaluation",
                 "local module or flake evaluation error",
-                EvalFailureKind::LocalModule,
+                FailureKind::Failure,
             )
         })?;
 
@@ -306,12 +305,12 @@ fn prepare_candidate_policy(
             &e,
             "network error reading policy",
             "local module error reading programs.nfu policy",
-            EvalFailureKind::LocalModule,
+            FailureKind::Failure,
         )
     })?;
 
     verify_primary_input_locked(context.target, &policy, context.candidate_flake_lock)
-        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
+        .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
 
     Ok(policy)
 }
@@ -354,7 +353,7 @@ fn discover_with_baseline_fallback(
                     "package discovery failed for target '{}'",
                     context.target.name
                 ),
-                EvalFailureKind::LocalModule,
+                FailureKind::Failure,
             )
         })?;
     let Some(first_issue) = candidate.unresolved.first() else {
@@ -421,7 +420,7 @@ fn discover_with_baseline_fallback(
             &error,
             "network error recovering package discovery",
             "package discovery is incomplete",
-            EvalFailureKind::LocalModule,
+            FailureKind::Failure,
         )
     })?;
     Ok(candidate.packages)
@@ -439,7 +438,7 @@ fn run_batch_primary_dry_run(
     for pkg in packages {
         if pkg.eval_ok {
             let insts = package_probe_installables(context.target, pkg)
-                .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
+                .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
             batch_installables.extend(insts);
         }
     }
@@ -457,7 +456,7 @@ fn run_batch_primary_dry_run(
                     &e,
                     "network error querying binary cache",
                     "dry-run failed on primary channel",
-                    EvalFailureKind::Other,
+                    FailureKind::Failure,
                 ));
             }
             Err(e) => {
@@ -469,7 +468,7 @@ fn run_batch_primary_dry_run(
                             &preflight_err,
                             "inconclusive network error during evaluation",
                             "local module or flake evaluation error",
-                            EvalFailureKind::LocalModule,
+                            FailureKind::Failure,
                         )
                     })?;
                 if context.verbose {
@@ -582,7 +581,7 @@ impl PackageResolver<'_> {
         let policy = self.policy;
         let batch = self.batch;
         let installables = package_probe_installables(context.target, pkg)
-            .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
+            .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
 
         let primary_needs_probe = !pkg.eval_ok
             || batch.probe_all
@@ -740,7 +739,7 @@ impl PackageResolver<'_> {
         Err(EvalDiag {
             headline: format!("package '{}' failed ({})", pkg.attr, details.join("; ")),
             log: failure_log,
-            kind: EvalFailureKind::Other,
+            kind: FailureKind::NoAcceptableSource,
         })
     }
 
@@ -759,7 +758,7 @@ impl PackageResolver<'_> {
                 .probe_package_candidate(installables, pkg, label, step, None);
         };
         let marker = provenance_marker(&entry.source)
-            .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::LocalModule))?;
+            .map_err(|err| EvalDiag::from_error(err, FailureKind::Failure))?;
         let base = package_installable(self.context.target, &pkg.attr)?;
         let cache_key = format!("{}:{}", marker.attr, marker.expected);
         let result = cache.evaluated.entry(cache_key.clone()).or_insert_with(|| {
@@ -785,7 +784,7 @@ impl PackageResolver<'_> {
                                     pkg.attr
                                 ),
                                 "",
-                                EvalFailureKind::Other,
+                                FailureKind::Failure,
                             ));
                         }
                         Err(e) => {
@@ -865,7 +864,7 @@ fn verify_combined_lock_and_versions(
                     entry.source.display_label()
                 ),
                 "override verification failed",
-                EvalFailureKind::LocalModule,
+                FailureKind::Failure,
             )
         })?;
         match context
@@ -878,7 +877,7 @@ fn verify_combined_lock_and_versions(
                     &e,
                     "reading package version",
                     "",
-                    EvalFailureKind::Other,
+                    FailureKind::Failure,
                 ));
             }
             Err(_) => pkg.version.clear(),
@@ -906,7 +905,7 @@ fn refresh_recovered_primary_versions(
                         &e,
                         "reading package version",
                         "",
-                        EvalFailureKind::Other,
+                        FailureKind::Failure,
                     ));
                 }
                 Err(_) => pkg.version.clear(),
@@ -941,7 +940,7 @@ impl PackageSelections {
 fn package_installable(target: &TargetConfig, attr: &str) -> Result<String, EvalDiag> {
     target
         .pkg_installable(attr)
-        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))
+        .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))
 }
 
 fn overlay_failure(attr: &str, rev: &str, error: Option<&NixFailure>) -> EvalDiag {
@@ -953,9 +952,9 @@ fn overlay_failure(attr: &str, rev: &str, error: Option<&NixFailure>) -> EvalDia
             e,
             "network error verifying overlay",
             &message,
-            EvalFailureKind::LocalModule,
+            FailureKind::Failure,
         ),
-        None => EvalDiag::from_error(message, EvalFailureKind::LocalModule),
+        None => EvalDiag::from_error(message, FailureKind::Failure),
     }
 }
 
@@ -995,7 +994,10 @@ fn candidate_for_step(
             let Some(record) = context
                 .history
                 .last_working_primary(&context.target.name, &policy.inputs.primary, &pkg.attr)
-                .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?
+                .map_err(|e| {
+                    let kind = e.kind();
+                    EvalDiag::from_error(e, kind)
+                })?
             else {
                 if context.verbose {
                     let diagnostic = context.history.primary_history_diagnostic(

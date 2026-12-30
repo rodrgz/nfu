@@ -27,7 +27,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let baseline_flake_raw =
             repo.show_file_at(&baseline.rev, "flake.lock")?
                 .ok_or_else(|| {
-                    TransactionError::Failure(format!("flake.lock not found at {}", baseline.rev))
+                    TransactionError::failure(format!("flake.lock not found at {}", baseline.rev))
                 })?;
         let baseline_nfu_raw = match repo.show_file_at(&baseline.rev, &config.lock_file)? {
             Some(content) => content,
@@ -39,7 +39,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             RollbackMode::Input(input_name) => {
                 let cur_lock = self.load_flake_lock(&repo.root().join("flake.lock"))?;
                 let base_lock = FlakeLock::from_str(&baseline_flake_raw).map_err(|e| {
-                    TransactionError::Failure(format!("{}:flake.lock: {e}", baseline.rev))
+                    TransactionError::failure(format!("{}:flake.lock: {e}", baseline.rev))
                 })?;
                 let restored = cur_lock.restore_input_from(&base_lock, input_name)?;
                 let restored_str = restored.to_pretty_string()?;
@@ -138,14 +138,14 @@ fn latest_update_baseline(
         RollbackMode::Input(_) => vec!["flake.lock"],
     };
     let last_commit = repo.last_commit_touching(&lookup_paths)?.ok_or_else(|| {
-        TransactionError::Failure(format!(
+        TransactionError::failure(format!(
             "no commit modifying {} found in Git history to roll back",
             lookup_paths.join(" or ")
         ))
     })?;
     let parent_rev = format!("{last_commit}^");
     if !repo.rev_exists(&parent_rev)? {
-        return Err(TransactionError::Failure(format!(
+        return Err(TransactionError::failure(format!(
             "cannot find parent commit {} for rollback",
             short_sha(&last_commit)
         )));

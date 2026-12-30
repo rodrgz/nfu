@@ -29,8 +29,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let base_head = repo.snapshot_head(&snapshot);
         let locks = CheckoutLocks::read_snapshot(repo, &snapshot, &config.lock_file)?;
         if opts.locked && locks.flake.is_none() {
-            return Err(TransactionError::Failure(
-                "flake.lock is missing; run nfu update to prepare the initial lock pair".into(),
+            return Err(TransactionError::failure(
+                "flake.lock is missing; run nfu update to prepare the initial lock pair",
             ));
         }
         repo.verify_snapshot(&snapshot, &config.lock_file)?;

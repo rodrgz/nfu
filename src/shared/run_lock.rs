@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use super::failure::FailureKind;
 use super::fs_atomic::FsError;
 
 #[derive(Debug, Error)]
@@ -11,6 +12,15 @@ pub(crate) enum RunLockError {
     Fs(#[from] FsError),
     #[error("another nfu instance is already running (lock held on '{path}')")]
     AlreadyHeld { path: PathBuf },
+}
+
+impl RunLockError {
+    pub(crate) fn kind(&self) -> FailureKind {
+        match self {
+            Self::Fs(error) => error.kind(),
+            Self::AlreadyHeld { .. } => FailureKind::Failure,
+        }
+    }
 }
 
 /// Holds the exclusive lock for one nfu run.

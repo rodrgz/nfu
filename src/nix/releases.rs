@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::lockfile::{FlakeLock, LockedSource};
-use crate::resolution::{EvalDiag, EvalFailureKind, ReleaseArchivePort};
+use crate::resolution::{EvalDiag, ReleaseArchivePort};
+use crate::shared::failure::FailureKind;
 use crate::shared::fs_atomic::atomic_write_file;
 
 use super::{NetworkCheckMode, check_command_output, format_command, run_process};
@@ -24,7 +25,7 @@ const CACHE_FILE: &str = "release-cache.json";
 fn inconclusive(reason: impl std::fmt::Display) -> EvalDiag {
     EvalDiag::from_error(
         format!("inconclusive release archive lookup: {reason}"),
-        EvalFailureKind::Network,
+        FailureKind::Network,
     )
 }
 
@@ -170,7 +171,7 @@ fn fetch(worktree: &Path, url: &str) -> Result<String, EvalDiag> {
                 &err,
                 "inconclusive archive query",
                 "inconclusive archive query",
-                EvalFailureKind::Network,
+                FailureKind::Network,
             )
         })?;
     Ok(output.0)
@@ -287,7 +288,7 @@ fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSourc
     else {
         return Err(EvalDiag::from_error(
             "primary locked source missing owner or repo",
-            EvalFailureKind::LocalModule,
+            FailureKind::Failure,
         ));
     };
     let uri = format!("github:{owner}/{repo}/{rev}");
@@ -308,23 +309,23 @@ fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSourc
                 &err,
                 "inconclusive publication fetch",
                 "cannot pin publication",
-                EvalFailureKind::Other,
+                FailureKind::Failure,
             )
         })?;
     let metadata: serde_json::Value =
-        serde_json::from_str(&json).map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
+        serde_json::from_str(&json).map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
     let locked_value = metadata.get("locked").ok_or_else(|| {
         EvalDiag::from_error(
             "Nix flake metadata response missing 'locked' section",
-            EvalFailureKind::Other,
+            FailureKind::Failure,
         )
     })?;
     let source = LockedSource::from_json(locked_value)
-        .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::Other))?;
+        .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
     if !source.is_official_nixpkgs() || source.rev() != Some(rev) {
         return Err(EvalDiag::from_error(
             "Nix returned a different source than requested",
-            EvalFailureKind::Other,
+            FailureKind::Failure,
         ));
     }
     Ok(source)
@@ -593,7 +594,7 @@ impl Releases {
         }
         let primary = lock
             .root_input_locked(input)
-            .map_err(|e| EvalDiag::from_error(e, EvalFailureKind::LocalModule))?;
+            .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
         let source = match pin_fn(&primary, &sha) {
             Ok(source) => source,
             Err(err) => {
@@ -748,7 +749,7 @@ mod tests {
             Ok("<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>more</NextContinuationToken></ListBucketResult>".into())
         }).unwrap_err();
         assert_eq!(count, MAX_PAGES);
-        assert_eq!(error.kind, EvalFailureKind::Network);
+        assert_eq!(error.kind, FailureKind::Network);
         assert!(publications("nixpkgs/", |_| Ok("<error/>".into())).is_err());
         let mut index = Index {
             entries: vec![

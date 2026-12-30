@@ -9,6 +9,7 @@ use crate::policy::{ManagedPackage, RepoConfig, TargetConfig};
 use crate::resolution::{
     LockedPackages, resolve_effective_policy, validate_locked_packages, verify_primary_input_locked,
 };
+use crate::shared::failure::io_failure_kind;
 use crate::shared::signal::check_interrupted;
 use crate::shared::time::now_utc_iso8601;
 
@@ -86,7 +87,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .tempdir()
             .map_err(|error| {
                 let message = format!("failed to create temporary Nix output roots: {error}");
-                self.record_failure("build", name, &message, &message)
+                self.record_failure("build", name, io_failure_kind(&error), &message, &message)
             })?;
         self.report_progress(format!("Validating locked packages for '{name}'"));
         let packages = validate_locked_packages(
@@ -136,7 +137,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         .map_err(invalid_pair)?;
         let prepared = self.history.prepare_append().map_err(|error| {
             let message = format!("failed to prepare history append: {error}");
-            self.record_failure("build", name, &message, &message)
+            self.record_failure("build", name, error.kind(), &message, &message)
         })?;
         let out_links = if let Some(requested) = out_link {
             repo.verify_snapshot(&snapshot, lock_file)?;
@@ -160,14 +161,14 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             return Err(if out_links.is_empty() {
                 error
             } else {
-                TransactionError::Failure(with_published_links(error.to_string(), &out_links))
+                error.reworded(with_published_links(error.message(), &out_links))
             });
         }
         self.history
             .commit_append(prepared, &receipt)
             .map_err(|error| {
                 let message = approval_failure_message(&error, &out_links);
-                self.record_failure("build", name, &message, &message)
+                self.record_failure("build", name, error.kind(), &message, &message)
             })?;
         self.diagnostics.clear();
 
@@ -194,14 +195,17 @@ fn build_config_error(error: TransactionError) -> TransactionError {
     }
 }
 
-fn invalid_pair(error: impl std::fmt::Display) -> TransactionError {
-    TransactionError::Failure(format!(
-        "{error}. Run `nfu update` to prepare the lock pair."
-    ))
+fn invalid_pair(error: impl Into<TransactionError>) -> TransactionError {
+    let error = error.into();
+    error.reworded(with_update_hint(&error.message()))
 }
 
 fn missing_lock(path: &Path) -> TransactionError {
-    invalid_pair(format_args!("{} is missing", path.display()))
+    TransactionError::failure(with_update_hint(&format!("{} is missing", path.display())))
+}
+
+fn with_update_hint(message: &str) -> String {
+    format!("{message}. Run `nfu update` to prepare the lock pair.")
 }
 
 fn with_published_links(message: String, links: &[String]) -> String {

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use crate::lockfile::LockedSource;
+use crate::shared::failure::FailureKind;
 use crate::shared::fs_atomic::FsError;
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +36,25 @@ pub(crate) enum HistoryCommitError {
 
     #[error(transparent)]
     Sync(FsError),
+}
+
+impl HistoryError {
+    pub(crate) fn kind(&self) -> FailureKind {
+        match self {
+            Self::Fs(error) => error.kind(),
+            Self::Json(_) | Self::Invalid(_) => FailureKind::Failure,
+        }
+    }
+}
+
+impl HistoryCommitError {
+    pub(crate) fn kind(&self) -> FailureKind {
+        match self {
+            Self::Serialize(_) => FailureKind::Failure,
+            Self::Write { write_error, .. } => write_error.kind(),
+            Self::Sync(error) => error.kind(),
+        }
+    }
 }
 
 fn rollback_suffix(err: Option<&FsError>) -> String {

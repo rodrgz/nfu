@@ -2,7 +2,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::resolution::{BuildOutput, NixFailure};
+use crate::resolution::{BuildOutput, NixFailure, NixFailureKind};
+use crate::shared::failure::{FailureKind, io_failure_kind};
 
 use super::{NetworkCheckMode, check_command_output, format_command, run_process};
 
@@ -200,10 +201,14 @@ fn path_arg(path: &Path) -> Result<&str, NixFailure> {
 }
 
 fn link_error(action: &'static str, path: &Path, error: &io::Error) -> NixFailure {
-    NixFailure::validation(
+    let mut failure = NixFailure::validation(
         action,
         format!("failed to {action} '{}': {error}", path.display()),
-    )
+    );
+    if io_failure_kind(error) == FailureKind::Machine {
+        failure.kind = NixFailureKind::Infrastructure;
+    }
+    failure
 }
 
 fn target_invocation(

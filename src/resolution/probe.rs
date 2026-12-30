@@ -7,9 +7,11 @@ use crate::policy::{
     PackagesConfig, PolicyError, RepoConfig, TargetConfig, TargetType,
 };
 
+use crate::shared::failure::FailureKind;
+
 use super::{
-    BuildProbePort, CandidateEvalResult, EvalDiag, EvalFailureKind, NixFailure, NixFailureKind,
-    NixToolchainPort, PackageDiscoveryPort,
+    BuildProbePort, CandidateEvalResult, EvalDiag, NixFailure, NixFailureKind, NixToolchainPort,
+    PackageDiscoveryPort,
 };
 
 pub(super) enum ProbeOutcome {
@@ -55,7 +57,7 @@ impl ProbeContext<'_> {
                         pkg.attr
                     ),
                     "",
-                    EvalFailureKind::Other,
+                    FailureKind::Failure,
                 ));
             }
             Err(e) if e.stderr.contains("syntax error,") || e.stderr.contains("The option `") => {
@@ -63,7 +65,7 @@ impl ProbeContext<'_> {
                     &e,
                     "network error evaluating package",
                     "local module error during package evaluation",
-                    EvalFailureKind::LocalModule,
+                    FailureKind::Failure,
                 ));
             }
             // Discovery already evaluated this package, so a failing primary
@@ -76,7 +78,7 @@ impl ProbeContext<'_> {
                         "'{}' evaluates on {source_label}, but its dry-run failed",
                         pkg.attr
                     ),
-                    EvalFailureKind::Other,
+                    FailureKind::Machine,
                 ));
             }
             Err(e) => {
@@ -165,7 +167,7 @@ impl ProbeContext<'_> {
                         &e,
                         &format!("network error checking remote cache for '{}'", pkg.attr),
                         "inconclusive remote cache query",
-                        EvalFailureKind::Other,
+                        FailureKind::Failure,
                     ));
                 }
             }
@@ -415,12 +417,12 @@ pub(crate) fn verify_combined_binaries(
             &error,
             "network error checking the packages with the overrides applied",
             "could not check the packages with the overrides applied",
-            EvalFailureKind::Other,
+            FailureKind::Failure,
         )
     };
     let installables = |package: &ManagedPackage| {
         package_probe_installables(target, package)
-            .map_err(|error| EvalDiag::from_error(error, EvalFailureKind::LocalModule))
+            .map_err(|error| EvalDiag::from_error(error, FailureKind::Failure))
     };
     let local_builds = |installables: &[String]| {
         let plan = nix
@@ -465,7 +467,7 @@ pub(crate) fn verify_combined_binaries(
             for attr in overrides.keys() {
                 let installable = target
                     .pkg_installable(attr)
-                    .map_err(|error| EvalDiag::from_error(error, EvalFailureKind::LocalModule))?;
+                    .map_err(|error| EvalDiag::from_error(error, FailureKind::Failure))?;
                 let dependency = [drv_path(&installable)?];
                 if !nix
                     .affected_package_drvs(&dependents, &dependency)
@@ -505,7 +507,7 @@ pub(crate) fn verify_combined_binaries(
         return Err(EvalDiag {
             log: format!("{headline}\n{log}"),
             headline,
-            kind: EvalFailureKind::Other,
+            kind: FailureKind::NoAcceptableSource,
         });
     }
     Ok(())
@@ -584,7 +586,16 @@ pub(crate) fn validate_locked_packages(
 
         let root_link = context.temporary_roots.join(format!("package-{index}"));
         if binary_only {
-            realize_locked_binary(nix, &context, index, &installables, entry, &label)?;
+            // Discovery says whether the primary package evaluates at all.
+            let evaluates_on_primary = entry.is_none() && package.eval_ok;
+            realize_locked_binary(nix, &context, index, &installables, entry, &label).map_err(
+                |mut error| {
+                    if evaluates_on_primary && error.kind == NixFailureKind::EvalOrBuildFailure {
+                        error.kind = NixFailureKind::PrimaryDryRun;
+                    }
+                    error
+                },
+            )?;
         } else if context.policy.packages.include.contains(&package.attr)
             || package.check_attr != package.attr
             || unresolved
@@ -724,6 +735,7 @@ fn realize_locked_binary(
             drv_short_names(&builds, 4)
         );
         let mut error = NixFailure::validation("nix build --dry-run", reason);
+        error.kind = NixFailureKind::MissingBinary;
         error.stderr = plan.raw_stderr;
         return Err(error);
     }

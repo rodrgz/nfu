@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use super::failure::FailureKind;
 use super::signal;
 
 const POLL_MS: u16 = 25;
@@ -69,6 +70,18 @@ pub(crate) enum ProcessError {
         timeout: Duration,
         streams: &'static str,
     },
+}
+
+impl ProcessError {
+    pub(crate) const fn kind(&self) -> FailureKind {
+        match self {
+            Self::Spawn { .. }
+            | Self::Io { .. }
+            | Self::ReaderPanicked { .. }
+            | Self::OutputDrainTimeout { .. } => FailureKind::Machine,
+            Self::Interrupted { .. } => FailureKind::Interrupted,
+        }
+    }
 }
 
 fn io_err(program: &str, source: io::Error) -> ProcessError {

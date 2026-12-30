@@ -9,6 +9,7 @@ use crate::lockfile::{
     FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideReason, OverrideSource,
 };
 use crate::policy::{EffectivePolicy, RepoConfig};
+use crate::shared::failure::FailureKind;
 use crate::shared::observer::{RunEvent, RunObserverPort};
 
 use super::*;
@@ -531,6 +532,7 @@ fn combined_check_runs_only_with_overrides_and_lists_them_when_the_cause_is_unkn
         };
         let diag =
             verify_combined_binaries(&nix, Path::new("/worktree"), target, &eval).unwrap_err();
+        assert_eq!(diag.kind, FailureKind::NoAcceptableSource);
         assert!(
             diag.headline.starts_with(
                 "package 'p' would need a local build with at least one of the overrides of 'q' (nixpkgs-stable), 'r' (nixpkgs-stable) applied"
@@ -659,18 +661,15 @@ fn disabled_fallback_is_skipped() {
 
 #[test]
 fn network_inconclusive_aborts_without_fallback() {
-    aborts_without_fallback(
-        NixFailureKind::NetworkInconclusive,
-        EvalFailureKind::Network,
-    );
+    aborts_without_fallback(NixFailureKind::NetworkInconclusive, FailureKind::Network);
 }
 
 #[test]
 fn interrupted_aborts_without_triggering_fallback() {
-    aborts_without_fallback(NixFailureKind::Interrupted, EvalFailureKind::Interrupted);
+    aborts_without_fallback(NixFailureKind::Interrupted, FailureKind::Interrupted);
 }
 
-fn aborts_without_fallback(failure_kind: NixFailureKind, expected_kind: EvalFailureKind) {
+fn aborts_without_fallback(failure_kind: NixFailureKind, expected_kind: FailureKind) {
     let nix = TestNix {
         dry_runs: RefCell::new(VecDeque::from([cache_miss(), Err(failure(failure_kind))])),
         ..Default::default()
@@ -741,6 +740,7 @@ fn allow_local_build_applies_only_to_primary_not_fallbacks() {
     )
     .err()
     .expect("fallbacks must require binary cache even when allow_local_build = true");
+    assert_eq!(err.kind, FailureKind::NoAcceptableSource);
     assert!(
         err.headline.contains("requires local build"),
         "{}",
@@ -798,6 +798,7 @@ fn failed_primary_dry_run_of_an_evaluated_package_aborts_without_fallback() {
     let diag = evaluate(&nix, &history, &mut writes)
         .err()
         .expect("a package that evaluates must not fall back");
+    assert_eq!(diag.kind, FailureKind::Machine);
     assert!(diag.headline.contains("qutebrowser"), "{}", diag.headline);
     assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
     assert_eq!(history.lookups.get(), 0);
@@ -843,7 +844,7 @@ fn batch_eval_failure_aborts_without_fallback_on_global_preflight_error() {
     let mut writes = Vec::new();
     let history = TestHistory::default();
     let result = evaluate(&nix, &history, &mut writes);
-    assert!(matches!(result, Err(ref diag) if diag.kind == EvalFailureKind::LocalModule));
+    assert!(matches!(result, Err(ref diag) if diag.kind == FailureKind::Failure));
     assert!(writes.iter().all(|lock| lock.global_overrides().is_empty()));
     assert_eq!(history.lookups.get(), 0);
     assert_eq!(nix.preflight_calls.get(), 2);
@@ -855,11 +856,8 @@ fn batch_eval_failure_aborts_without_fallback_on_global_preflight_error() {
 #[test]
 fn batch_network_and_interrupted_abort_without_fallback() {
     for (failure_kind, expected_kind) in [
-        (
-            NixFailureKind::NetworkInconclusive,
-            EvalFailureKind::Network,
-        ),
-        (NixFailureKind::Interrupted, EvalFailureKind::Interrupted),
+        (NixFailureKind::NetworkInconclusive, FailureKind::Network),
+        (NixFailureKind::Interrupted, FailureKind::Interrupted),
     ] {
         let nix = TestNix {
             packages: Some(vec![
@@ -1021,7 +1019,7 @@ fn cache_step_inconclusive_network_error_aborts_without_fallback() {
     let releases = TestReleaseArchive {
         entries: vec![Err(EvalDiag::from_error(
             "inconclusive archive query",
-            EvalFailureKind::Network,
+            FailureKind::Network,
         ))],
         ..Default::default()
     };
@@ -1033,7 +1031,7 @@ fn cache_step_inconclusive_network_error_aborts_without_fallback() {
     let err = evaluate_with_releases(&nix, &releases, &history, cfg, &mut Vec::new())
         .err()
         .expect("network failure must abort resolution");
-    assert_eq!(err.kind, EvalFailureKind::Network);
+    assert_eq!(err.kind, FailureKind::Network);
     assert_eq!(history.lookups.get(), 0);
 }
 
@@ -1110,6 +1108,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
     })
     .err()
     .expect("missing secondary with no remaining step must fail");
+    assert_eq!(err.kind, FailureKind::NoAcceptableSource);
     assert!(err.headline.contains("absent"), "{}", err.headline);
     assert!(
         writes
@@ -1202,6 +1201,7 @@ fn secondary_probe_and_combined_verification_require_base_drv_path() {
     let err = evaluate_with_config(&nix, &TestHistory::default(), cfg.clone(), &mut Vec::new())
         .err()
         .expect("missing editor.drvPath must reject secondary");
+    assert_eq!(err.kind, FailureKind::NoAcceptableSource);
     assert!(
         err.headline.contains("failed evaluation"),
         "{}",
@@ -1228,6 +1228,7 @@ fn secondary_probe_and_combined_verification_require_base_drv_path() {
     let err = evaluate_with_config(&nix, &TestHistory::default(), cfg.clone(), &mut Vec::new())
         .err()
         .expect("combined verification must check base.drvPath");
+    assert_eq!(err.kind, FailureKind::Failure);
     assert!(
         err.headline.contains("cannot verify 'editor'"),
         "{}",
@@ -1602,7 +1603,7 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
     )
     .err()
     .expect("inconclusive network error must abort fast-path");
-    assert_eq!(net_err.kind, EvalFailureKind::Network);
+    assert_eq!(net_err.kind, FailureKind::Network);
 
     // 2. 1/10 recovers -> switches to release-1 and runs combined verification.
     let releases_switch = TestReleaseArchive {
@@ -1893,6 +1894,45 @@ fn realize_locked_binary_fetches_substitutes_before_realizing_trivial_drvs() {
 }
 
 #[test]
+fn locked_validation_tells_a_missing_binary_from_a_dry_run_that_decided_nothing() {
+    let cfg = config();
+    let target = cfg.select_target(None).unwrap().clone();
+    let policy = cfg.fallback_policy();
+    let flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
+    let roots = tempfile::tempdir().unwrap();
+    for (dry_run, expected) in [
+        (cache_miss(), NixFailureKind::MissingBinary),
+        (
+            Err(failure(NixFailureKind::EvalOrBuildFailure)),
+            NixFailureKind::PrimaryDryRun,
+        ),
+        (
+            Err(failure(NixFailureKind::NetworkInconclusive)),
+            NixFailureKind::NetworkInconclusive,
+        ),
+    ] {
+        let nix = TestNix {
+            dry_runs: RefCell::new(VecDeque::from([dry_run])),
+            ..Default::default()
+        };
+        let err = validate_locked_packages(
+            &nix,
+            LockedPackages {
+                cwd: Path::new("/worktree"),
+                temporary_roots: roots.path(),
+                target: &target,
+                policy: &policy,
+                flake_lock: &flake_lock,
+                overrides: &BTreeMap::new(),
+                verbose: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, expected, "{err}");
+    }
+}
+
+#[test]
 fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
     use crate::policy::{FallbackStep::*, PackageMode, TargetType};
 
@@ -2149,11 +2189,8 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
     );
 
     for (failure_kind, expected_kind) in [
-        (
-            NixFailureKind::NetworkInconclusive,
-            EvalFailureKind::Network,
-        ),
-        (NixFailureKind::Interrupted, EvalFailureKind::Interrupted),
+        (NixFailureKind::NetworkInconclusive, FailureKind::Network),
+        (NixFailureKind::Interrupted, FailureKind::Interrupted),
     ] {
         let failing = AutoDiscoveryNix {
             incomplete: true,
@@ -2265,6 +2302,8 @@ fn cache_step_explains_skipped_remote_query_and_redacts_urls() {
         })
         .err()
         .expect("local build requirement must reject release pin without remote query");
+
+        assert_eq!(err.kind, FailureKind::NoAcceptableSource);
 
         assert_eq!(nix.remote_calls.get(), 0);
         assert!(
@@ -2418,7 +2457,7 @@ fn cache_step_handles_complete_missing_and_inconclusive_remote_cache_outcomes() 
     let err = evaluate_with_releases(&nix_err, &releases_err, &history_err, cfg, &mut Vec::new())
         .err()
         .expect("inconclusive remote cache query must abort");
-    assert_eq!(err.kind, EvalFailureKind::Network);
+    assert_eq!(err.kind, FailureKind::Network);
     assert_eq!(nix_err.remote_calls.get(), 1);
     assert_eq!(nix_err.eval_rev_calls.get(), 1);
     assert_eq!(history_err.lookups.get(), 0);
@@ -2582,7 +2621,7 @@ fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_
             }
             Err(_) => {
                 let err = res.err().expect("inconclusive query must abort");
-                assert_eq!(err.kind, EvalFailureKind::Network);
+                assert_eq!(err.kind, FailureKind::Network);
                 assert_eq!(history.lookups.get(), 0);
             }
         }

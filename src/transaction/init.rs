@@ -18,7 +18,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         workspace::check_repo_lock_paths(repo, "nfu.lock")?;
         repo.check_file_path(Path::new("nfu.toml"))?;
         let existing_config_error = || {
-            TransactionError::Failure(format!(
+            TransactionError::failure(format!(
                 "'{}' already exists (pass --force to overwrite)",
                 toml_path.display()
             ))
@@ -133,8 +133,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         self.build_locked(&cfg, target_cfg, None, false)
             .map_err(|err| match err {
                 TransactionError::Interrupted => err,
-                _ => TransactionError::Failure(format!(
-                    "baseline validation failed after writing nfu.toml and nfu.lock: {err}"
+                _ => err.reworded(format!(
+                    "baseline validation failed after writing nfu.toml and nfu.lock: {}",
+                    err.message()
                 )),
             })?;
         Ok(true)
@@ -241,9 +242,7 @@ fn detect_flake_target(
     preferred: Option<&str>,
 ) -> Result<DetectedTarget> {
     if preferred == Some("") {
-        return Err(TransactionError::Failure(
-            "target name cannot be empty".into(),
-        ));
+        return Err(TransactionError::failure("target name cannot be empty"));
     }
     let reason = match nix.flake_show_json(repo_root) {
         Ok(show) => {
@@ -302,7 +301,7 @@ fn detect_flake_target(
                 } else {
                     available.join(", ")
                 };
-                return Err(TransactionError::Failure(format!(
+                return Err(TransactionError::failure(format!(
                     "unknown target '{name}' (available targets: {names}). Check nix flake show --json."
                 )));
             } else {

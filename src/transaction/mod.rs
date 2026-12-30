@@ -19,10 +19,11 @@ use crate::history::{HistoryError, HistoryLedgerPort};
 use crate::lockfile::{FlakeLock, LockfileError, NfuLock, OverrideEntry, OverrideTransition};
 use crate::policy::{PackageMode, PolicyError, RepoConfig, TargetConfig, TargetType};
 use crate::resolution::{
-    CandidateEvalResult, EvalDiag, EvalFailureKind, EvaluationContext, NixFailure, NixFailureKind,
-    NixToolchainPort, ReleaseArchivePort, TargetedReprobeResult, discover_packages,
-    evaluate_candidate_in_worktree, reprobe_cached_overrides_in_worktree, resolve_effective_policy,
+    CandidateEvalResult, EvalDiag, EvaluationContext, NixFailure, NixFailureKind, NixToolchainPort,
+    ReleaseArchivePort, TargetedReprobeResult, discover_packages, evaluate_candidate_in_worktree,
+    reprobe_cached_overrides_in_worktree, resolve_effective_policy,
 };
+use crate::shared::failure::FailureKind;
 use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::time::now_utc_iso8601;
 
@@ -56,8 +57,12 @@ pub(crate) enum TransactionError {
     PreviewSerialization(#[from] serde_json::Error),
     #[error("operation interrupted by signal; temporary state cleaned up")]
     Interrupted,
-    #[error("{0}")]
-    Failure(String),
+    #[error("{message}{}", log_note(.log_path.as_deref()))]
+    Failed {
+        kind: FailureKind,
+        message: String,
+        log_path: Option<PathBuf>,
+    },
     #[error("{write_error}\nfailed to restore '{}': {restore_error}", path.display())]
     RestoreFile {
         path: PathBuf,
@@ -74,6 +79,69 @@ pub(crate) enum TransactionError {
         #[source]
         write_error: workspace::GitError,
     },
+}
+
+fn log_note(log_path: Option<&Path>) -> String {
+    log_path.map_or_else(String::new, |path| {
+        format!("\nDiagnostic log preserved at: {}", path.display())
+    })
+}
+
+fn git_diag(error: workspace::GitError) -> EvalDiag {
+    let kind = error.kind();
+    EvalDiag::from_error(error, kind)
+}
+
+impl TransactionError {
+    /// A failure that no other kind describes.
+    fn failure(message: impl Into<String>) -> Self {
+        Self::Failed {
+            kind: FailureKind::Failure,
+            message: message.into(),
+            log_path: None,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> FailureKind {
+        match self {
+            Self::Workspace(error) => error.kind(),
+            Self::History(error) => error.kind(),
+            Self::Policy(_)
+            | Self::PolicyFile { .. }
+            | Self::Lockfile(_)
+            | Self::LockfileFile { .. }
+            | Self::PreviewSerialization(_)
+            // Someone else edited the file.
+            | Self::ConcurrentFileRecovery { .. } => FailureKind::Failure,
+            Self::Interrupted => FailureKind::Interrupted,
+            Self::Failed { kind, .. } => *kind,
+            Self::RestoreFile { write_error, .. } => write_error.kind(),
+        }
+    }
+
+    /// The text of the error, without the note about the diagnostic log.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Failed { message, .. } => message.clone(),
+            other => other.to_string(),
+        }
+    }
+
+    pub(crate) fn log_path(&self) -> Option<&Path> {
+        match self {
+            Self::Failed { log_path, .. } => log_path.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The same kind and log, described by `message`.
+    fn reworded(&self, message: String) -> Self {
+        Self::Failed {
+            kind: self.kind(),
+            message,
+            log_path: self.log_path().map(Path::to_path_buf),
+        }
+    }
 }
 
 pub(crate) struct TransactionDeps<'a, G> {
@@ -373,16 +441,20 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
         match self.nix.flake_uses_submodules(worktree) {
             Ok(false) => Ok(()),
-            Ok(true) => Err(TransactionError::Failure(
-                "flake.nix sets inputs.self.submodules = true, which nfu does not support: its temporary worktree does not check out submodules".to_owned(),
+            Ok(true) => Err(TransactionError::failure(
+                "flake.nix sets inputs.self.submodules = true, which nfu does not support: its temporary worktree does not check out submodules",
             )),
             Err(error) if error.kind == NixFailureKind::Interrupted => {
                 Err(TransactionError::Interrupted)
             }
-            Err(error) => Err(TransactionError::Failure(format!(
-                "cannot read inputs.self.submodules from flake.nix: {}",
-                error.summary
-            ))),
+            Err(error) => Err(TransactionError::Failed {
+                kind: error.kind.failure_kind(),
+                message: format!(
+                    "cannot read inputs.self.submodules from flake.nix: {}",
+                    error.summary
+                ),
+                log_path: None,
+            }),
         }
     }
 
@@ -394,7 +466,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let path = self.repo.root().join("nfu.toml");
         self.repo.check_file_path(Path::new("nfu.toml"))?;
         let raw = self.repo.read_file(&path)?.ok_or_else(|| {
-            TransactionError::Failure(format!(
+            TransactionError::failure(format!(
                 "nfu.toml missing in '{}'. Run nfu init there or change to the intended Git flake. The current Git flake takes precedence over $FLAKE.",
                 self.repo.root().display()
             ))
@@ -407,7 +479,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
     fn read_required(&self, path: &Path) -> Result<String> {
         self.repo.read_file(path)?.ok_or_else(|| {
-            TransactionError::Failure(format!(
+            TransactionError::failure(format!(
                 "failed to read '{}': {}",
                 path.display(),
                 std::io::Error::from(std::io::ErrorKind::NotFound)
@@ -442,7 +514,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
     fn ensure_flake_lock_present(&self) -> Result<()> {
         if !self.repo.file_exists(&self.repo.root().join("flake.lock")) {
-            return Err(TransactionError::Failure(format!(
+            return Err(TransactionError::failure(format!(
                 "flake.lock not found in '{}'",
                 self.repo.root().display()
             )));
@@ -487,16 +559,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         run: impl FnOnce(&EvaluationContext<'_>) -> std::result::Result<T, EvalDiag>,
     ) -> std::result::Result<T, EvalDiag> {
         workspace::check_worktree_file_paths(worktree, &candidate.config.lock_file)
-            .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
+            .map_err(git_diag)?;
         let worktree_lock_path = worktree.path().join(&candidate.config.lock_file);
-        let initial_raw = self.repo.read_file(&worktree_lock_path).map_err(|err| {
-            let kind = if err.is_interrupted() {
-                EvalFailureKind::Interrupted
-            } else {
-                EvalFailureKind::Other
-            };
-            EvalDiag::from_error(err, kind)
-        })?;
+        let initial_raw = self.repo.read_file(&worktree_lock_path).map_err(git_diag)?;
         let worktree_lock = match initial_raw.as_deref() {
             Some(raw) => raw.parse::<NfuLock>().map_err(|source| {
                 EvalDiag::from_error(
@@ -504,7 +569,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                         path: worktree_lock_path.clone(),
                         source,
                     },
-                    EvalFailureKind::Other,
+                    FailureKind::Failure,
                 )
             })?,
             None => NfuLock::empty(),
@@ -512,24 +577,17 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let last_written = std::cell::RefCell::new(initial_raw);
         let write_lock = |lock: &NfuLock| {
             lock.validate_paths(&candidate.target.name)
-                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
+                .map_err(|err| EvalDiag::from_error(err, FailureKind::Failure))?;
             let serialized = lock
                 .to_pretty_string()
-                .map_err(|err| EvalDiag::from_error(err, EvalFailureKind::Other))?;
+                .map_err(|err| EvalDiag::from_error(err, FailureKind::Failure))?;
             if last_written.borrow().as_deref() == Some(serialized.as_str()) {
                 return Ok(());
             }
             workspace::check_worktree_file_paths(worktree, &candidate.config.lock_file)
                 .and_then(|()| self.repo.write_file(&worktree_lock_path, &serialized))
                 .and_then(|()| worktree.ensure_tracked_in_worktree(&candidate.config.lock_file))
-                .map_err(|err| {
-                    let kind = if err.is_interrupted() {
-                        EvalFailureKind::Interrupted
-                    } else {
-                        EvalFailureKind::Other
-                    };
-                    EvalDiag::from_error(err, kind)
-                })?;
+                .map_err(git_diag)?;
             *last_written.borrow_mut() = Some(serialized);
             Ok(())
         };
@@ -542,13 +600,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     false,
                 )
                 .map_err(|err| {
-                    let kind = match &err {
-                        TransactionError::Interrupted => EvalFailureKind::Interrupted,
-                        TransactionError::Workspace(git_err) if git_err.is_interrupted() => {
-                            EvalFailureKind::Interrupted
-                        }
-                        _ => EvalFailureKind::Other,
-                    };
+                    let kind = err.kind();
                     EvalDiag::from_error(err, kind)
                 })?;
             let mut base_policy = resolve_effective_policy(
@@ -562,7 +614,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     &err,
                     "network error reading baseline policy",
                     "baseline policy evaluation failed",
-                    EvalFailureKind::LocalModule,
+                    FailureKind::Failure,
                 )
             })?;
             // The baseline supplies discovered check attributes. The candidate
@@ -601,35 +653,24 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         self.observer.emit(RunEvent::Clear);
     }
 
-    fn record_failure_msg(
-        &self,
-        action: &str,
-        target: &str,
-        headline: &str,
-        details: &str,
-    ) -> String {
-        let content = format!(
-            "Timestamp: {}\nAction: {action}\nTarget: {target}\nSummary: {headline}\n\n{details}\n",
-            now_utc_iso8601(),
-        );
-        match self.diagnostics.write(&content) {
-            Ok(path) => format!(
-                "{headline}\nDiagnostic log preserved at: {}",
-                path.display()
-            ),
-            // Diagnostic persistence is best-effort; never mask the primary error headline.
-            Err(_) => headline.to_string(),
-        }
-    }
-
     fn record_failure(
         &self,
         action: &str,
         target: &str,
+        kind: FailureKind,
         headline: &str,
         details: &str,
     ) -> TransactionError {
-        TransactionError::Failure(self.record_failure_msg(action, target, headline, details))
+        let content = format!(
+            "Timestamp: {}\nAction: {action}\nTarget: {target}\nSummary: {headline}\n\n{details}\n",
+            now_utc_iso8601(),
+        );
+        TransactionError::Failed {
+            kind,
+            message: headline.to_owned(),
+            // Diagnostic persistence is best-effort; never mask the primary error headline.
+            log_path: self.diagnostics.write(&content).ok(),
+        }
     }
 
     fn map_nix_failure(
@@ -646,6 +687,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         self.record_failure(
             action,
             target,
+            err.kind.failure_kind(),
             &format!("{prefix}: {}", err.summary),
             &err.format_diagnostic(),
         )
@@ -653,10 +695,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
     fn map_eval_diag(&self, action: &str, target: &str, diag: &EvalDiag) -> TransactionError {
         self.clear();
-        if diag.kind == EvalFailureKind::Interrupted {
+        if diag.kind == FailureKind::Interrupted {
             return TransactionError::Interrupted;
         }
-        self.record_failure(action, target, &diag.headline, &diag.log)
+        self.record_failure(action, target, diag.kind, &diag.headline, &diag.log)
     }
 }
 
@@ -665,7 +707,7 @@ fn baseline_discovery_error(err: &NixFailure) -> EvalDiag {
         err,
         "network error discovering baseline packages",
         "baseline package discovery failed",
-        EvalFailureKind::LocalModule,
+        FailureKind::Failure,
     )
 }
 
@@ -723,7 +765,7 @@ fn short_sha(sha: &str) -> &str {
 pub(super) fn validate_update_inputs(inputs: &[String]) -> Result<()> {
     for input in inputs {
         if input.trim().is_empty() || input.starts_with('-') {
-            return Err(TransactionError::Failure(format!(
+            return Err(TransactionError::failure(format!(
                 "invalid input name {input:?}: must be a non-empty flake input name not starting with '-'"
             )));
         }

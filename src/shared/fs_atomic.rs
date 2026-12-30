@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use super::failure::{FailureKind, io_failure_kind};
+
 /// Errors from filesystem operations.
 #[derive(Debug, Error)]
 #[error("failed to {action} '{path}': {source}")]
@@ -16,6 +18,10 @@ pub(crate) struct FsError {
 }
 
 impl FsError {
+    pub(crate) fn kind(&self) -> FailureKind {
+        io_failure_kind(&self.source)
+    }
+
     pub(crate) fn new(
         action: &'static str,
         path: impl AsRef<Path>,
@@ -56,8 +62,13 @@ fn invalid_relative_path(path: &Path) -> FsError {
     FsError::new(
         "resolve repository path",
         path,
-        io::Error::other("expected a relative path without '..'"),
+        invalid("expected a relative path without '..'"),
     )
+}
+
+/// An error for a path that exists but cannot be used.
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, FsError> {
@@ -84,11 +95,7 @@ fn checked_metadata(
     } else {
         description
     };
-    Err(FsError::new(
-        "inspect path",
-        path,
-        io::Error::other(message),
-    ))
+    Err(FsError::new("inspect path", path, invalid(message)))
 }
 
 fn regular_file_metadata(path: &Path) -> Result<Option<fs::Metadata>, FsError> {
@@ -113,7 +120,7 @@ pub(crate) fn open_regular_file(path: &Path) -> Result<Option<(fs::File, fs::Met
         return Err(FsError::new(
             "read",
             path,
-            io::Error::other("expected a regular file"),
+            invalid("expected a regular file"),
         ));
     }
     Ok(Some((file, metadata)))

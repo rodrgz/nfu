@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::shared::failure::FailureKind;
 use crate::shared::fs_atomic::FsError;
 use crate::shared::process::ProcessError;
 use crate::shared::run_lock::RunLockError;
@@ -27,6 +28,21 @@ pub(crate) enum GitError {
 }
 
 impl GitError {
+    pub(crate) fn kind(&self) -> FailureKind {
+        match self {
+            Self::Interrupted => FailureKind::Interrupted,
+            Self::Process(error) => error.kind(),
+            // Without a status, a signal killed git.
+            Self::CommandFailed { status: None, .. } => FailureKind::Machine,
+            Self::CommandFailed {
+                status: Some(_), ..
+            }
+            | Self::Message(_) => FailureKind::Failure,
+            Self::Filesystem(error) => error.kind(),
+            Self::RunLock(error) => error.kind(),
+        }
+    }
+
     pub(crate) const fn is_interrupted(&self) -> bool {
         matches!(self, Self::Interrupted)
     }

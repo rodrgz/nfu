@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::lockfile::{FlakeLock, LockedSource};
 use crate::policy::{DiscoveredPackages, ManagedPackage, PackagesConfig, TargetConfig};
+use crate::shared::failure::FailureKind;
 
 pub(crate) use probe::{
     LockedPackages, discover_packages, resolve_effective_policy, validate_locked_packages,
@@ -29,7 +30,26 @@ pub(crate) enum NixFailureKind {
     OutputDrainTimeout,
     /// The command could not run to completion, so Nix judged nothing.
     Infrastructure,
+    /// The binary that the locked source must provide would have to be built.
+    MissingBinary,
+    /// The primary dry run of a package that evaluates failed, so it says
+    /// nothing about the package.
+    PrimaryDryRun,
     EvalOrBuildFailure,
+}
+
+impl NixFailureKind {
+    pub(crate) const fn failure_kind(self) -> FailureKind {
+        match self {
+            Self::NetworkInconclusive => FailureKind::Network,
+            Self::Interrupted => FailureKind::Interrupted,
+            Self::OutputDrainTimeout | Self::Infrastructure | Self::PrimaryDryRun => {
+                FailureKind::Machine
+            }
+            Self::MissingBinary => FailureKind::NoAcceptableSource,
+            Self::ImportFromDerivationDisabled | Self::EvalOrBuildFailure => FailureKind::Failure,
+        }
+    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -196,23 +216,15 @@ pub(crate) trait ReleaseArchivePort {
     fn metrics(&self) -> String;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EvalFailureKind {
-    Network,
-    Interrupted,
-    LocalModule,
-    Other,
-}
-
 #[derive(Debug)]
 pub(crate) struct EvalDiag {
     pub(crate) headline: String,
     pub(crate) log: String,
-    pub(crate) kind: EvalFailureKind,
+    pub(crate) kind: FailureKind,
 }
 
 impl EvalDiag {
-    pub(crate) fn from_error(err: impl std::fmt::Display, kind: EvalFailureKind) -> Self {
+    pub(crate) fn from_error(err: impl std::fmt::Display, kind: FailureKind) -> Self {
         let msg = err.to_string();
         Self {
             headline: msg.clone(),
@@ -221,32 +233,30 @@ impl EvalDiag {
         }
     }
 
+    /// `failure_kind` is what an evaluation or build failure means to the
+    /// caller. The other kinds speak for themselves.
     pub(crate) fn from_nix(
         err: &NixFailure,
         network_summary: &str,
         failure_summary: &str,
-        failure_kind: EvalFailureKind,
+        failure_kind: FailureKind,
     ) -> Self {
-        let (headline, kind) = match err.kind {
-            NixFailureKind::NetworkInconclusive => (
-                format!("{network_summary}: {}", err.summary),
-                EvalFailureKind::Network,
+        let headline = match err.kind {
+            NixFailureKind::NetworkInconclusive => format!("{network_summary}: {}", err.summary),
+            NixFailureKind::Interrupted
+            | NixFailureKind::ImportFromDerivationDisabled
+            | NixFailureKind::OutputDrainTimeout
+            | NixFailureKind::MissingBinary
+            | NixFailureKind::PrimaryDryRun => err.summary.clone(),
+            NixFailureKind::Infrastructure => format!(
+                "a command did not run to completion, so nothing was decided: {}",
+                err.summary
             ),
-            NixFailureKind::Interrupted => (err.summary.clone(), EvalFailureKind::Interrupted),
-            NixFailureKind::ImportFromDerivationDisabled => {
-                (err.summary.clone(), EvalFailureKind::LocalModule)
-            }
-            NixFailureKind::OutputDrainTimeout => (err.summary.clone(), EvalFailureKind::Other),
-            NixFailureKind::Infrastructure => (
-                format!(
-                    "a command did not run to completion, so nothing was decided: {}",
-                    err.summary
-                ),
-                EvalFailureKind::Other,
-            ),
-            NixFailureKind::EvalOrBuildFailure => {
-                (format!("{failure_summary}: {}", err.summary), failure_kind)
-            }
+            NixFailureKind::EvalOrBuildFailure => format!("{failure_summary}: {}", err.summary),
+        };
+        let kind = match err.kind {
+            NixFailureKind::EvalOrBuildFailure => failure_kind,
+            other => other.failure_kind(),
         };
         Self {
             headline,
