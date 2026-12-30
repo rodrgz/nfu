@@ -180,3 +180,43 @@ fn a_network_error_while_asking_why_the_primary_failed_stops_the_run() {
     );
     assert_stops(&h, 3, "inconclusive network error evaluating 'qutebrowser'");
 }
+
+/// Automatic discovery fails on the primary, with `stderr` as what Nix says.
+fn auto_discovery_failing(name: &str, stderr: &str) -> TestHarness {
+    let h = needs_a_fallback(name);
+    rewrite_config(&h, |cfg| {
+        cfg.replace("mode = \"explicit\"", "mode = \"auto\"")
+    });
+    h.set_state("auto-discovery-stderr", stderr);
+    h
+}
+
+const TYPE_ERROR: &str = include_str!("../fixtures/nix-inspect/type-error.stderr");
+const WAY_OUT: &str = "set packages.mode = \"explicit\"";
+
+#[test]
+fn automatic_discovery_that_stops_says_how_to_go_on() {
+    let h = auto_discovery_failing("auto-type-error", TYPE_ERROR);
+    assert_stops(&h, 1, "unexpected argument");
+    let stderr = run_failure(&h, &["update"], 1);
+    assert!(stderr.contains(WAY_OUT), "{stderr}");
+}
+
+#[test]
+fn a_network_error_in_automatic_discovery_suggests_no_change() {
+    let h = auto_discovery_failing(
+        "auto-offline",
+        "error: unable to download narinfo: Couldn't resolve host name (6)\n",
+    );
+    let stderr = run_failure(&h, &["update"], 3);
+    assert!(!stderr.contains(WAY_OUT), "{stderr}");
+}
+
+#[test]
+fn a_broken_package_set_in_automatic_discovery_suggests_no_change() {
+    let h = auto_discovery_failing("auto-broken-set", TYPE_ERROR);
+    h.set_state("fail-package-set", "1");
+    let stderr = run_failure(&h, &["update"], 1);
+    assert!(stderr.contains("package discovery failed"), "{stderr}");
+    assert!(!stderr.contains(WAY_OUT), "{stderr}");
+}

@@ -482,6 +482,10 @@ case "$sub" in
     fi
     if echo "$all_args" | grep -q "nixosConfigurations.host" && echo "$all_args" | grep -q "mkTagOverlay"; then
       rev="$(cur_rev)"
+      if [ -f "$STATE_DIR/auto-discovery-stderr" ] && [ "$(qb_override_source)" = primary ]; then
+        cat "$STATE_DIR/auto-discovery-stderr" >&2
+        exit 1
+      fi
       if [ -f "$STATE_DIR/fail-candidate-discovery" ] && [ "$(qb_override_source)" = primary ]; then
         echo "error: candidate discovery unavailable" >&2
         exit 1

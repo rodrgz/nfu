@@ -342,6 +342,10 @@ It doesn't scan `environment.systemPackages`. Use `include` for extra packages
 and `exclude` to filter automatic discovery. An explicit inclusion wins
 over an exclusion.
 
+A package that fails to evaluate with a type error stops automatic discovery:
+fix it, or use explicit mode and list your packages, so that `nfu` can find it
+and use a fallback.
+
 To customize a package, add a policy table. For a nested package, quote the
 attribute path as in `[packages.policy."kdePackages.kate"]`.
 

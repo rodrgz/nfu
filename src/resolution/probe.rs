@@ -239,6 +239,7 @@ pub(crate) fn discover_packages(
                 &policy.inputs.primary,
                 &policy.packages,
             )
+            .map_err(|error| with_way_out(nix, wt_path, target, error))
         } else {
             Err(NixFailure {
                 kind: NixFailureKind::EvalOrBuildFailure,
@@ -255,6 +256,23 @@ pub(crate) fn discover_packages(
             unresolved: Vec::new(),
         })
     }
+}
+
+/// Automatic discovery can't tell which package fails, so it stops and says how
+/// to go on. That only helps when the package set itself evaluates.
+fn with_way_out(
+    nix: &dyn PackageDiscoveryPort,
+    cwd: &Path,
+    target: &TargetConfig,
+    mut error: NixFailure,
+) -> NixFailure {
+    if !error.aborts_resolution() && nix.check_package_set(cwd, target).is_ok() {
+        error.summary.push_str(
+            "; if one of the packages does not evaluate, fix it, or set packages.mode = \"explicit\" \
+             and list the packages in packages.include, so that nfu can find it and use a fallback",
+        );
+    }
+    error
 }
 
 /// Explicit discovery. A type error in one package fails the whole evaluation,
