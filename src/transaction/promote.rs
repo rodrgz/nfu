@@ -73,9 +73,9 @@ pub(super) struct LockPairOutcome {
 
 pub(super) fn write_lock_pair<G: GitWorkspacePort>(
     repo: &G,
-    snapshot: Option<&G::Snapshot>,
+    snapshot: &G::Snapshot,
     lock_file: &str,
-    flake_content: Option<&str>,
+    flake_content: &str,
     nfu_content: Option<&str>,
 ) -> Result<LockPairOutcome> {
     check_interrupted().map_err(|_| TransactionError::Interrupted)?;
@@ -83,34 +83,29 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
     let flake_path = repo.root().join("flake.lock");
     let nfu_path = repo.root().join(lock_file);
 
-    let cur_flake = match flake_content {
-        Some(_) => repo.read_file(&flake_path)?,
-        None => None,
-    };
+    let cur_flake = repo.read_file(&flake_path)?;
     let cur_nfu = match nfu_content {
         Some(_) => repo.read_file(&nfu_path)?,
         None => None,
     };
 
-    let flake_changed = flake_content.is_some_and(|next| cur_flake.as_deref() != Some(next));
+    let flake_changed = cur_flake.as_deref() != Some(flake_content);
     let nfu_changed = nfu_content.is_some_and(|next| cur_nfu.as_deref() != Some(next));
 
-    if let Some(snap) = snapshot {
-        repo.verify_snapshot(snap, lock_file)?;
-    }
+    repo.verify_snapshot(snapshot, lock_file)?;
 
-    if let Some(next_flake) = flake_content.filter(|_| flake_changed) {
-        repo.write_file(&flake_path, next_flake)?;
+    if flake_changed {
+        repo.write_file(&flake_path, flake_content)?;
     }
     if let Some(next_nfu) = nfu_content.filter(|_| nfu_changed)
         && let Err(write_error) = repo.write_file(&nfu_path, next_nfu)
     {
-        if let Some(written_flake) = flake_content.filter(|_| flake_changed) {
+        if flake_changed {
             return Err(restore_after_failed_write(
                 repo,
                 &flake_path,
                 cur_flake.as_deref().map(str::as_bytes),
-                written_flake.as_bytes(),
+                flake_content.as_bytes(),
                 write_error,
             ));
         }

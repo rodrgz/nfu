@@ -150,9 +150,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
         let outcome = write_lock_pair(
             repo,
-            Some(&snapshot),
+            &snapshot,
             &config.lock_file,
-            Some(&candidate.flake_lock),
+            &candidate.flake_lock,
             Some(&candidate.nfu_lock),
         )?;
         // A completed update consumes or supersedes any saved candidate.

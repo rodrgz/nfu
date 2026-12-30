@@ -18,15 +18,6 @@ use super::signal;
 const POLL_MS: u16 = 25;
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Controls how a subprocess forwards its output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutputMode {
-    /// Captures stdout and stderr.
-    Captured,
-    /// Captures stdout and stderr while forwarding them live.
-    Tee,
-}
-
 #[derive(Debug)]
 pub(crate) struct CommandOutput {
     pub(crate) status: ExitStatus,
@@ -97,27 +88,12 @@ fn interrupted(program: &str) -> ProcessError {
     }
 }
 
-/// Runs a signal-aware command, always capturing stdout and stderr even when streaming.
+/// Runs a signal-aware command and captures its output, which `tee` also shows live.
 pub(crate) fn run_command(
     cwd: &Path,
     program: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    stream_output: bool,
-) -> Result<CommandOutput, ProcessError> {
-    let mode = if stream_output {
-        OutputMode::Tee
-    } else {
-        OutputMode::Captured
-    };
-    run_command_with_mode(cwd, program, args, mode)
-}
-
-/// Runs a command with the specified output mode.
-pub(crate) fn run_command_with_mode(
-    cwd: &Path,
-    program: &str,
-    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    mode: OutputMode,
+    tee: bool,
 ) -> Result<CommandOutput, ProcessError> {
     if signal::is_interrupted() {
         return Err(interrupted(program));
@@ -153,7 +129,6 @@ pub(crate) fn run_command_with_mode(
     };
     signal::set_active_group(child.child.id());
     let cancel = CancelReaders(Arc::new(AtomicBool::new(false)));
-    let tee = mode == OutputMode::Tee;
     let stdout_reader = spawn_reader(
         child.child.stdout.take(),
         StreamKind::Stdout,
@@ -444,11 +419,11 @@ mod tests {
     #[test]
     fn captures_stdout_and_stderr_without_blocking() {
         let temp = tempfile::tempdir().expect("temporary directory");
-        let output = run_command_with_mode(
+        let output = run_command(
             temp.path(),
             "sh",
             ["-c", "printf out; printf err >&2"],
-            OutputMode::Captured,
+            false,
         )
         .expect("command output");
 
@@ -541,11 +516,11 @@ mod tests {
     #[test]
     fn tee_captures_streams_separately() {
         let temp = tempfile::tempdir().expect("temporary directory");
-        let output = run_command_with_mode(
+        let output = run_command(
             temp.path(),
             "sh",
             ["-c", "printf out; printf err >&2"],
-            OutputMode::Tee,
+            true,
         )
         .expect("command output");
 
@@ -603,8 +578,7 @@ mod tests {
                 i=$((i + 1))
             done
         "#;
-        let output = run_command_with_mode(temp.path(), "sh", ["-c", script], OutputMode::Captured)
-            .expect("command output");
+        let output = run_command(temp.path(), "sh", ["-c", script], false).expect("command output");
 
         let expected_len = 140 * 1024;
         assert!(output.status.success());

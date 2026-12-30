@@ -342,7 +342,6 @@ pub(crate) struct StatusReport {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InitReport {
     pub(crate) discovery_warning: Option<String>,
-    pub(crate) created_toml: bool,
     pub(crate) created_lock: bool,
     #[serde(rename = "target")]
     pub(crate) detected_target: String,
@@ -405,29 +404,30 @@ impl CheckoutLocks {
     pub(super) fn parse_flake(&self, path: &Path) -> Result<Option<FlakeLock>> {
         self.flake
             .as_deref()
-            .map(|raw| {
-                let lock: FlakeLock = raw.parse()?;
-                lock.validate_graph()?;
-                Ok(lock)
-            })
+            .map(|raw| parse_flake_lock(raw, path))
             .transpose()
-            .map_err(|source| TransactionError::LockfileFile {
-                path: path.to_path_buf(),
-                source,
-            })
     }
 
     pub(super) fn parse_nfu(&self, path: &Path) -> Result<NfuLock> {
-        match self.nfu.as_deref() {
-            Some(raw) => raw
-                .parse()
-                .map_err(|source| TransactionError::UnreadableLock {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-            None => Ok(NfuLock::empty()),
-        }
+        parse_nfu_lock(self.nfu.as_deref(), path)
     }
+}
+
+fn parse_flake_lock(raw: &str, path: &Path) -> Result<FlakeLock> {
+    raw.parse::<FlakeLock>()
+        .and_then(|lock| lock.validate_graph().map(|()| lock))
+        .map_err(|source| TransactionError::LockfileFile {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+fn parse_nfu_lock(raw: Option<&str>, path: &Path) -> Result<NfuLock> {
+    raw.map_or_else(|| Ok(NfuLock::empty()), str::parse)
+        .map_err(|source| TransactionError::UnreadableLock {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
@@ -517,29 +517,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     }
 
     fn load_flake_lock(&self, path: &Path) -> Result<FlakeLock> {
-        self.read_required(path)?
-            .parse::<FlakeLock>()
-            .and_then(|lock| {
-                lock.validate_graph()?;
-                Ok(lock)
-            })
-            .map_err(|source| TransactionError::LockfileFile {
-                path: path.to_path_buf(),
-                source,
-            })
+        parse_flake_lock(&self.read_required(path)?, path)
     }
 
     fn load_nfu_lock(&self, path: &Path) -> Result<NfuLock> {
-        match self.repo.read_file(path)? {
-            Some(raw) => {
-                raw.parse::<NfuLock>()
-                    .map_err(|source| TransactionError::UnreadableLock {
-                        path: path.to_path_buf(),
-                        source,
-                    })
-            }
-            None => Ok(NfuLock::empty()),
-        }
+        parse_nfu_lock(self.repo.read_file(path)?.as_deref(), path)
     }
 
     fn ensure_flake_lock_present(&self) -> Result<()> {
@@ -779,17 +761,6 @@ fn compute_input_diffs(old: &FlakeLock, new: &FlakeLock) -> Vec<InputDiff> {
         }
     }
     diffs
-}
-
-fn short_sha(sha: &str) -> &str {
-    if sha.len() <= 8 {
-        return sha;
-    }
-    let mut end = 8;
-    while end > 0 && !sha.is_char_boundary(end) {
-        end -= 1;
-    }
-    sha.get(..end).unwrap_or(sha)
 }
 
 pub(super) fn validate_update_inputs(inputs: &[String]) -> Result<()> {

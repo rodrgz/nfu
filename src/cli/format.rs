@@ -248,8 +248,7 @@ pub(super) fn format_init_human(r: &InitReport) -> String {
     let _ = writeln!(out, "{BOLD}Initialized nfu configuration:{BOLD:#}");
     let _ = writeln!(
         out,
-        "  nfu.toml: {} (target: {CYAN}{}{CYAN:#} [{} -> {}])",
-        if r.created_toml { "created" } else { "kept" },
+        "  nfu.toml: created (target: {CYAN}{}{CYAN:#} [{} -> {}])",
         r.detected_target,
         r.detected_type.as_str(),
         r.detected_attr

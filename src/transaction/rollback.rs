@@ -6,8 +6,9 @@ use super::promote::write_lock_pair;
 use super::workspace::GitWorkspacePort;
 use super::{
     Result, RollbackMode, RollbackOptions, RollbackOutcomeMode, RollbackReport, TransactionDeps,
-    TransactionError, short_sha,
+    TransactionError,
 };
+use crate::shared::short_sha;
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn rollback(&self, opts: &RollbackOptions) -> Result<RollbackReport> {
@@ -34,8 +35,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             None => NfuLock::empty().to_pretty_string()?,
         };
 
-        let (next_flake, next_nfu): (Option<String>, Option<String>) = match &opts.mode {
-            RollbackMode::All => (Some(baseline_flake_raw), Some(baseline_nfu_raw)),
+        let (next_flake, next_nfu): (String, Option<String>) = match &opts.mode {
+            RollbackMode::All => (baseline_flake_raw, Some(baseline_nfu_raw)),
             RollbackMode::Input(input_name) => {
                 let cur_lock = self.load_flake_lock(&repo.root().join("flake.lock"))?;
                 let base_lock = FlakeLock::from_str(&baseline_flake_raw).map_err(|e| {
@@ -57,10 +58,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     || config.inputs.secondary.as_deref() == Some(input_name.as_str())
                     || cur_nfu_refs
                     || base_nfu_refs;
-                (
-                    Some(restored_str),
-                    affects_overrides.then_some(baseline_nfu_raw),
-                )
+                (restored_str, affects_overrides.then_some(baseline_nfu_raw))
             }
         };
 
@@ -85,9 +83,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         let outcome = write_lock_pair(
             repo,
-            Some(&snapshot),
+            &snapshot,
             &config.lock_file,
-            next_flake.as_deref(),
+            &next_flake,
             next_nfu.as_deref(),
         )?;
 

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -286,14 +285,6 @@ fn validate_lock_file(raw: &str) -> Result<String> {
     Ok(name.into_owned())
 }
 
-impl FromStr for RepoConfig {
-    type Err = PolicyError;
-
-    fn from_str(raw: &str) -> Result<Self> {
-        Self::parse_toml(raw)
-    }
-}
-
 impl RepoConfig {
     pub(crate) fn parse_toml(raw: &str) -> Result<Self> {
         let parsed: RawRepoConfig = toml::from_str(raw)?;
@@ -447,7 +438,10 @@ type = "nixos"
 attr = "nixosConfigurations.host"
 "#
             );
-            assert_eq!(source.parse::<RepoConfig>().unwrap().inputs.secondary, None);
+            assert_eq!(
+                RepoConfig::parse_toml(&source).unwrap().inputs.secondary,
+                None
+            );
         }
     }
 

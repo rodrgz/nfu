@@ -114,9 +114,8 @@ fn pkgs_root(target: &TargetConfig) -> Result<String, NixFailure> {
     })
 }
 
-/// Package names go into the expression as quoted strings, one per attribute
-/// of their path.
-/// `attr` as Nix strings, one for each attribute level.
+/// `attr` as quoted Nix strings, one for each attribute of its path, as
+/// package names go into the expression.
 fn quoted_path(attr: &str, separator: &str) -> String {
     attr.split('.')
         .map(nix_string)

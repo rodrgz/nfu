@@ -7,7 +7,7 @@ use crate::shared::failure::FailureKind;
 use crate::shared::fs_atomic::{self, FsError};
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
 use crate::shared::run_lock::RunLock;
-use crate::shared::signal;
+use crate::shared::{short_sha, signal};
 use crate::transaction::workspace::{GitError, GitWorkspacePort};
 
 mod diagnostics;
@@ -15,17 +15,6 @@ mod worktree;
 
 pub(crate) use diagnostics::DiagnosticLog;
 pub(crate) use worktree::WorktreeGuard;
-
-fn truncate_sha(sha: &str) -> &str {
-    if sha.len() <= 8 {
-        return sha;
-    }
-    let mut end = 8;
-    while end > 0 && !sha.is_char_boundary(end) {
-        end -= 1;
-    }
-    sha.get(..end).unwrap_or(sha)
-}
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +44,8 @@ impl BaseSnapshot {
         if current.head_sha != self.head_sha {
             return Err(GitError::Message(format!(
                 "base repository HEAD changed concurrently ({} -> {}); aborting transaction",
-                truncate_sha(&self.head_sha),
-                truncate_sha(&current.head_sha)
+                short_sha(&self.head_sha),
+                short_sha(&current.head_sha)
             )));
         }
         self.verify_hashes(lock_file, current.flake_lock_hash, current.nfu_lock_hash)

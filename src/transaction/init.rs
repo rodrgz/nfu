@@ -89,7 +89,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         Ok(InitReport {
             discovery_warning: detected.warning,
-            created_toml: true,
             created_lock: lock_content.is_some(),
             detected_target: detected.name,
             detected_type: detected.kind,

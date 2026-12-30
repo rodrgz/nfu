@@ -1208,7 +1208,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
         fail_nfu_write: true,
         ..Default::default()
     };
-    let err = write_lock_pair(&repo, None, "nfu.lock", Some("new"), Some("new-nfu"))
+    let err = write_lock_pair(&repo, &String::new(), "nfu.lock", "new", Some("new-nfu"))
         .err()
         .expect("nfu write failure must error");
     assert!(err.to_string().contains("failed to write nfu.lock"));
@@ -1224,7 +1224,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
         fail_nfu_write: true,
         ..Default::default()
     };
-    let err = write_lock_pair(&repo, None, "nfu.lock", Some("new"), Some("new-nfu"))
+    let err = write_lock_pair(&repo, &String::new(), "nfu.lock", "new", Some("new-nfu"))
         .err()
         .expect("nfu write failure must error");
     assert!(err.to_string().contains("failed to write nfu.lock"));
@@ -1241,7 +1241,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
         concurrent_flake_on_nfu_write: Some("external".to_string()),
         ..Default::default()
     };
-    let err = write_lock_pair(&repo, None, "nfu.lock", Some("new"), Some("new-nfu"))
+    let err = write_lock_pair(&repo, &String::new(), "nfu.lock", "new", Some("new-nfu"))
         .err()
         .expect("concurrent edit recovery must error");
     assert!(matches!(
@@ -1264,7 +1264,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
         fail_flake_remove: true,
         ..Default::default()
     };
-    let err = write_lock_pair(&repo, None, "nfu.lock", Some("new"), Some("new-nfu"))
+    let err = write_lock_pair(&repo, &String::new(), "nfu.lock", "new", Some("new-nfu"))
         .err()
         .expect("failed recovery must return dual error");
     assert!(matches!(err, TransactionError::RestoreFile { .. }));

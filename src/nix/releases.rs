@@ -47,7 +47,10 @@ impl Channel {
         if !locked.is_official_nixpkgs() || !original.is_official_nixpkgs() {
             return Err("unsupported source (requires github:NixOS/nixpkgs)");
         }
-        let name = original.r#ref.ok_or("missing original channel reference")?;
+        let name = original
+            .field("ref")
+            .ok_or("missing original channel reference")?
+            .to_owned();
         let prefix = channel_prefix(&name).ok_or("unsupported or ambiguous channel")?;
         let rev = locked
             .rev()

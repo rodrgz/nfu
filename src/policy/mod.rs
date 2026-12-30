@@ -5,9 +5,6 @@ pub(crate) enum PolicyError {
     #[error(transparent)]
     Toml(#[from] toml::de::Error),
 
-    #[error("failed to parse JSON: {0}")]
-    Json(#[from] serde_json::Error),
-
     #[error("{0}")]
     Invalid(String),
 }

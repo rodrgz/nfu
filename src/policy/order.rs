@@ -69,15 +69,13 @@ impl TryFrom<String> for CacheUrl {
 
 impl fmt::Debug for CacheUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CacheUrl(\"")?;
-        write_redacted_cache(&self.0, f)?;
-        f.write_str("\")")
+        write!(f, "CacheUrl(\"{self}\")")
     }
 }
 
 impl fmt::Display for CacheUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_redacted_cache(&self.0, f)
+        f.write_str(&redacted_cache(&self.0))
     }
 }
 
@@ -139,15 +137,6 @@ impl<'de> Deserialize<'de> for FallbackStep {
             },
         }
     }
-}
-
-fn write_redacted_cache(url: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return f.write_str("<cache>");
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    write!(f, "{scheme}://{host}")
 }
 
 #[must_use]

@@ -64,53 +64,27 @@ impl<'de> Deserialize<'de> for LockedSource {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct OriginalSource {
-    pub(crate) kind: Option<String>,
-    pub(crate) owner: Option<String>,
-    pub(crate) repo: Option<String>,
-    pub(crate) r#ref: Option<String>,
-    pub(crate) host: Option<String>,
-    pub(crate) dir: Option<String>,
-}
+/// The `original` section of a node, or null if it has none.
+#[derive(Debug, Clone)]
+pub(crate) struct OriginalSource(Value);
 
 impl OriginalSource {
-    fn from_json(value: &Value) -> Self {
-        let str_field = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
-        Self {
-            kind: str_field("type"),
-            owner: str_field("owner"),
-            repo: str_field("repo"),
-            r#ref: str_field("ref"),
-            host: str_field("host"),
-            dir: str_field("dir"),
-        }
+    pub(crate) fn field(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(Value::as_str)
     }
 
     pub(crate) fn is_official_nixpkgs(&self) -> bool {
-        self.kind.as_deref() == Some("github")
-            && self
-                .owner
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("NixOS"))
-            && self
-                .repo
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("nixpkgs"))
-            && self.host.as_deref().is_none_or(|s| s == "github.com")
-            && self.dir.is_none()
+        is_official_nixpkgs(|key| self.field(key))
     }
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.get(..end).unwrap_or(s)
+fn is_official_nixpkgs<'a>(field: impl Fn(&str) -> Option<&'a str>) -> bool {
+    let named = |key, name: &str| field(key).is_some_and(|value| value.eq_ignore_ascii_case(name));
+    field("type") == Some("github")
+        && named("owner", "NixOS")
+        && named("repo", "nixpkgs")
+        && field("host").is_none_or(|host| host == "github.com")
+        && field("dir").is_none()
 }
 
 impl LockedSource {
@@ -128,22 +102,12 @@ impl LockedSource {
     }
 
     pub(crate) fn is_official_nixpkgs(&self) -> bool {
-        self.fields.get("type").map(String::as_str) == Some("github")
-            && self
-                .fields
-                .get("owner")
-                .is_some_and(|s| s.eq_ignore_ascii_case("NixOS"))
-            && self
-                .fields
-                .get("repo")
-                .is_some_and(|s| s.eq_ignore_ascii_case("nixpkgs"))
-            && self.fields.get("host").is_none_or(|s| s == "github.com")
-            && !self.fields.contains_key("dir")
+        is_official_nixpkgs(|key| self.fields.get(key).map(String::as_str))
     }
 
     pub(crate) fn short_rev(&self) -> &str {
         match self.rev() {
-            Some(revision) => truncate_utf8(revision, 12),
+            Some(revision) => crate::shared::truncated(revision, 12),
             None => self.fields.get("narHash").map_or("unknown", String::as_str),
         }
     }
@@ -266,18 +230,11 @@ impl FlakeLock {
         &self,
         input_name: &str,
     ) -> Result<(OriginalSource, LockedSource)> {
-        let node = self.root_input_node(input_name)?;
-        let locked = node.get("locked").ok_or_else(|| {
-            LockfileError::Invalid(format!(
-                "flake.lock: input '{input_name}' has no 'locked' section"
-            ))
-        })?;
-        let locked = LockedSource::from_json(locked)?;
-        let original = node
-            .get("original")
-            .map(OriginalSource::from_json)
-            .unwrap_or_default();
-        Ok((original, locked))
+        let original = self.root_input_node(input_name)?.get("original");
+        Ok((
+            OriginalSource(original.cloned().unwrap_or_default()),
+            self.root_input_locked(input_name)?,
+        ))
     }
 
     pub(crate) fn root_input_locked(&self, input_name: &str) -> Result<LockedSource> {
