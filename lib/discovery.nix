@@ -175,6 +175,15 @@ let
     let
       direct = builtins.tryEval (hmCfg.home.packages or [ ]);
       programs = builtins.tryEval (hmCfg.programs or { });
+      # Home Manager reads every enabled program to compute home.packages. When
+      # that evaluates, a program that throws is not part of the configuration:
+      # it is an option that Home Manager removed.
+      unreadable =
+        stage: pkg:
+        let
+          issue = failure stage pkg;
+        in
+        collected [ ] (if direct.success && issue.attr == null then [ ] else [ issue ]);
       programResults = map (
         progName:
         let
@@ -183,9 +192,13 @@ let
           pkg = builtins.tryEval (prog.value.package or null);
           isDrv = builtins.tryEval (builtins.isAttrs pkg.value && (pkg.value.type or null) == "derivation");
         in
-        if !prog.success || !builtins.isAttrs prog.value then
+        if !prog.success then
+          unreadable "programs.${progName}" null
+        else if !builtins.isAttrs prog.value then
           collected [ ] [ (failure "programs.${progName}" null) ]
-        else if !enabled.success || !builtins.isBool enabled.value then
+        else if !enabled.success then
+          unreadable "programs.${progName}.enable" (if pkg.success then pkg.value else null)
+        else if !builtins.isBool enabled.value then
           collected [ ] [ (failure "programs.${progName}.enable" (if pkg.success then pkg.value else null)) ]
         else if !enabled.value then
           collected [ ] [ ]

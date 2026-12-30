@@ -663,6 +663,49 @@ let
     __nfuAttr = "other";
     __nfuCheckAttr = "other";
   };
+  # Discovery over a Home Manager shaped configuration, with the module system
+  # evaluating options that were removed.
+  moduleReport =
+    modules:
+    discoveryLib.discoverFromTargetReport {
+      target =
+        (lib.evalModules {
+          modules = [
+            {
+              options.home.packages = lib.mkOption {
+                type = lib.types.listOf lib.types.unspecified;
+                default = [ ];
+              };
+              options.assertions = lib.mkOption {
+                type = lib.types.listOf lib.types.unspecified;
+                default = [ ];
+              };
+            }
+          ]
+          ++ modules;
+        })
+        // {
+          pkgs = syntheticFhsPkgs;
+        };
+      mode = "auto";
+    };
+  removedProgramsReport = moduleReport [
+    (lib.mkRemovedOptionModule [ "programs" "whole" ] "It is gone.")
+    (lib.mkRemovedOptionModule [ "programs" "partial" "enable" ] "It is gone.")
+  ];
+  unreadableActiveReport = moduleReport [
+    (
+      { config, ... }:
+      {
+        options.programs.active.enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          apply = _: throw "enable unavailable";
+        };
+        config.home.packages = lib.mkIf config.programs.active.enable [ taggedOther ];
+      }
+    )
+  ];
   goldenValidDir = ../fixtures/lock-v1/valid;
   goldenInvalidDir = ../fixtures/lock-v1/invalid;
   goldenValidFiles = builtins.sort builtins.lessThan (
@@ -1274,6 +1317,41 @@ in
           }
         ];
       message = "a program enable error must preserve the tagged package identity";
+    }
+    {
+      condition =
+        removedProgramsReport == {
+          packages = [ ];
+          unresolved = [ ];
+          incomplete = false;
+        };
+      message = "programs removed with mkRemovedOptionModule must not leave discovery incomplete";
+    }
+    {
+      condition =
+        map (issue: issue.stage) unreadableActiveReport.unresolved == [
+          "home.packages"
+          "programs.active.enable"
+        ];
+      message = "an active program whose enable throws must stay unresolved";
+    }
+    {
+      condition =
+        map (issue: issue.stage)
+          (syntheticReport {
+            home.packages = [ ];
+            programs.notSet = 1;
+            programs.notBoolean.enable = "yes";
+            programs.brokenPackage = {
+              enable = true;
+              package = throw "package unavailable";
+            };
+          }).unresolved == [
+          "programs.brokenPackage.package"
+          "programs.notBoolean.enable"
+          "programs.notSet"
+        ];
+      message = "a readable configuration must still report a program it cannot classify";
     }
   ];
 
