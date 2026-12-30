@@ -541,6 +541,21 @@ fn update_locked_validates_secondary_base_drv_path_even_with_separate_check_attr
 }
 
 #[test]
+fn a_repository_without_commits_is_named_as_the_problem() {
+    let h = TestHarness::new("unborn-repository");
+    fs::remove_dir_all(h.repo_dir.join(".git")).unwrap();
+    h.git(&["init", "-b", "main"]);
+    h.git(&["add", "."]);
+    for command in ["update", "build"] {
+        let stderr = json_failure(h.run_nfu(&[command, "--json"]), 1);
+        assert!(
+            stderr.contains("the repository has no commits yet; commit the flake first"),
+            "{command}: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn an_input_that_keeps_nix_from_writing_the_lock_fails_the_update() {
     let h = TestHarness::new("unlocked-input");
     h.set_state(

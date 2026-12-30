@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 
 use thiserror::Error;
 
@@ -13,10 +14,10 @@ pub(crate) enum GitError {
     Interrupted,
     #[error("failed to start git: {0}")]
     Process(#[from] ProcessError),
-    #[error("git {args} failed (exit {status:?}): {details}")]
+    #[error("git {args} failed ({status}): {details}")]
     CommandFailed {
         args: String,
-        status: Option<i32>,
+        status: ExitStatus,
         details: String,
     },
     #[error("filesystem error: {0}")]
@@ -32,12 +33,9 @@ impl GitError {
         match self {
             Self::Interrupted => FailureKind::Interrupted,
             Self::Process(error) => error.kind(),
-            // Without a status, a signal killed git.
-            Self::CommandFailed { status: None, .. } => FailureKind::Machine,
-            Self::CommandFailed {
-                status: Some(_), ..
-            }
-            | Self::Message(_) => FailureKind::Failure,
+            // Without an exit code, a signal killed git.
+            Self::CommandFailed { status, .. } if status.code().is_none() => FailureKind::Machine,
+            Self::CommandFailed { .. } | Self::Message(_) => FailureKind::Failure,
             Self::Filesystem(error) => error.kind(),
             Self::RunLock(error) => error.kind(),
         }

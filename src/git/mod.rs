@@ -198,10 +198,13 @@ impl GitWorkspacePort for GitCliAdapter {
     }
 
     fn head_sha(&self) -> Result<String, GitError> {
-        Ok(self
-            .run_git_checked(&["rev-parse", "HEAD"])?
-            .trim()
-            .to_owned())
+        match self.run_git_checked(&["rev-parse", "HEAD"]) {
+            Ok(sha) => Ok(sha.trim().to_owned()),
+            Err(_) if matches!(self.has_commits(), Ok(false)) => Err(GitError::Message(
+                "the repository has no commits yet; commit the flake first".to_owned(),
+            )),
+            Err(error) => Err(error),
+        }
     }
 
     fn has_commits(&self) -> Result<bool, GitError> {
@@ -507,7 +510,7 @@ fn command_failed(args: &[&str], output: &CommandOutput) -> GitError {
     };
     GitError::CommandFailed {
         args: args.join(" "),
-        status: output.status.code(),
+        status: output.status,
         details,
     }
 }
@@ -596,13 +599,34 @@ mod tests {
         assert!(
             matches!(
                 err,
-                GitError::CommandFailed {
-                    status: Some(128),
-                    ..
-                }
+                GitError::CommandFailed { status, .. } if status.code() == Some(128)
             ),
             "expected GitError::CommandFailed(128), got: {err:?}"
         );
+    }
+
+    #[test]
+    fn a_git_error_names_the_exit_status_or_the_signal() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for (raw, shown, kind) in [
+            (128 << 8, "(exit status: 128)", FailureKind::Failure),
+            (9, "(signal: 9 (SIGKILL))", FailureKind::Machine),
+        ] {
+            let error = command_failed(
+                &["status"],
+                &CommandOutput {
+                    status: std::process::ExitStatus::from_raw(raw),
+                    stdout: Vec::new(),
+                    stderr: b"fatal: broken".to_vec(),
+                },
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("git status failed {shown}: fatal: broken")
+            );
+            assert_eq!(error.kind(), kind);
+        }
     }
 
     #[test]
@@ -637,10 +661,7 @@ mod tests {
             .expect_err("corrupt index must fail");
         assert!(matches!(
             err,
-            GitError::CommandFailed {
-                status: Some(128),
-                ..
-            }
+            GitError::CommandFailed { status, .. } if status.code() == Some(128)
         ));
     }
 
