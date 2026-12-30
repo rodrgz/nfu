@@ -139,7 +139,13 @@ where
     let quiet = QuietObserver;
     let progress;
     let observer: &dyn RunObserverPort = match &command {
-        Commands::Update { json: false, .. } | Commands::Build { json: false, .. } => {
+        Commands::Update { json: false, .. }
+        | Commands::Build { json: false, .. }
+        | Commands::Init {
+            validate_baseline: true,
+            json: false,
+            ..
+        } => {
             progress = IndicatifObserver::new(cli.verbose);
             &progress
         }
@@ -189,6 +195,7 @@ fn dispatch_command(
                 mode: mode.map(Into::into),
                 validate_baseline,
                 force,
+                verbose: verbose && !json,
             };
             let report = deps.init(&opts).map_err(|error| failed(error, json))?;
             if json {

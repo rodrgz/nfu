@@ -76,7 +76,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             && repo.has_commits()?
             && repo.file_exists(&repo.root().join("flake.lock"))
         {
-            self.validate_initial_baseline(&detected.name)?
+            self.validate_initial_baseline(&detected.name, opts.verbose)?
         } else {
             false
         };
@@ -127,10 +127,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         Ok((primary, secondary))
     }
 
-    fn validate_initial_baseline(&mut self, detected_target: &str) -> Result<bool> {
+    fn validate_initial_baseline(&mut self, detected_target: &str, verbose: bool) -> Result<bool> {
         let cfg = self.load_config()?;
         let target_cfg = cfg.select_target(Some(detected_target))?;
-        self.build_locked(&cfg, target_cfg, None, false)
+        self.build_locked(&cfg, target_cfg, None, verbose)
             .map_err(|err| match err {
                 TransactionError::Interrupted => err,
                 _ => err.reworded(format!(

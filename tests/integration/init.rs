@@ -290,3 +290,44 @@ fn init_accepts_explicit_flake_attr_and_package_root() {
     assert!(h.repo_dir.join("nfu.lock").is_file());
     assert_eq!(fs::read(history_path(&h)).unwrap(), history_before);
 }
+
+#[test]
+fn baseline_validation_shows_the_progress_of_build() {
+    let h = TestHarness::new("init-progress");
+    let init = |attr: &str, extra: &[&str]| {
+        h.run_nfu(&[&["init", "--force", "--attr", attr], extra].concat())
+    };
+    let attr = "packages.x86_64-linux.default";
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    for extra in [
+        &["--validate-baseline"][..],
+        &["--validate-baseline", "--verbose"],
+    ] {
+        let out = init(attr, extra);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains("[nfu] Building 'default'"), "{stderr}");
+        assert!(stdout.contains("baseline"), "{stdout}");
+        assert!(!stdout.contains("[nfu]"), "{stdout}");
+    }
+
+    let out = init(attr, &["--validate-baseline", "--json", "--verbose"]);
+    json_success(out.clone());
+    assert!(
+        !text(&out.stderr).contains("[nfu]"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let stderr = text(&init(attr, &["--verbose"]).stderr);
+    assert!(!stderr.contains("[nfu]"), "{stderr}");
+
+    let missing = "packages.x86_64-linux.default-missing";
+    let stderr = failure(init(missing, &["--validate-baseline"]), 1);
+    assert!(stderr.contains("[nfu] "), "{stderr}");
+    assert!(
+        stderr.contains("baseline validation failed after writing"),
+        "{stderr}"
+    );
+}

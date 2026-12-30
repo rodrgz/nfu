@@ -179,6 +179,7 @@ pub(crate) struct InitOptions {
     pub(crate) mode: Option<PackageMode>,
     pub(crate) validate_baseline: bool,
     pub(crate) force: bool,
+    pub(crate) verbose: bool,
 }
 
 #[derive(Debug, Clone)]

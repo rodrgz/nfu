@@ -68,7 +68,8 @@ The default mode for these targets is `auto`. Use `--mode explicit` to
 use [`--attr`](#standalone-application-flakes).
 
 With `--validate-baseline`, `init` runs a build after writing the files if
-both `HEAD` and `flake.lock` exist. A failed build leaves the files in place.
+both `HEAD` and `flake.lock` exist, and shows the progress that `nfu build`
+shows. A failed build leaves the files in place.
 To record a baseline for an explicit package list, fill in `packages.include`
 and run `nfu build` after integrating the overlay.
 
