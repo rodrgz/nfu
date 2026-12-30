@@ -7,6 +7,7 @@ use crate::lockfile::{
 };
 use crate::policy::{
     DiscoveredPackages, EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig,
+    redact_cache_url_in,
 };
 use crate::shared::failure::FailureKind;
 use crate::shared::observer::{RunEvent, RunObserverPort};
@@ -591,15 +592,7 @@ impl PackageResolver<'_> {
                 None,
             )?
         } else {
-            ProbeOutcome::Failed {
-                reason: OverrideReason::EvalFailure,
-                detail: format!("primary ({}) failed evaluation", policy.inputs.primary),
-                cause: None,
-                log: format!(
-                    "Package '{}' failed evaluation on primary channel.\n",
-                    pkg.attr
-                ),
-            }
+            self.primary_does_not_evaluate(pkg)?
         };
 
         let (primary_reason, primary_detail, failure_log) = match primary_outcome {
@@ -630,6 +623,49 @@ impl PackageResolver<'_> {
             failure_log,
             selections,
         )
+    }
+
+    /// Discovery only says that the primary package does not evaluate, so Nix
+    /// is asked for the reason.
+    fn primary_does_not_evaluate(&self, pkg: &ManagedPackage) -> Result<ProbeOutcome, EvalDiag> {
+        let context = self.context;
+        let label = format!("primary ({})", self.policy.inputs.primary);
+        let ask =
+            |attr: &str| evaluation_error(context.nix, context.worktree, context.target, attr);
+        let error = match ask(&pkg.attr) {
+            Ok(None) if pkg.check_attr != pkg.attr => ask(&pkg.check_attr),
+            answer => answer,
+        }
+        .map_err(|error| inconclusive_evaluation(&error, &pkg.attr, &label))?;
+        let header = format!(
+            "Package '{}' failed evaluation on primary channel.\n",
+            pkg.attr
+        );
+        Ok(self.does_not_evaluate(&label, error.as_ref(), header))
+    }
+
+    /// What Nix said goes to the terminal and after `log`, never into the lock.
+    fn does_not_evaluate(
+        &self,
+        label: &str,
+        error: Option<&NixFailure>,
+        mut log: String,
+    ) -> ProbeOutcome {
+        if let Some(error) = error {
+            log.push_str(&error.format_diagnostic());
+        }
+        let redact = |text: String| {
+            self.steps.iter().fold(text, |text, step| match step {
+                FallbackStep::Cache(url) => redact_cache_url_in(&text, url.as_str()),
+                _ => text,
+            })
+        };
+        ProbeOutcome::Failed {
+            reason: OverrideReason::EvalFailure,
+            detail: format!("{label} failed evaluation"),
+            cause: error.map(|error| redact(error.summary.clone())),
+            log: redact(log),
+        }
     }
 
     fn probe_fallback_steps(
@@ -741,7 +777,7 @@ impl PackageResolver<'_> {
         let Some(entry) = probe_entry else {
             // The `build` step: the primary package again.
             if !pkg.eval_ok {
-                return Ok(does_not_evaluate(label, None));
+                return Ok(self.does_not_evaluate(label, None, String::new()));
             }
             return self
                 .probe
@@ -750,17 +786,7 @@ impl PackageResolver<'_> {
         let context = self.context;
         let marker = provenance_marker(&entry.source)
             .map_err(|err| EvalDiag::from_error(err, FailureKind::Failure))?;
-        let inconclusive = |error: NixFailure| {
-            EvalDiag::from_nix(
-                &error,
-                &format!(
-                    "inconclusive network error evaluating '{}' ({label})",
-                    pkg.attr
-                ),
-                "",
-                FailureKind::Failure,
-            )
-        };
+        let inconclusive = |error: NixFailure| inconclusive_evaluation(&error, &pkg.attr, label);
         let cache_key = format!("{}:{}", marker.attr, marker.expected);
         let inspected = cache.evaluated.entry(cache_key.clone()).or_insert_with(|| {
             context
@@ -789,7 +815,7 @@ impl PackageResolver<'_> {
             Ok([Inspection::Failed { attr }]) => {
                 let error = evaluation_error(context.nix, context.worktree, context.target, attr)
                     .map_err(inconclusive)?;
-                Ok(does_not_evaluate(label, error.as_ref()))
+                Ok(self.does_not_evaluate(label, error.as_ref(), String::new()))
             }
             Ok(_) => Err(overlay_failure(&pkg.attr, marker.expected)),
             // Exit status 0 means that the answer was unreadable.
@@ -810,19 +836,19 @@ impl PackageResolver<'_> {
                             FailureKind::Failure,
                         )
                     })?;
-                Ok(does_not_evaluate(label, Some(error)))
+                Ok(self.does_not_evaluate(label, Some(error), String::new()))
             }
         }
     }
 }
 
-fn does_not_evaluate(label: &str, error: Option<&NixFailure>) -> ProbeOutcome {
-    ProbeOutcome::Failed {
-        reason: OverrideReason::EvalFailure,
-        detail: format!("{label} failed evaluation"),
-        cause: error.map(|error| error.summary.clone()),
-        log: error.map_or_else(String::new, NixFailure::format_diagnostic),
-    }
+fn inconclusive_evaluation(error: &NixFailure, attr: &str, label: &str) -> EvalDiag {
+    EvalDiag::from_nix(
+        error,
+        &format!("inconclusive network error evaluating '{attr}' ({label})"),
+        "",
+        FailureKind::Failure,
+    )
 }
 
 fn verify_combined_lock_and_versions(

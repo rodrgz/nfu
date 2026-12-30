@@ -403,6 +403,19 @@ case "$sub" in
     fi
     if ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "\.drvPath"; then
       src="$(qb_override_source)"
+      # A package that fails on the primary also fails here. A test can name the
+      # one attribute that fails, and what Nix says.
+      if [ "$src" = primary ] && [ "$(read_flag "rule-$(cur_rev):primary")" = eval-fail ]; then
+        failing=$(read_flag eval-fail-attr)
+        if [ -z "$failing" ] || echo "$all_args" | grep -q "$failing\.drvPath"; then
+          if [ -f "$STATE_DIR/eval-fail-stderr" ]; then
+            cat "$STATE_DIR/eval-fail-stderr" >&2
+          else
+            cat "{inspect_fixtures}/broken.stderr" >&2
+          fi
+          exit 1
+        fi
+      fi
       if [ "$(candidate)" = broken ]; then
         cat "{inspect_fixtures}/broken.stderr" >&2
         exit 1
@@ -453,7 +466,7 @@ case "$sub" in
         allow_local="true"
       fi
       if echo "$all_args" | grep -q '"editor"'; then
-        printf '[{{"attr":"editor","checkAttr":"check","allowLocalBuild":false,"evalOk":true,"drvPath":"/nix/store/55555555555555555555555555555555-check-%s.drv","version":"1.0.0"}}]\n' "$rev"
+        printf '[{{"attr":"editor","checkAttr":"check","allowLocalBuild":false,"evalOk":%s,"drvPath":"/nix/store/55555555555555555555555555555555-check-%s.drv","version":"1.0.0"}}]\n' "$eval_ok" "$rev"
       elif echo "$all_args" | grep -q '"firefox"'; then
         allow_local="false"
         if echo "$all_args" | grep -q '"firefox" = {{ allowLocalBuild = true;'; then

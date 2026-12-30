@@ -124,3 +124,59 @@ fn explicit_discovery_finds_the_package_with_a_type_error() {
     fs::remove_file(h.state_dir.join("fail-package-set")).unwrap();
     success(h.run_nfu(&["update", "--locked"]));
 }
+
+/// The primary `qutebrowser` does not evaluate.
+fn broken_on_primary(name: &str) -> TestHarness {
+    let h = needs_a_fallback(name);
+    h.set_state("rule-rev-C:primary", "eval-fail");
+    h
+}
+
+#[test]
+fn a_primary_that_does_not_evaluate_says_why() {
+    let h = broken_on_primary("primary-broken");
+    let out = h.run_nfu(&["update"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    success(out);
+    assert!(stderr.contains("has problems"), "{stderr}");
+    // The lock keeps nfu's own words.
+    let lock = h.read_nfu_lock();
+    assert!(
+        lock.contains("\"detail\": \"primary (nixpkgs) failed evaluation\""),
+        "{lock}"
+    );
+
+    let h = broken_on_primary("primary-broken-alone");
+    rewrite_config(&h, |cfg| {
+        cfg.replace("\"primary\", \"secondary\", \"build\"", "\"primary\"")
+    });
+    let error = run_failure(&h, &["update", "--json"], 4);
+    assert!(error.contains("has problems"), "{error}");
+    let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
+    assert!(log.contains("This package is broken."), "{log}");
+}
+
+#[test]
+fn a_primary_whose_check_does_not_evaluate_says_why() {
+    let h = TestHarness::new("primary-check-broken");
+    rewrite_config(&h, |cfg| {
+        cfg.replace("qutebrowser", "editor")
+            .replace("[fallback]\n", "[fallback]\norder = [\"primary\"]\n")
+            + "\n[packages.policy.editor]\ncheck_attr = \"check\"\n"
+    });
+    h.set_next_flake_lock("rev-C", "sha256-hash-C=", "other-C");
+    h.set_state("rule-rev-C:primary", "eval-fail");
+    h.set_state("eval-fail-attr", "check");
+    let error = run_failure(&h, &["update", "--json"], 4);
+    assert!(error.contains("has problems"), "{error}");
+}
+
+#[test]
+fn a_network_error_while_asking_why_the_primary_failed_stops_the_run() {
+    let h = broken_on_primary("primary-broken-offline");
+    h.set_state(
+        "eval-fail-stderr",
+        "error: unable to download narinfo: Couldn't resolve host name (6)\n",
+    );
+    assert_stops(&h, 3, "inconclusive network error evaluating 'qutebrowser'");
+}

@@ -804,6 +804,50 @@ fn allow_local_build_applies_only_to_primary_not_fallbacks() {
 }
 
 #[test]
+fn primary_evaluation_failure_redacts_cache_urls() {
+    use crate::policy::{CacheUrl, FallbackStep::*};
+
+    let raw_url = "https://alice:secret@cache.example.org/nix?token=topsecret";
+    let mut cfg = config();
+    cfg.fallback.order = Some(vec![Primary, Cache(CacheUrl::parse(raw_url).unwrap())]);
+    let releases = TestReleaseArchive {
+        limit: Some(1),
+        entries: vec![Ok(locked_rev("release-1"))],
+        ..Default::default()
+    };
+    let said = format!("error: unable to use {raw_url}");
+    let nix = TestNix {
+        packages: Some(vec![ManagedPackage {
+            eval_ok: false,
+            ..package(false)
+        }]),
+        dry_runs: RefCell::new(VecDeque::from([cache_miss()])),
+        revisions: RefCell::new(VecDeque::from(["release-1".into()])),
+        raw_responses: RefCell::new(BTreeMap::from([(
+            ".#nixosConfigurations.host.pkgs.firefox.drvPath".to_owned(),
+            VecDeque::from([Err(NixFailure {
+                summary: said.clone(),
+                stderr: said,
+                ..failure(NixFailureKind::EvalOrBuildFailure)
+            })]),
+        )])),
+        ..Default::default()
+    };
+    let mut writes = Vec::new();
+    let err = evaluate_with_releases(&nix, &releases, &TestHistory::default(), cfg, &mut writes)
+        .err()
+        .expect("no step provides the package");
+
+    for text in [&err.headline, &err.log] {
+        assert!(text.contains("https://cache.example.org"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+    }
+    let locked = format!("{writes:?}");
+    assert!(locked.contains("failed evaluation"), "{locked}");
+    assert!(!locked.contains("unable to use"), "{locked}");
+}
+
+#[test]
 fn broken_package_is_isolated_to_last_known_good() {
     let nix = TestNix {
         packages: Some(vec![
