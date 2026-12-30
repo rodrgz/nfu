@@ -376,6 +376,10 @@ impl GitWorkspacePort for GitCliAdapter {
         Ok(!gitlinks(&self.root)?.is_empty())
     }
 
+    fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String, GitError> {
+        worktree::tracked_tree_fingerprint(&self.root, lock_file)
+    }
+
     fn capture_snapshot(&self, lock_file: &str) -> Result<BaseSnapshot, GitError> {
         BaseSnapshot::capture(self, lock_file)
     }
@@ -525,6 +529,7 @@ fn map_process_error(error: ProcessError) -> GitError {
 mod tests {
     use super::*;
     use crate::transaction::workspace::WorktreeHandle;
+    use std::os::unix::fs::PermissionsExt;
 
     fn init_git_repo() -> (tempfile::TempDir, GitCliAdapter) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -729,6 +734,123 @@ mod tests {
             wt.tracked_tree_fingerprint("nfu.lock").unwrap()
         };
         assert_ne!(fp_symlink_edit, fp_committed_src);
+    }
+
+    #[test]
+    fn checkout_and_worktree_give_the_same_source_digest() {
+        type Edit = fn(&Path);
+        fn git(root: &Path, args: &[&str]) {
+            run_git_checked(root, args).unwrap();
+        }
+        let (dir, adapter) = init_git_repo();
+        let root = dir.path();
+        let library = init_git_repo().0;
+        fs::write(root.join("flake.lock"), "{}\n").unwrap();
+        fs::write(root.join("nfu.lock"), "{}\n").unwrap();
+        std::os::unix::fs::symlink("tracked.nix", root.join("link.nix")).unwrap();
+        git(root, &["add", "flake.lock", "nfu.lock", "link.nix"]);
+        let url = library.path().to_str().unwrap();
+        let allow = "protocol.file.allow=always";
+        git(root, &["-c", allow, "submodule", "add", "-q", url, "sub"]);
+        git(root, &["commit", "-m", "locks, link and submodule"]);
+        let head = adapter.head_sha().unwrap();
+
+        let digests = || {
+            let worktree = adapter.create_worktree(&head).unwrap();
+            let changes = adapter.dirty_tracked_files().unwrap();
+            adapter
+                .overlay_local_tracked_changes(&worktree, &changes)
+                .unwrap();
+            (
+                adapter.tracked_tree_fingerprint("nfu.lock").unwrap(),
+                worktree.tracked_tree_fingerprint("nfu.lock").unwrap(),
+            )
+        };
+        let (clean, worktree) = digests();
+        assert_eq!(clean, worktree, "unchanged");
+
+        // Every case starts from the commit; `true` means that it is a change
+        // of the source.
+        let cases: [(&str, Edit, bool); 9] = [
+            (
+                "modified",
+                |root| fs::write(root.join("tracked.nix"), "1\n").unwrap(),
+                true,
+            ),
+            (
+                "staged and modified again",
+                |root| {
+                    fs::write(root.join("tracked.nix"), "1\n").unwrap();
+                    git(root, &["add", "tracked.nix"]);
+                    fs::write(root.join("tracked.nix"), "2\n").unwrap();
+                },
+                true,
+            ),
+            (
+                "added",
+                |root| {
+                    fs::write(root.join("new.nix"), "1\n").unwrap();
+                    git(root, &["add", "new.nix"]);
+                },
+                true,
+            ),
+            (
+                "intent to add",
+                |root| {
+                    fs::write(root.join("new.nix"), "1\n").unwrap();
+                    git(root, &["add", "-N", "new.nix"]);
+                },
+                true,
+            ),
+            (
+                "deleted",
+                |root| fs::remove_file(root.join("tracked.nix")).unwrap(),
+                true,
+            ),
+            (
+                "removed from the index",
+                |root| git(root, &["rm", "-q", "tracked.nix"]),
+                true,
+            ),
+            (
+                "executable",
+                |root| {
+                    let mode = fs::Permissions::from_mode(0o755);
+                    fs::set_permissions(root.join("tracked.nix"), mode).unwrap();
+                },
+                true,
+            ),
+            (
+                "symlink",
+                |root| {
+                    fs::remove_file(root.join("link.nix")).unwrap();
+                    std::os::unix::fs::symlink("local.nix", root.join("link.nix")).unwrap();
+                },
+                true,
+            ),
+            // Nix leaves submodules out of the source.
+            (
+                "advanced submodule",
+                |root| {
+                    let sub = root.join("sub");
+                    git(&sub, &["config", "user.name", "Test User"]);
+                    git(&sub, &["config", "user.email", "test@example.com"]);
+                    git(&sub, &["commit", "-q", "--allow-empty", "-m", "advance"]);
+                    git(root, &["add", "sub"]);
+                },
+                false,
+            ),
+        ];
+        for (name, edit, changes_source) in cases {
+            edit(root);
+            let (checkout, worktree) = digests();
+            assert_eq!(checkout, worktree, "{name}");
+            assert_eq!(checkout != clean, changes_source, "{name}");
+            git(root, &["reset", "-q", "--hard", &head]);
+            git(root, &["clean", "-qfd"]);
+            git(&root.join("sub"), &["reset", "-q", "--hard", "HEAD"]);
+            git(root, &["-c", allow, "submodule", "update", "-q", "--force"]);
+        }
     }
 
     #[test]

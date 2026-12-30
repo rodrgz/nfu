@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::history::{
-    ApprovedBuildRecord, HistoryCommitError, LockPairIdentity, PackageHistoryEntry, PackageSource,
+    ApprovedBuildRecord, BuildIdentity, HistoryCommitError, PackageHistoryEntry, PackageSource,
 };
 use crate::lockfile::{FlakeLock, LockedSource, OverrideEntry, OverrideSource};
 use crate::policy::{ManagedPackage, RepoConfig, TargetConfig};
@@ -48,10 +48,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             return Err(missing_lock(&flake_path));
         };
         let nfu_path = repo.root().join(lock_file);
-        let nfu_bytes = locks
-            .nfu
-            .as_deref()
-            .ok_or_else(|| missing_lock(&nfu_path))?;
+        if locks.nfu.is_none() {
+            return Err(missing_lock(&nfu_path));
+        }
         let nfu_lock = locks.parse_nfu(&nfu_path)?;
         nfu_lock.validate_paths(&target.name).map_err(|source| {
             invalid_pair(TransactionError::LockfileFile {
@@ -66,6 +65,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .prepare_working_tree_worktree(base_head, lock_file, &locks, verbose)
             .map_err(build_config_error)?;
         let cwd = worktree.path();
+        // The tracked files as copied, before anything can write to them.
+        let source_digest = worktree.tracked_tree_fingerprint(lock_file)?;
         let name = target.name.as_str();
         let installable = target.build_installable();
         self.report_progress(format!("Checking locked flake inputs for '{name}'"));
@@ -124,15 +125,15 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .map_err(|error| self.map_nix_failure("build", name, "target build failed", &error))?;
         self.clear();
 
+        // The checkout may have changed by now: the receipt says what was built.
         check_interrupted().map_err(|_| TransactionError::Interrupted)?;
-        repo.verify_snapshot(&snapshot, lock_file)?;
         let receipt = build_history_record(
             target,
             &policy.inputs.primary,
             &flake_lock,
             &packages,
             &overrides,
-            LockPairIdentity::new(flake_bytes, nfu_bytes),
+            BuildIdentity::new(flake_bytes, &overrides, source_digest)?,
         )
         .map_err(invalid_pair)?;
         let prepared = self.history.prepare_append().map_err(|error| {
@@ -140,7 +141,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             self.record_failure("build", name, error.kind(), &message, &message)
         })?;
         let out_links = if let Some(requested) = out_link {
-            repo.verify_snapshot(&snapshot, lock_file)?;
             let path = repo.root().join(requested);
             self.nix
                 .publish_output_links(repo.root(), &path, &outputs)
@@ -151,13 +151,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             Vec::new()
         };
 
-        let final_check = check_interrupted()
-            .map_err(|_| TransactionError::Interrupted)
-            .and_then(|()| {
-                repo.verify_snapshot(&snapshot, lock_file)
-                    .map_err(Into::into)
-            });
-        if let Err(error) = final_check {
+        if check_interrupted().is_err() {
+            let error = TransactionError::Interrupted;
             return Err(if out_links.is_empty() {
                 error
             } else {
@@ -244,7 +239,7 @@ pub(super) fn build_history_record(
     flake_lock: &FlakeLock,
     packages: &[ManagedPackage],
     overrides: &BTreeMap<String, OverrideEntry>,
-    identity: LockPairIdentity,
+    identity: BuildIdentity,
 ) -> Result<ApprovedBuildRecord> {
     // Targets without managed packages can build without a nixpkgs input.
     let primary_locked = if packages.is_empty() {
@@ -292,7 +287,7 @@ pub(super) fn build_history_record(
         validated_at: now_utc_iso8601(),
         target: target.name.clone(),
         installable: Some(target.build_installable()),
-        lock_pair: Some(identity),
+        identity: Some(identity),
         commit: None,
         primary_input: primary_input.to_owned(),
         primary_locked,

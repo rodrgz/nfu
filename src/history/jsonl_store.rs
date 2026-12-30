@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::shared::fs_atomic::{FsError, file_hash};
 
 use super::{
-    ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
-    LastKnownGood, LockPairIdentity, Result,
+    ApprovedBuildRecord, BuildIdentity, HistoryCommitError, HistoryError, HistoryLedgerPort,
+    HistoryReadPort, LastKnownGood, Result, Validation,
 };
 
 /// Open, validated history handle ready to record an approval.
@@ -42,7 +42,7 @@ impl Drop for PreparedFile {
 
 type InputCountsByPackage = HashMap<String, BTreeMap<String, usize>>;
 type PrimaryByInputPackage = HashMap<String, HashMap<String, LastKnownGood>>;
-type ValidationsByInstallable = HashMap<String, HashSet<LockPairIdentity>>;
+type ValidationsByInstallable = HashMap<String, HashSet<BuildIdentity>>;
 
 /// How many line numbers the warning about skipped lines lists.
 const LISTED_LINES: usize = 5;
@@ -77,9 +77,6 @@ fn parse_record(line: &[u8]) -> std::result::Result<ApprovedBuildRecord, String>
             .map_or(message.as_str(), |(reason, _)| reason)
             .to_owned()
     })?;
-    if record.installable.is_some() != record.lock_pair.is_some() {
-        return Err("installable and lockPair must appear together".to_owned());
-    }
     if record.primary_locked.is_none() && !record.packages.is_empty() {
         return Err("package history requires primaryLocked".to_owned());
     }
@@ -118,13 +115,13 @@ impl HistoryIndex {
                 packages.insert(package.clone(), approved);
             }
         }
-        if let (Some(installable), Some(pair)) = (&record.installable, &record.lock_pair) {
+        if let (Some(installable), Some(identity)) = (&record.installable, &record.identity) {
             self.validations_by_target
                 .entry(record.target.clone())
                 .or_default()
                 .entry(installable.clone())
                 .or_default()
-                .insert(pair.clone());
+                .insert(identity.clone());
         }
         self.latest_by_target.insert(record.target.clone(), record);
     }
@@ -266,18 +263,27 @@ impl HistoryReadPort for JsonlHistoryStore {
         Ok(index.latest_by_target.get(target).cloned())
     }
 
-    fn has_validation(
+    fn validation(
         &self,
         target: &str,
         installable: &str,
-        pair: &LockPairIdentity,
-    ) -> Result<bool> {
-        Ok(self
-            .load_index()?
+        identity: &BuildIdentity,
+    ) -> Result<Validation> {
+        let index = self.load_index()?;
+        let Some(validated) = index
             .validations_by_target
             .get(target)
             .and_then(|target_receipts| target_receipts.get(installable))
-            .is_some_and(|pairs| pairs.contains(pair)))
+        else {
+            return Ok(Validation::Unknown);
+        };
+        Ok(if validated.contains(identity) {
+            Validation::Validated
+        } else if validated.iter().any(|other| other.same_pair(identity)) {
+            Validation::SourceChanged
+        } else {
+            Validation::Unknown
+        })
     }
 
     fn fingerprint(&self) -> Result<Option<String>> {
@@ -427,7 +433,7 @@ mod tests {
             validated_at: "2026-12-25T00:00:00Z".to_string(),
             target: "host".to_string(),
             installable: None,
-            lock_pair: None,
+            identity: None,
             commit: Some("deadbeef".to_string()),
             primary_input: "nixpkgs".to_string(),
             primary_locked: Some(locked()),
@@ -535,6 +541,34 @@ mod tests {
                 .last_working_primary("host", "release", "hello")
                 .expect("different primary input")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn a_receipt_without_an_identity_still_serves_last_known_good() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = JsonlHistoryStore::new(temp.path());
+        let mut old = record(PackageSource::Primary, "hello");
+        old.installable = Some("host".to_owned());
+        let mut line = serde_json::to_value(&old).unwrap();
+        // What an earlier nfu wrote where the identity is now.
+        line["lockPair"] = serde_json::json!({
+            "flakeLockBlake3": "0".repeat(64), "nfuLockBlake3": "0".repeat(64),
+        });
+        store.ensure_dir().unwrap();
+        std::fs::write(store.history_path(), format!("{line}\n")).unwrap();
+
+        assert!(
+            store
+                .last_working_primary("host", "nixpkgs", "hello")
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.warning().is_none());
+        let identity = BuildIdentity::new("", &BTreeMap::new(), "0".repeat(64)).unwrap();
+        assert_eq!(
+            store.validation("host", "host", &identity).unwrap(),
+            Validation::Unknown
         );
     }
 

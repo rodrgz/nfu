@@ -1,8 +1,9 @@
 //! Approved-build ledger and its in-memory lookup index.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::lockfile::LockedSource;
+use crate::lockfile::{LockedSource, OverrideEntry, OverrideSource};
 use crate::shared::failure::FailureKind;
 use crate::shared::fs_atomic::FsError;
 
@@ -146,22 +147,55 @@ impl TryFrom<RawPackageHistoryEntry> for PackageHistoryEntry {
     }
 }
 
+/// What a build validated besides its target and installable. Another target's
+/// overrides are not part of it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LockPairIdentity {
+pub(crate) struct BuildIdentity {
     #[serde(deserialize_with = "deserialize_blake3_digest")]
     flake_lock_blake3: String,
     #[serde(deserialize_with = "deserialize_blake3_digest")]
-    nfu_lock_blake3: String,
+    overrides_blake3: String,
+    #[serde(deserialize_with = "deserialize_blake3_digest")]
+    source_blake3: String,
 }
 
-impl LockPairIdentity {
-    pub(crate) fn new(flake: &str, nfu: &str) -> Self {
-        Self {
+impl BuildIdentity {
+    /// `overrides` are the target's own. `source_blake3` is the digest of the
+    /// tracked files that were built.
+    pub(crate) fn new(
+        flake: &str,
+        overrides: &BTreeMap<String, OverrideEntry>,
+        source_blake3: String,
+    ) -> Result<Self> {
+        // Why a package was overridden does not change what is built.
+        let sources: BTreeMap<&String, &OverrideSource> = overrides
+            .iter()
+            .map(|(package, entry)| (package, &entry.source))
+            .collect();
+        Ok(Self {
             flake_lock_blake3: blake3::hash(flake.as_bytes()).to_hex().to_string(),
-            nfu_lock_blake3: blake3::hash(nfu.as_bytes()).to_hex().to_string(),
-        }
+            overrides_blake3: blake3::hash(&serde_json::to_vec(&sources)?)
+                .to_hex()
+                .to_string(),
+            source_blake3,
+        })
     }
+
+    /// Whether both name the same pins and overrides, whatever the source.
+    pub(crate) fn same_pair(&self, other: &Self) -> bool {
+        self.flake_lock_blake3 == other.flake_lock_blake3
+            && self.overrides_blake3 == other.overrides_blake3
+    }
+}
+
+/// How the history knows an identity for a target and installable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Validation {
+    Validated,
+    /// The pins and overrides were validated with another source.
+    SourceChanged,
+    Unknown,
 }
 
 fn deserialize_blake3_digest<'de, D: serde::Deserializer<'de>>(
@@ -192,7 +226,7 @@ pub(crate) struct ApprovedBuildRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) installable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) lock_pair: Option<LockPairIdentity>,
+    pub(crate) identity: Option<BuildIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) commit: Option<String>,
     pub(crate) primary_input: String,
@@ -244,12 +278,12 @@ pub(crate) trait HistoryReadPort {
         format!("no package history available for primary '{primary}'")
     }
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>>;
-    fn has_validation(
+    fn validation(
         &self,
         target: &str,
         installable: &str,
-        pair: &LockPairIdentity,
-    ) -> Result<bool>;
+        identity: &BuildIdentity,
+    ) -> Result<Validation>;
     fn fingerprint(&self) -> Result<Option<String>>;
 }
 

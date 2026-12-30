@@ -1,4 +1,4 @@
-use crate::history::LockPairIdentity;
+use crate::history::{BuildIdentity, Validation};
 
 use super::workspace::GitWorkspacePort;
 use super::{
@@ -26,16 +26,19 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .history
             .latest_for_target(&target.name)?
             .map(|r| r.validated_at);
+        let active_overrides = nfu_lock.effective_overrides(&target.name);
         let lock_pair_status = match (locks.flake.as_deref(), locks.nfu.as_deref()) {
-            (Some(flake), Some(overrides)) => {
-                let pair = LockPairIdentity::new(flake, overrides);
-                if self
-                    .history
-                    .has_validation(&target.name, &target.build_installable(), &pair)?
-                {
-                    LockPairStatus::Validated
-                } else {
-                    LockPairStatus::Pending
+            (Some(flake), Some(_)) => {
+                let source = repo.tracked_tree_fingerprint(&config.lock_file)?;
+                let identity = BuildIdentity::new(flake, &active_overrides, source)?;
+                match self.history.validation(
+                    &target.name,
+                    &target.build_installable(),
+                    &identity,
+                )? {
+                    Validation::Validated => LockPairStatus::Validated,
+                    Validation::SourceChanged => LockPairStatus::SourceChanged,
+                    Validation::Unknown => LockPairStatus::Pending,
                 }
             }
             _ => LockPairStatus::Missing,
@@ -44,7 +47,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .diagnostics
             .existing_path()
             .map(|path| path.to_string_lossy().into_owned());
-        let active_overrides = nfu_lock.effective_overrides(&target.name);
         let active_count = active_overrides.len();
 
         Ok(StatusReport {

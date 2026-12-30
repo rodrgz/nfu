@@ -210,96 +210,104 @@ impl WorktreeHandle for WorktreeGuard {
     }
 
     fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String, GitError> {
-        let stage_args = ["ls-files", "-z", "--stage"];
-        let stage_out = super::run_git(&self.path, &stage_args)?;
-        if !stage_out.status.success() {
-            return Err(super::command_failed(&stage_args, &stage_out));
-        }
-        let diff_args = ["diff", "--name-only", "-z", "--"];
-        let diff_out = super::run_git(&self.path, &diff_args)?;
-        if !diff_out.status.success() {
-            return Err(super::command_failed(&diff_args, &diff_out));
-        }
-        let modified: HashSet<&[u8]> = diff_out
-            .stdout
-            .split(|&b| b == 0)
-            .filter(|entry| !entry.is_empty())
-            .collect();
+        tracked_tree_fingerprint(&self.path, lock_file)
+    }
+}
 
-        let lock_bytes = lock_file.as_bytes();
-        let mut entries: Vec<(&[u8], &[u8], &[u8])> = Vec::new();
-        for record in stage_out
-            .stdout
-            .split(|&b| b == 0)
-            .filter(|entry| !entry.is_empty())
-        {
-            let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
-                return Err(GitError::Message(
-                    "unexpected git ls-files --stage output: missing tab".into(),
-                ));
-            };
-            let meta = &record[..tab_pos];
-            let path = &record[tab_pos + 1..];
-            if path == b"flake.lock" || path == lock_bytes {
-                continue;
-            }
-            let mut parts = meta.split(|&b| b == b' ');
-            let (Some(mode), Some(sha)) = (parts.next(), parts.next()) else {
-                return Err(GitError::Message(
-                    "unexpected git ls-files --stage metadata".into(),
-                ));
-            };
+/// Digest of the tracked files as they are in `root`, without the two locks.
+/// Submodules are left out, as Nix leaves them out of the source.
+pub(super) fn tracked_tree_fingerprint(root: &Path, lock_file: &str) -> Result<String, GitError> {
+    let stage_args = ["ls-files", "-z", "--stage"];
+    let stage_out = super::run_git(root, &stage_args)?;
+    if !stage_out.status.success() {
+        return Err(super::command_failed(&stage_args, &stage_out));
+    }
+    let diff_args = ["diff", "--name-only", "-z", "--"];
+    let diff_out = super::run_git(root, &diff_args)?;
+    if !diff_out.status.success() {
+        return Err(super::command_failed(&diff_args, &diff_out));
+    }
+    let modified: HashSet<&[u8]> = diff_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+
+    let lock_bytes = lock_file.as_bytes();
+    let mut entries: Vec<(&[u8], &[u8], &[u8])> = Vec::new();
+    for record in stage_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+            return Err(GitError::Message(
+                "unexpected git ls-files --stage output: missing tab".into(),
+            ));
+        };
+        let meta = &record[..tab_pos];
+        let path = &record[tab_pos + 1..];
+        if path == b"flake.lock" || path == lock_bytes {
+            continue;
+        }
+        let mut parts = meta.split(|&b| b == b' ');
+        let (Some(mode), Some(sha)) = (parts.next(), parts.next()) else {
+            return Err(GitError::Message(
+                "unexpected git ls-files --stage metadata".into(),
+            ));
+        };
+        if mode != b"160000" {
             entries.push((path, mode, sha));
         }
-        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-
-        let mut hasher = blake3::Hasher::new();
-        let mut hash_entry = |path: &[u8], mode: &[u8], sha: &[u8]| {
-            hasher.update(&(path.len() as u64).to_le_bytes());
-            hasher.update(path);
-            hasher.update(&(mode.len() as u64).to_le_bytes());
-            hasher.update(mode);
-            hasher.update(&(sha.len() as u64).to_le_bytes());
-            hasher.update(sha);
-        };
-
-        for (path, mode, sha) in entries {
-            if !modified.contains(path) {
-                hash_entry(path, mode, sha);
-                continue;
-            }
-            let rel_os = OsStr::from_bytes(path);
-            let full_path = self.path.join(rel_os);
-            let metadata = match fs::symlink_metadata(&full_path) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(FsError::new("inspect tracked file", full_path, err).into()),
-            };
-            if metadata.is_symlink() {
-                let target = fs::read_link(&full_path)
-                    .map_err(|err| FsError::new("read symbolic link", &full_path, err))?;
-                let mut temp = NamedTempFile::new()
-                    .map_err(|err| FsError::new("stage symlink target", &full_path, err))?;
-                temp.write_all(target.as_os_str().as_bytes())
-                    .map_err(|err| FsError::new("write symlink target", temp.path(), err))?;
-                temp.flush()
-                    .map_err(|err| FsError::new("flush symlink target", temp.path(), err))?;
-                let computed = hash_git_object(&self.path, temp.path().as_os_str(), true)?;
-                hash_entry(path, b"120000", &computed);
-            } else if metadata.is_file() {
-                let effective_mode: &[u8] = if metadata.permissions().mode() & 0o111 != 0 {
-                    b"100755"
-                } else {
-                    b"100644"
-                };
-                let computed = hash_git_object(&self.path, rel_os, false)?;
-                hash_entry(path, effective_mode, &computed);
-            } else {
-                hash_entry(path, mode, sha);
-            }
-        }
-        Ok(hasher.finalize().to_hex().to_string())
     }
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let mut hasher = blake3::Hasher::new();
+    let mut hash_entry = |path: &[u8], mode: &[u8], sha: &[u8]| {
+        hasher.update(&(path.len() as u64).to_le_bytes());
+        hasher.update(path);
+        hasher.update(&(mode.len() as u64).to_le_bytes());
+        hasher.update(mode);
+        hasher.update(&(sha.len() as u64).to_le_bytes());
+        hasher.update(sha);
+    };
+
+    for (path, mode, sha) in entries {
+        if !modified.contains(path) {
+            hash_entry(path, mode, sha);
+            continue;
+        }
+        let rel_os = OsStr::from_bytes(path);
+        let full_path = root.join(rel_os);
+        let metadata = match fs::symlink_metadata(&full_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(FsError::new("inspect tracked file", full_path, err).into()),
+        };
+        if metadata.is_symlink() {
+            let target = fs::read_link(&full_path)
+                .map_err(|err| FsError::new("read symbolic link", &full_path, err))?;
+            let mut temp = NamedTempFile::new()
+                .map_err(|err| FsError::new("stage symlink target", &full_path, err))?;
+            temp.write_all(target.as_os_str().as_bytes())
+                .map_err(|err| FsError::new("write symlink target", temp.path(), err))?;
+            temp.flush()
+                .map_err(|err| FsError::new("flush symlink target", temp.path(), err))?;
+            let computed = hash_git_object(root, temp.path().as_os_str(), true)?;
+            hash_entry(path, b"120000", &computed);
+        } else if metadata.is_file() {
+            let effective_mode: &[u8] = if metadata.permissions().mode() & 0o111 != 0 {
+                b"100755"
+            } else {
+                b"100644"
+            };
+            let computed = hash_git_object(root, rel_os, false)?;
+            hash_entry(path, effective_mode, &computed);
+        } else {
+            hash_entry(path, mode, sha);
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn hash_git_object(cwd: &Path, path: &OsStr, no_filters: bool) -> Result<Vec<u8>, GitError> {

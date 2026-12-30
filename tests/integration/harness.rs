@@ -1,7 +1,7 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -954,31 +954,37 @@ pub(super) fn removal_reason<'a>(report: &'a serde_json::Value, package: &str) -
         .unwrap()
 }
 
+/// Starts `stage` and returns once it waits in its worktree for `resume-<stage>`.
+pub(super) fn pause_at(h: &TestHarness, stage: &str, pause_flag: &str) -> Child {
+    h.set_state(pause_flag, "1");
+    let mut child = h
+        .nfu_command(&[stage, "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let marker = h.state_dir.join("active-worktree");
+    let started = Instant::now();
+    while !marker.is_file() {
+        if started.elapsed() > Duration::from_secs(10) || child.try_wait().unwrap().is_some() {
+            h.set_state(&format!("resume-{stage}"), "1");
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "no {stage} worktree at hook: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child
+}
+
 pub(super) fn verify_concurrent_base_changes(stage: &str, pause_flag: &str) {
-    for changed in ["HEAD", "flake.lock", "nfu.lock"] {
+    for changed in ["HEAD", "flake.lock", "nfu.lock", "nfu.toml"] {
         let h = TestHarness::new(&format!("{stage}-race-{changed}"));
         h.set_next_flake_lock("rev-prepared", "sha256-prepared=", "other-prepared");
-        h.set_state(pause_flag, "1");
-        let mut child = h
-            .nfu_command(&[stage, "--json"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let marker = h.state_dir.join("active-worktree");
-        let started = Instant::now();
-        while !marker.is_file() {
-            if started.elapsed() > Duration::from_secs(10) || child.try_wait().unwrap().is_some() {
-                h.set_state(&format!("resume-{stage}"), "1");
-                let _ = child.kill();
-                let out = child.wait_with_output().unwrap();
-                panic!(
-                    "no {stage} worktree at hook: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        let child = pause_at(&h, stage, pause_flag);
         if changed == "HEAD" {
             h.git(&[
                 "commit",

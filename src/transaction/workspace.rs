@@ -122,6 +122,9 @@ pub(crate) trait GitWorkspacePort {
     fn has_submodules(&self) -> Result<bool>;
     fn is_file_dirty(&self, path: &str) -> Result<bool>;
     fn dirty_tracked_files(&self) -> Result<Vec<TrackedFileChange>>;
+    /// The checkout's counterpart of `WorktreeHandle::tracked_tree_fingerprint`:
+    /// both give the same digest for the same tracked files.
+    fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String>;
     fn capture_snapshot(&self, lock_file: &str) -> Result<Self::Snapshot>;
     fn snapshot_head<'a>(&self, snapshot: &'a Self::Snapshot) -> &'a str;
     fn verify_snapshot_contents(

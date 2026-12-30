@@ -4,9 +4,8 @@ use std::path::PathBuf;
 
 use super::harness::{
     FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, archive_fixture, history_path,
-    history_records, json_failure, json_success, make_flake_lock, nix_calls, rewrite_config,
-    stable_override_bytes, success, target_realizations, verify_concurrent_base_changes,
-    write_stable_override,
+    history_records, json_failure, json_success, make_flake_lock, nix_calls, pause_at,
+    rewrite_config, stable_override_bytes, success, target_realizations, write_stable_override,
 };
 
 #[test]
@@ -329,8 +328,32 @@ fn build_readonly_history_fails_before_mutating_locks() {
 }
 
 #[test]
-fn build_rejects_concurrent_base_changes() {
-    verify_concurrent_base_changes("build", "block-build");
+fn build_records_what_it_built_when_the_checkout_changes() {
+    for (changed, expected) in [
+        ("HEAD", "validated"),
+        ("flake.lock", "pending"),
+        ("nfu.lock", "pending"),
+        ("flake.nix", "source-changed"),
+    ] {
+        let h = TestHarness::new(&format!("build-race-{changed}"));
+        let child = pause_at(&h, "build", "block-build");
+        let path = h.repo_dir.join(changed);
+        match changed {
+            "HEAD" => {
+                h.git(&["commit", "--allow-empty", "-m", "test: advance HEAD"]);
+            }
+            "nfu.lock" => write_stable_override(&h, "qutebrowser"),
+            _ => {
+                let edited = fs::read_to_string(&path).unwrap() + "\n  \n";
+                fs::write(&path, edited).unwrap();
+            }
+        }
+        h.set_state("resume-build", "1");
+        json_success(child.wait_with_output().unwrap());
+        assert_eq!(history_records(&h).len(), 1, "{changed}");
+        let status = json_success(h.run_nfu(&["status", "--json"]));
+        assert_eq!(status["lockPairStatus"], expected, "{changed}");
+    }
 }
 
 #[test]
@@ -705,11 +728,12 @@ fn build_receipt_matches_exact_pair_and_installable() {
     let flake_hash = blake3::hash(h.read_flake_lock().as_bytes())
         .to_hex()
         .to_string();
-    let nfu_hash = blake3::hash(h.read_nfu_lock().as_bytes())
-        .to_hex()
-        .to_string();
+    let identity = &receipt["identity"];
+    assert_eq!(identity["flakeLockBlake3"], flake_hash);
+    // The target has no overrides.
     assert_eq!(
-        receipt["lockPair"],
-        serde_json::json!({"flakeLockBlake3":flake_hash,"nfuLockBlake3":nfu_hash})
+        identity["overridesBlake3"],
+        blake3::hash(b"{}").to_hex().to_string()
     );
+    assert_eq!(identity["sourceBlake3"].as_str().map(str::len), Some(64));
 }

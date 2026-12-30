@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::history::{
-    ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
-    LastKnownGood, LockPairIdentity, PreparedHistoryAppend,
+    ApprovedBuildRecord, BuildIdentity, HistoryCommitError, HistoryError, HistoryLedgerPort,
+    HistoryReadPort, LastKnownGood, PreparedHistoryAppend, Validation,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
 use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
@@ -222,6 +222,10 @@ impl GitWorkspacePort for MemoryWorkspace {
             .any(|dirty| dirty == std::path::Path::new(path)))
     }
 
+    fn tracked_tree_fingerprint(&self, _: &str) -> GitResult<String> {
+        Ok("tree".to_owned())
+    }
+
     fn capture_snapshot(&self, _: &str) -> GitResult<Self::Snapshot> {
         self.head_sha()
     }
@@ -347,17 +351,22 @@ impl HistoryReadPort for MemoryHistory {
             .cloned())
     }
 
-    fn has_validation(
+    fn validation(
         &self,
         target: &str,
         installable: &str,
-        pair: &LockPairIdentity,
-    ) -> std::result::Result<bool, HistoryError> {
-        Ok(self.records.iter().any(|record| {
+        identity: &BuildIdentity,
+    ) -> std::result::Result<Validation, HistoryError> {
+        let validated = self.records.iter().any(|record| {
             record.target == target
                 && record.installable.as_deref() == Some(installable)
-                && record.lock_pair.as_ref() == Some(pair)
-        }))
+                && record.identity.as_ref() == Some(identity)
+        });
+        Ok(if validated {
+            Validation::Validated
+        } else {
+            Validation::Unknown
+        })
     }
 
     fn fingerprint(&self) -> std::result::Result<Option<String>, HistoryError> {
@@ -757,7 +766,7 @@ fn seeded_history(target: &str) -> MemoryHistory {
         commit: None,
         primary_input: "nixpkgs".to_string(),
         installable: None,
-        lock_pair: None,
+        identity: None,
         primary_locked: Some(base.root_input_locked("nixpkgs").unwrap()),
         packages: BTreeMap::new(),
     });
@@ -1096,7 +1105,8 @@ fn build_history_record_requires_resolvable_input_override() {
     let flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
     let config = config();
     let target = config.select_target(None).unwrap();
-    let identity = LockPairIdentity::new(FLAKE_LOCK_WITH_SECONDARY, "{}");
+    let identity =
+        BuildIdentity::new(FLAKE_LOCK_WITH_SECONDARY, &BTreeMap::new(), "0".repeat(64)).unwrap();
     let packages = vec![ManagedPackage {
         attr: "editor".to_string(),
         check_attr: "check".to_string(),

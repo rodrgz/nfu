@@ -128,6 +128,13 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             return Ok(preview.candidate.report);
         }
 
+        // The policy that chose these overrides must still be the one on disk.
+        let config_path = repo.root().join("nfu.toml");
+        if repo.read_file(&config_path)?.as_deref() != Some(raw_config.as_str()) {
+            return Err(TransactionError::failure(
+                "nfu.toml changed concurrently; aborting transaction",
+            ));
+        }
         let outcome = write_lock_pair(
             repo,
             Some(&snapshot),

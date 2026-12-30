@@ -153,12 +153,18 @@ details.
 | `lockPairStatus` | Meaning |
 | --- | --- |
 | `missing` | At least one lockfile is absent. |
-| `pending` | Both files exist, but local history has no matching build. |
-| `validated` | Local history records a successful build for this target, installable, and exact lock pair. |
+| `pending` | Both files exist, but local history has no matching build of this target. |
+| `source-changed` | The target was built with these pins and overrides, and a tracked file changed since. |
+| `validated` | Local history records a successful build of this target and installable with these pins, overrides and tracked files. |
 
-A fresh clone can report `pending` for locks built elsewhere. A previously
-validated pair can still show `validated` after changes to other files.
-Run `nfu build` to check the current source and configuration.
+A build is matched on `flake.lock`, the target's own overrides, and the
+tracked files. Another target's overrides don't count, and neither does the
+`reason` or `detail` of an override. The tracked files are what Nix sees: they
+include `nfu.toml`, and not untracked files or submodules.
+
+A fresh clone can report `pending` for locks built elsewhere. So does a build
+recorded by an earlier `nfu`, which didn't record the source. Run `nfu build`
+again in both cases.
 
 ### Flags and automation
 
@@ -617,15 +623,19 @@ or 143. A second signal kills the running command and exits at once with 128
 plus its own number. The next run removes any worktree left behind in this
 repository.
 
-Before writing, `nfu` rechecks `HEAD` and both locks for concurrent edits.
-It writes each file separately. If the second write fails, it tries to
+Before writing, `update` rechecks `HEAD`, both locks and `nfu.toml` for
+concurrent edits, and `rollback` rechecks `HEAD` and both locks. `build` does
+not stop if the checkout changes while it runs: it records what it built, and
+`status` compares that with the checkout.
+`nfu` writes each file separately. If the second write fails, it tries to
 restore the first file and reports any recovery failure. Check both files
 if a write is interrupted.
 
 Preparation can evaluate the target and inspect its build plan. Only a
 successful build records a validation receipt. It includes the target,
-installable, and BLAKE3 digests of the exact lockfile contents
-(`flakeLockBlake3` and `nfuLockBlake3`). History also records which source
+installable, and BLAKE3 digests of `flake.lock` (`flakeLockBlake3`), of the
+target's overrides (`overridesBlake3`) and of the tracked files that were
+built (`sourceBlake3`). History also records which source
 each managed package used. A validated earlier release can become the last
 known good source. A secondary build preserves the previous primary record.
 

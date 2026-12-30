@@ -253,6 +253,8 @@ pub(crate) enum LockPairStatus {
     Missing,
     Pending,
     Validated,
+    /// Validated for this target, and the source changed later.
+    SourceChanged,
 }
 
 impl LockPairStatus {
@@ -261,6 +263,7 @@ impl LockPairStatus {
             Self::Missing => "missing",
             Self::Pending => "pending",
             Self::Validated => "validated",
+            Self::SourceChanged => "source-changed",
         }
     }
 }

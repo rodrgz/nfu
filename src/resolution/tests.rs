@@ -2,8 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::history::{
-    ApprovedBuildRecord, HistoryCommitError, HistoryError, HistoryLedgerPort, HistoryReadPort,
-    LastKnownGood, LockPairIdentity, PreparedHistoryAppend,
+    ApprovedBuildRecord, BuildIdentity, HistoryCommitError, HistoryError, HistoryLedgerPort,
+    HistoryReadPort, LastKnownGood, PreparedHistoryAppend, Validation,
 };
 use crate::lockfile::{
     FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideReason, OverrideSource,
@@ -307,8 +307,8 @@ impl HistoryReadPort for TestHistory {
         Ok(None)
     }
 
-    fn has_validation(&self, _: &str, _: &str, _: &LockPairIdentity) -> Result<bool, HistoryError> {
-        Ok(false)
+    fn validation(&self, _: &str, _: &str, _: &BuildIdentity) -> Result<Validation, HistoryError> {
+        Ok(Validation::Unknown)
     }
 }
 
