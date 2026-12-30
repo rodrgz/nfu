@@ -7,7 +7,10 @@ paths. Re-record from a real run when Nix changes its messages; do not edit by h
 Each command was `nix build --dry-run --log-format raw` against a throwaway store,
 except `cache-failed-exit-1`, which also used a cache that only fails on narinfo,
 and the two `builder-failure` files, real `nix build` runs of a derivation whose
-builder exits 1.
+builder exits 1, and the two `unlocked-input` files, real `nix flake update --option
+warn-dirty true` runs of Nix 2.34.9 and 2.36.1 with uncommitted changes in a
+`git+file` input and in the flake itself; their repositories are renamed
+`/fixture/b` and `/fixture/main`.
 
 | File | Exit | Situation |
 | --- | --- | --- |
@@ -23,3 +26,5 @@ builder exits 1.
 | `disk-full-writing.stderr` | 1 | The disk fills up while `nix eval` adds a path to the store |
 | `builder-failure.stderr` | 1 | A builder fails; its log quotes a retry note |
 | `builder-failure-verbose.stderr` | 1 | The same with `-L`; its log says "retrying in" |
+| `unlocked-input-2.34.stderr` | 0 | Nix does not write `flake.lock` |
+| `unlocked-input-2.36.stderr` | 0 | The same |

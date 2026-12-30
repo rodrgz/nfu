@@ -243,27 +243,38 @@ impl FlakeInspectorPort for NixCliAdapter {
     }
 
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure> {
-        let mut args = Vec::with_capacity(3 + inputs.len());
-        args.extend(["flake", "update"]);
+        // Nix reports a lock that it did not write only with `warn-dirty` on.
+        let mut args = Vec::with_capacity(6 + inputs.len());
+        args.extend(["flake", "update", "--option", "warn-dirty", "true"]);
         if !inputs.is_empty() {
             args.push("--");
             args.extend(inputs.iter().map(String::as_str));
         }
-        let output = run_process(cwd, "nix", &args, false)?;
+        let mut output = run_process(cwd, "nix", &args, false)?;
+        output.stderr = without_dirty_warning(&output.stderr, cwd);
         let (stdout, stderr) = check_command_output(
             || format_command("nix", &args),
             &output,
             None,
             NetworkCheckMode::AlsoWarnOnSuccess,
         )?;
-        if let Some(warning) = unmatched_flake_input_warning(&stderr) {
+        let problem = unmatched_flake_input_warning(&stderr).or_else(|| {
+            unlocked_input(&stderr).map(|input| {
+                format!(
+                    "Nix did not write flake.lock, because the input '{input}' is not locked, \
+                     usually for having uncommitted changes; commit them there, or update the \
+                     other inputs by name with --input, which needs flake.lock to have this one"
+                )
+            })
+        });
+        if let Some(summary) = problem {
             return Err(NixFailure {
                 kind: NixFailureKind::EvalOrBuildFailure,
                 command: format_command("nix", &args),
                 exit_code: output.status.code(),
                 stdout,
                 stderr,
-                summary: warning,
+                summary,
             });
         }
         Ok(())
@@ -890,6 +901,31 @@ fn unmatched_flake_input_warning(stderr: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The input for which Nix gave up on writing `flake.lock` while still exiting
+/// successfully, so that the old pins would pass for unchanged.
+fn unlocked_input(stderr: &str) -> Option<&str> {
+    stderr.lines().find_map(|line| {
+        let flake = line
+            .trim()
+            .strip_prefix("warning: not writing lock file of flake ")?;
+        let (_, input) = flake.split_once(" because it has an unlocked input ('")?;
+        input.strip_suffix("')")
+    })
+}
+
+/// Drops what `warn-dirty` says about nfu's own worktree, which holds the
+/// uncommitted changes of the checkout.
+fn without_dirty_warning(stderr: &[u8], worktree: &Path) -> Vec<u8> {
+    let root = fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    let warning = format!("warning: Git tree '{}' is dirty", root.display());
+    stderr
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| line.trim_ascii_end() != warning.as_bytes())
+        .flatten()
+        .copied()
+        .collect()
+}
+
 fn parse_failure(command: &str, stdout: String, summary: String) -> NixFailure {
     NixFailure {
         kind: NixFailureKind::EvalOrBuildFailure,
@@ -1198,6 +1234,27 @@ error:
             .as_deref(),
             Some("warning: unable to download 'https://cache.nixos.org/a': timeout")
         );
+    }
+
+    #[test]
+    fn finds_the_input_that_kept_real_nix_from_writing_the_lock() {
+        for stderr in [
+            nix_output!("unlocked-input-2.34"),
+            nix_output!("unlocked-input-2.36"),
+        ] {
+            assert_eq!(
+                unlocked_input(stderr),
+                Some("git+file:///fixture/b"),
+                "{stderr}"
+            );
+            // Only the warning about the worktree goes away.
+            let kept = without_dirty_warning(stderr.as_bytes(), Path::new("/fixture/main"));
+            let kept = String::from_utf8(kept).expect("UTF-8");
+            assert!(!kept.contains("'/fixture/main' is dirty"), "{kept}");
+            assert!(kept.contains("'/fixture/b' is dirty"), "{kept}");
+            assert_eq!(kept.lines().count(), stderr.lines().count() - 1);
+        }
+        assert_eq!(unlocked_input("warning: updating lock file\n"), None);
     }
 
     #[test]

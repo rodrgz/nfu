@@ -1,0 +1,3 @@
+warning: Git tree '/fixture/main' is dirty
+warning: Git tree '/fixture/b' is dirty
+warning: not writing lock file of flake 'git+file:///fixture/main' because it has an unlocked input ('git+file:///fixture/b')

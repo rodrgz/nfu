@@ -98,6 +98,11 @@ You can run successive updates for different inputs without losing earlier
 uncommitted lock changes. Empty, flag-like, and unmatched input names fail
 before either lock changes. `--locked` conflicts with `--input`.
 
+`update` also fails when Nix can't write `flake.lock` because an input has
+uncommitted changes, such as a local `git+file` input. Commit them there, or
+refresh the other inputs with `--input`. The second way needs a `flake.lock`
+that already has that input.
+
 Without `--target`, `update` refreshes the inputs once, resolves every target
 against that `flake.lock`, and writes one pair of locks. If any target fails,
 nothing is written and the error names the target. Entries of targets that

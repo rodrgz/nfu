@@ -541,6 +541,47 @@ fn update_locked_validates_secondary_base_drv_path_even_with_separate_check_attr
 }
 
 #[test]
+fn an_input_that_keeps_nix_from_writing_the_lock_fails_the_update() {
+    let h = TestHarness::new("unlocked-input");
+    h.set_state(
+        "update-stderr",
+        include_str!("../fixtures/nix-output/unlocked-input-2.36.stderr"),
+    );
+    let before = (h.read_flake_lock(), h.read_nfu_lock());
+
+    for args in [
+        vec!["update", "--json"],
+        vec!["update", "--dry-run", "--json"],
+    ] {
+        let stderr = json_failure(h.run_nfu(&args), 1);
+        assert!(
+            stderr.contains(
+                "Nix did not write flake.lock, because the input 'git+file:///fixture/b' is not \
+                 locked"
+            ) && stderr.contains("commit them there")
+                && stderr.contains("--input"),
+            "{stderr}"
+        );
+        assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), before);
+        let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
+        let dirty: Vec<_> = log
+            .lines()
+            .filter(|line| line.ends_with("is dirty"))
+            .collect();
+        assert_eq!(dirty, ["warning: Git tree '/fixture/b' is dirty"], "{log}");
+    }
+
+    // Without a refresh there is nothing for Nix to write.
+    h.clear_state("nix-calls");
+    json_success(h.run_nfu(&["update", "--locked", "--json"]));
+    assert!(
+        nix_calls(&h)
+            .iter()
+            .all(|call| !call.starts_with("flake update"))
+    );
+}
+
+#[test]
 fn a_package_without_identity_is_explained_by_the_target() {
     let h = TestHarness::new("unidentified-package");
     rewrite_config(&h, |cfg| {
@@ -817,7 +858,9 @@ fn update_prepares_selected_input_without_realizing() {
     );
     let calls = nix_calls(&h);
     assert!(
-        calls.iter().any(|call| call == "flake update -- dep"),
+        calls
+            .iter()
+            .any(|call| call == "flake update --option warn-dirty true -- dep"),
         "{calls:?}"
     );
     assert_eq!(

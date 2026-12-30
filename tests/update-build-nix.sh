@@ -16,7 +16,7 @@ run_groups() {
   # Every case in run_case() belongs to one group.
   local groups=(
     "update_allows_ifd_by_default a_lock_from_another_version_is_replaced_by_the_printed_command build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
-    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back"
+    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back an_input_with_uncommitted_changes_fails_the_update"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
     "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
     # Slow: it waits for Nix to retry downloads.
@@ -2111,6 +2111,99 @@ PY
   echo "packages_that_do_not_evaluate_fall_back ok"
 )
 
+# Nix exits successfully without writing flake.lock when an input has
+# uncommitted changes, which must not pass for unchanged inputs.
+an_input_with_uncommitted_changes_fails_the_update() (
+  # Lix writes the lock instead, with the changed content and its hash.
+  if nix --version | grep -q Lix; then
+    echo "an_input_with_uncommitted_changes_fails_the_update skipped on Lix"
+    return 0
+  fi
+  local root="$TMP_ROOT/dirty-input" name
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local dir="$root/repo" log="$root/log"
+  for name in a b; do
+    init_git_repo "$root/$name"
+    printf '{ outputs = _: { name = "%s"; }; }\n' "$name" > "$root/$name/flake.nix"
+    git -C "$root/$name" add flake.nix
+    git -C "$root/$name" commit -q -m "chore: $name"
+  done
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs.a.url = "git+file://$root/a";
+  inputs.b.url = "git+file://$root/b";
+
+  outputs = { a, ... }: {
+    packages."$SYSTEM".default = derivation {
+      name = "nfu-dirty-input-\${a.name}"; system = "$SYSTEM";
+      builder = "/bin/sh"; args = [ "-c" "echo ok > \$out" ];
+    };
+  };
+}
+EOF
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+
+[inputs]
+primary = "a"
+
+[targets.default]
+type = "flake-attr"
+attr = "packages.$SYSTEM.default"
+checks = false
+
+[fallback]
+enable = false
+EOF
+  git -C "$dir" add flake.nix nfu.toml
+  (cd "$dir" && nix flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: init"
+
+  git -C "$root/a" commit -q --allow-empty -m "chore: a moves"
+  echo "# uncommitted" >> "$root/b/flake.nix"
+  # nfu's own worktree is then dirty as well.
+  echo "# uncommitted" >> "$dir/flake.nix"
+  local refused="Nix did not write flake.lock, because the input 'git+file://$root/b' is not locked"
+  local rc before
+  before="$(sha256sum "$dir/flake.lock")"
+  rc=0
+  (cd "$dir" && "$NFU_BIN" update) >"$log" 2>&1 || rc=$?
+  if [ "$rc" -ne 1 ] || ! grep -qF "$refused" "$log" || grep -qF "is dirty" "$log"; then
+    echo "update should have refused the dirty input, got exit $rc:" >&2
+    cat "$log" >&2
+    return 1
+  fi
+  [ "$before" = "$(sha256sum "$dir/flake.lock")" ]
+  if grep -F "is dirty" "$dir/.git/nfu/last-failure.log" | grep -qvF "'$root/b'"; then
+    echo "the failure log reports nfu's own worktree:" >&2
+    cat "$dir/.git/nfu/last-failure.log" >&2
+    return 1
+  fi
+
+  # The way out that the message names.
+  (cd "$dir" && "$NFU_BIN" update --input a) >"$log" 2>&1 || { cat "$log" >&2; return 1; }
+  if [ "$before" = "$(sha256sum "$dir/flake.lock")" ] || grep -qF "is dirty" "$log"; then
+    echo "update --input a should have moved a:" >&2
+    cat "$log" >&2
+    return 1
+  fi
+
+  # Without a lock there is nothing to keep for b.
+  git -C "$dir" rm -q -f flake.lock
+  git -C "$dir" commit -q -m "chore: no lock"
+  rc=0
+  (cd "$dir" && "$NFU_BIN" update) >"$log" 2>&1 || rc=$?
+  if [ "$rc" -ne 1 ] || ! grep -qF "$refused" "$log" || [ -e "$dir/flake.lock" ]; then
+    echo "update without a lock should have refused the dirty input, got exit $rc:" >&2
+    cat "$log" >&2
+    return 1
+  fi
+
+  echo "an_input_with_uncommitted_changes_fails_the_update ok"
+)
+
 run_case() {
   local name="$1"
   case "$name" in
@@ -2119,6 +2212,9 @@ run_case() {
       ;;
     packages_that_do_not_evaluate_fall_back)
       packages_that_do_not_evaluate_fall_back
+      ;;
+    an_input_with_uncommitted_changes_fails_the_update)
+      an_input_with_uncommitted_changes_fails_the_update
       ;;
     two_targets_share_pins_and_keep_their_own_validation)
       two_targets_share_pins_and_keep_their_own_validation

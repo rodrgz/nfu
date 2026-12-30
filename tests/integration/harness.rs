@@ -211,6 +211,16 @@ case "$sub" in
         exit 0
         ;;
       update)
+        if [ "${{1:-}} ${{2:-}} ${{3:-}}" != "--option warn-dirty true" ]; then
+          echo "fake nix: expected --option warn-dirty true" >&2
+          exit 99
+        fi
+        shift 3
+        if [ -f "$STATE_DIR/update-stderr" ]; then
+          # Exit 0 without writing the lock. The recorded flake is the worktree.
+          sed "s|/fixture/main|$(pwd -P)|g" "$STATE_DIR/update-stderr" >&2
+          exit 0
+        fi
         if [ -f "$STATE_DIR/check-update-inputs" ] && [ "$#" -gt 0 ]; then
           if [ "$1" != "--" ]; then
             echo "fake nix: expected -- separator before inputs" >&2
