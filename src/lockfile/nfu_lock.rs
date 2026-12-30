@@ -330,7 +330,7 @@ fn validate_override_entries(
     for (name, entry) in entries {
         match &entry.source {
             OverrideSource::Input { input } => {
-                if input.trim().is_empty() {
+                if input.is_empty() {
                     return Err(LockfileError::Invalid(format!(
                         "nfu.lock: override '{name}' in '{context}' with source 'input' must specify non-empty 'input'"
                     )));
@@ -471,13 +471,9 @@ mod tests {
 
     #[test]
     fn empty_input_override_is_rejected() {
-        for raw in [
-            r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"source":"input","input":"","reason":"cache-miss"}}}}}"#,
-            r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"source":"input","input":"   ","reason":"cache-miss"}}}}}"#,
-        ] {
-            let err = NfuLock::from_str(raw).expect_err("empty input must fail");
-            assert!(err.to_string().contains("non-empty 'input'"), "{err}");
-        }
+        let raw = r#"{"version":1,"targets":{"host":{"overrides":{"hello":{"source":"input","input":"","reason":"cache-miss"}}}}}"#;
+        let err = NfuLock::from_str(raw).expect_err("empty input must fail");
+        assert!(err.to_string().contains("non-empty 'input'"), "{err}");
     }
 
     #[test]
@@ -630,39 +626,5 @@ mod tests {
             locked.rev(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
-    }
-
-    #[test]
-    fn input_with_surrounding_unicode_whitespace_preserves_original_value() {
-        let raw = "{\"version\":1,\"targets\":{\"host\":{\"overrides\":{\"hello\":{\"source\":\"input\",\"reason\":\"cache-miss\",\"input\":\"\\u2003nixpkgs-stable\\u00a0\"}}}}}";
-        let lock = NfuLock::from_str(raw).expect("visible characters with surrounding whitespace");
-        assert!(matches!(
-            &lock.effective_overrides("host")["hello"].source,
-            OverrideSource::Input { input } if input == "\u{2003}nixpkgs-stable\u{00a0}"
-        ));
-    }
-
-    #[test]
-    fn unicode_whitespace_set_matches_rust_trim_definition() {
-        let expected_ws: [char; 25] = [
-            '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{0085}',
-            '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
-            '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
-            '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
-        ];
-        for ch in expected_ws {
-            assert!(ch.is_whitespace(), "U+{:04X} must be whitespace", ch as u32);
-            let mut s = String::new();
-            s.push(ch);
-            assert!(s.trim().is_empty());
-        }
-        for non_ws in ['\u{200B}', '\u{FEFF}', '\u{2014}', 'a'] {
-            assert!(!non_ws.is_whitespace());
-        }
-        #[cfg(not(miri))]
-        {
-            let all_ws: Vec<char> = ('\0'..=char::MAX).filter(|c| c.is_whitespace()).collect();
-            assert_eq!(all_ws.as_slice(), expected_ws.as_slice());
-        }
     }
 }

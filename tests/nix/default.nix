@@ -817,50 +817,6 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
-            targets.host.overrides.hello = {
-              source = "input";
-              reason = "cache-miss";
-              input = builtins.fromJSON ''"\u2003"'';
-            };
-          }
-        )).success;
-      message = "Unicode White_Space-only input must fail readLock on parsed attrsets";
-    }
-    {
-      condition =
-        !(builtins.tryEval (
-          nfuLib.readLock {
-            version = 1;
-            targets.host.overrides.hello = {
-              source = "input";
-              reason = "cache-miss";
-              input = builtins.fromJSON ''"\u00a0"'';
-            };
-          }
-        )).success;
-      message = "target-scoped Unicode White_Space-only input must fail readLock";
-    }
-    {
-      condition =
-        let
-          visible = builtins.fromJSON ''"\u2003nixpkgs-stable\u00a0"'';
-          parsed = nfuLib.readLock {
-            version = 1;
-            targets.host.overrides.hello = {
-              source = "input";
-              reason = "cache-miss";
-              input = visible;
-            };
-          };
-        in
-        parsed.targets.host.overrides.hello.input == visible;
-      message = "input with visible characters and surrounding Unicode White_Space must preserve exact value";
-    }
-    {
-      condition =
-        !(builtins.tryEval (
-          nfuLib.readLock {
-            version = 1;
             extra = null;
           }
         )).success;

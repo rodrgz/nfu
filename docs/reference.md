@@ -765,10 +765,9 @@ ones. Both reject unknown keys even when their value is `null`. The
 | `source = "last-known-good"` | `locked` |
 | `locked` | `type`, `owner`, `repo`, `rev`, `narHash`, `url`, `host`, `dir`, `ref`, `path` |
 
-An input name must contain at least one character outside Unicode
-`White_Space`. Both readers preserve valid names verbatim. Pinned sources
-require `type`, `narHash`, and the fields for their fetcher. A release also
-requires `rev`. See the [shared lock examples](../tests/fixtures/lock-v1)
+An input name can't be empty, and both readers keep it as written. Pinned
+sources require `type`, `narHash`, and the fields for their fetcher. A release
+also requires `rev`. See the [shared lock examples](../tests/fixtures/lock-v1)
 for valid and invalid variants.
 
 #### A lock that does not match

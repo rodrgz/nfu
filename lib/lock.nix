@@ -43,18 +43,7 @@ let
   allowedInputOverrideFields = commonOverrideFields ++ [ "input" ];
   allowedPinnedOverrideFields = commonOverrideFields ++ [ "locked" ];
 
-  unicodeWhitespace = builtins.fromJSON ''
-    ["\u0009","\u000a","\u000b","\u000c","\u000d","\u0020","\u0085","\u00a0","\u1680","\u2000","\u2001","\u2002","\u2003","\u2004","\u2005","\u2006","\u2007","\u2008","\u2009","\u200a","\u2028","\u2029","\u202f","\u205f","\u3000"]
-  '';
-
-  unicodeWhitespaceEmpty = map (_: "") unicodeWhitespace;
-
   isNonEmptyString = value: builtins.isString value && value != "";
-
-  isNonBlankString =
-    value:
-    builtins.isString value
-    && builtins.replaceStrings unicodeWhitespace unicodeWhitespaceEmpty value != "";
 
   assertAllowedKeys =
     path: allowed: attrs:
@@ -138,7 +127,7 @@ let
       let
         checked = validateCommonFields name (assertAllowedKeys path allowedInputOverrideFields entry);
       in
-      if !(builtins.hasAttr "input" checked) || !(isNonBlankString checked.input) then
+      if !(builtins.hasAttr "input" checked) || !(isNonEmptyString checked.input) then
         reject "override '${name}' with source 'input' must specify non-empty 'input'"
       else
         checked
