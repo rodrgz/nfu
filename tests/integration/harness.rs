@@ -394,6 +394,15 @@ case "$sub" in
       printf 'true\n'
       exit 0
     fi
+    # The whole target, asked why discovery could not name a package.
+    if echo "$all_args" | grep -q -- "--apply x: builtins\.seq x\.drvPath true$"; then
+      if [ -f "$STATE_DIR/target-eval-stderr" ]; then
+        cat "$STATE_DIR/target-eval-stderr" >&2
+        exit 1
+      fi
+      echo true
+      exit 0
+    fi
     if ! echo "$all_args" | grep -q -- "--apply" && echo "$all_args" | grep -q "hello\.drvPath"; then
       echo "error: unexpected hello.drvPath preflight" >&2
       exit 1

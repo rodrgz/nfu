@@ -518,6 +518,10 @@ impl PackageDiscoveryPort for MockNix<'_> {
         Ok(())
     }
 
+    fn check_target(&self, _: &Path, _: &TargetConfig) -> NixResult<()> {
+        Ok(())
+    }
+
     fn try_eval_module_spec(
         &self,
         _: &Path,

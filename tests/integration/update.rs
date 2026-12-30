@@ -541,6 +541,62 @@ fn update_locked_validates_secondary_base_drv_path_even_with_separate_check_attr
 }
 
 #[test]
+fn a_package_without_identity_is_explained_by_the_target() {
+    let h = TestHarness::new("unidentified-package");
+    rewrite_config(&h, |cfg| {
+        cfg.replace("mode = \"explicit\"", "mode = \"auto\"")
+            .replace("include = [\"qutebrowser\"]", "include = []")
+    });
+    h.set_state(
+        "partial-discovery",
+        r#"[{"attr":null,"checkAttr":null,"stage":"home.packages"}]"#,
+    );
+    let target_calls = || {
+        nix_calls(&h)
+            .iter()
+            .filter(|call| call.ends_with("--apply x: builtins.seq x.drvPath true"))
+            .count()
+    };
+    let log = h.repo_dir.join(".git/nfu/last-failure.log");
+
+    for command in ["update", "build"] {
+        h.set_state(
+            "target-eval-stderr",
+            "error:\n       \u{2026} while evaluating the target\n\n       error: 'thefuck' has been removed\n",
+        );
+        h.clear_state("nix-calls");
+        let stderr = json_failure(h.run_nfu(&[command, "--json"]), 1);
+        assert!(
+            stderr.contains("package identity is unknown: error: 'thefuck' has been removed; ")
+                && stderr.contains("list the packages in packages.include"),
+            "{command}: {stderr}"
+        );
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("while evaluating the target"),
+            "{command}"
+        );
+        assert_eq!(target_calls(), 1, "{command}");
+
+        h.clear_state("target-eval-stderr");
+        h.clear_state("nix-calls");
+        let stderr = json_failure(h.run_nfu(&[command, "--json"]), 1);
+        assert!(
+            stderr.contains("package identity is unknown; if one of the packages"),
+            "{command}: {stderr}"
+        );
+        assert_eq!(target_calls(), 1, "{command}");
+    }
+
+    h.clear_state("partial-discovery");
+    h.clear_state("nix-calls");
+    json_success(h.run_nfu(&["update", "--json"]));
+    json_success(h.run_nfu(&["build", "--json"]));
+    assert_eq!(target_calls(), 0);
+}
+
+#[test]
 fn update_requires_package_coverage_before_promoting_or_saving_preview() {
     let h = TestHarness::new("update-discovery-coverage");
     rewrite_config(&h, |cfg| {

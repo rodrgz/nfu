@@ -347,6 +347,10 @@ A package that fails to evaluate with a type error stops automatic discovery:
 fix it, or use explicit mode and list your packages, so that `nfu` can find it
 and use a fallback.
 
+A package that fails to evaluate can also leave discovery without its name,
+for example one that nixpkgs removed. `update` and `build` stop, and evaluate
+the target once more to report what Nix says about it.
+
 To customize a package, add a policy table. For a nested package, quote the
 attribute path as in `[packages.policy."kdePackages.kate"]`.
 

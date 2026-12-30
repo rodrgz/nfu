@@ -84,6 +84,17 @@ pub(super) fn eval_package(
     .map(drop)
 }
 
+/// Through `--apply`, because Nix reports a type error in an installable as a
+/// missing attribute.
+pub(super) fn check_target(cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
+    eval_json(
+        cwd,
+        &target.build_installable(),
+        Some("x: builtins.seq x.drvPath true"),
+    )
+    .map(drop)
+}
+
 /// Forces the package set without any package of its own choosing.
 pub(super) fn check_package_set(cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
     eval_json(

@@ -354,6 +354,10 @@ impl PackageDiscoveryPort for NixCliAdapter {
         inspect::check_package_set(cwd, target)
     }
 
+    fn check_target(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure> {
+        inspect::check_target(cwd, target)
+    }
+
     fn try_eval_module_spec(
         &self,
         cwd: &Path,

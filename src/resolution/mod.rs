@@ -161,6 +161,9 @@ pub(crate) trait PackageDiscoveryPort {
     /// Whether the target's package set evaluates on its own. It tells an error
     /// of one package, which `tryEval` can't catch, from a broken flake.
     fn check_package_set(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure>;
+    /// Evaluates what `build` would build, for Nix's own words on why discovery
+    /// could not name a package.
+    fn check_target(&self, cwd: &Path, target: &TargetConfig) -> Result<(), NixFailure>;
     fn try_eval_module_spec(
         &self,
         cwd: &Path,

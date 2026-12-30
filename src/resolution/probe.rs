@@ -267,12 +267,32 @@ fn with_way_out(
     mut error: NixFailure,
 ) -> NixFailure {
     if !error.aborts_resolution() && nix.check_package_set(cwd, target).is_ok() {
-        error.summary.push_str(
-            "; if one of the packages does not evaluate, fix it, or set packages.mode = \"explicit\" \
-             and list the packages in packages.include, so that nfu can find it and use a fallback",
-        );
+        error.summary.push_str(WAY_OUT);
     }
     error
+}
+
+const WAY_OUT: &str = "; if one of the packages does not evaluate, fix it, or set packages.mode = \"explicit\" \
+                       and list the packages in packages.include, so that nfu can find it and use a fallback";
+
+/// A package that discovery can't name is usually one that fails to evaluate,
+/// and only the whole target still says which one.
+fn unidentified(
+    nix: &dyn PackageDiscoveryPort,
+    cwd: &Path,
+    target: &TargetConfig,
+    mut failure: NixFailure,
+) -> NixFailure {
+    match nix.check_target(cwd, target) {
+        Err(error) if error.kind == NixFailureKind::Interrupted => return error,
+        Err(error) if error.kind == NixFailureKind::EvalOrBuildFailure => {
+            failure.summary = format!("{}: {}", failure.summary, error.summary);
+            failure.stderr = error.stderr;
+        }
+        _ => {}
+    }
+    failure.summary.push_str(WAY_OUT);
+    failure
 }
 
 /// Explicit discovery. A type error in one package fails the whole evaluation,
@@ -340,10 +360,9 @@ pub(super) fn recover_discovery(
                 format!("{}: {cause}", issue.describe(&target.name)),
             )
         };
-        let attr = issue
-            .attr
-            .as_ref()
-            .ok_or_else(|| unresolved("package identity is unknown"))?;
+        let attr = issue.attr.as_ref().ok_or_else(|| {
+            unidentified(nix, cwd, target, unresolved("package identity is unknown"))
+        })?;
         let check = required.entry(attr.clone()).or_default();
         if policy
             .policy

@@ -124,6 +124,10 @@ impl PackageDiscoveryPort for TestNix {
         Ok(())
     }
 
+    fn check_target(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
+        Ok(())
+    }
+
     fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
         self.preflight_calls.set(self.preflight_calls.get() + 1);
         self.preflight_results
@@ -1426,6 +1430,10 @@ attr = "nixosConfigurations.host"
             Ok(())
         }
 
+        fn check_target(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
+            Ok(())
+        }
+
         fn discovery_fingerprint(&self) -> String {
             "test-discovery".into()
         }
@@ -2124,6 +2132,10 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
 
     impl PackageDiscoveryPort for AutoDiscoveryNix {
         fn check_package_set(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
+            Ok(())
+        }
+
+        fn check_target(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
             Ok(())
         }
 
