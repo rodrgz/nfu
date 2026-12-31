@@ -1,21 +1,19 @@
 # Try a fallback with GNU Hello
 
-In a temporary Git repository, you'll build GNU Hello, make its Nix expression
-fail, and see `nfu` use the last successful build. Then you'll fix the
-expression and watch the override disappear. You won't need to wait for a
-real cache miss or change your system configuration.
+Break `hello` in a temporary flake, build it from a fallback, then fix
+the expression and watch `nfu` remove the override.
 
 ## 1. Create the example
 
-You'll need Git with a commit identity, and Nix with `nix-command` and
-`flakes` enabled. Start a shell with `nfu` on your `PATH`.
+Check the [prerequisites](../README.md#getting-started) and make sure
+Git has a commit identity. Open a shell with `nfu`.
 
 ```bash
 nix shell github:rodrgz/nfu
 ```
 
-In that shell, create the [minimal example](../examples/minimal) in a new
-repository. Keep your terminal there for the rest of the tutorial.
+Create the [example](../examples/minimal) in a temporary repository.
+Stay in that directory for the rest of the tutorial.
 
 ```bash
 cd "$(mktemp -d)"
@@ -23,15 +21,14 @@ git init -q
 nix flake init -t github:rodrgz/nfu
 ```
 
-The example targets `x86_64-linux`. On another supported system, replace
-`x86_64-linux` in both `flake.nix` and `nfu.toml` with the output of
+The template targets `x86_64-linux`. If you use another supported system,
+replace `x86_64-linux` in both `flake.nix` and `nfu.toml` with the output of
 `nix eval --impure --raw --expr builtins.currentSystem`.
 
-## 2. Record a working version
+## 2. Record a successful build
 
-The example already contains an overlay, an empty `nfu.lock`, and a
-[configuration](../examples/minimal/nfu.toml) that manages `hello`. Stage
-these files so Nix sees them, lock the inputs, and create the first commit.
+Build `hello` once so the [configured fallback](../examples/minimal/nfu.toml),
+`last_known_good`, has a working revision to try.
 
 ```bash
 git add flake.nix nfu.toml nfu.lock
@@ -42,29 +39,27 @@ nfu build
 nfu status
 ```
 
-Look for `Lock pair: validated` and `0 active overrides`. The successful build
-gives `last_known_good` a working source for `hello` in this repository.
+Look for `Lock pair: validated` and `0 active overrides`.
 
-## 3. Make the primary package fail
+## 3. Break the primary package
 
-In `flake.nix`, insert this line immediately after `overlays = [`, before the
-`nfu.lib.mkOverlay` entry.
+In `flake.nix`, insert this line immediately after `overlays = [`, before
+the `nfu.lib.mkOverlay` entry.
 
 ```nix
 (_final: _prev: { hello = throw "Demo failure"; })
 ```
 
-This overlay breaks `hello` locally. The original package at the pinned
-revision still works. Keep the input pins fixed so you can see what changes
-in `nfu.lock` alone.
+Preview the override with the input revisions fixed.
 
 ```bash
 nfu update --locked --dry-run
 git diff -- flake.lock nfu.lock
 ```
 
-The preview reports `[opened] hello`, but the lock diff is empty. Apply that
-preview and inspect the result.
+The preview reports `[opened] hello`. The diff is empty.
+
+## 4. Apply and build the fallback
 
 ```bash
 nfu update --locked
@@ -72,9 +67,10 @@ git diff -- flake.lock nfu.lock
 nfu status
 ```
 
-Only `nfu.lock` changes. Look for `"source": "last-known-good"` and
-`"reason": "eval-failure"`. The lock pair is now `pending`. Build it and
-run the executable.
+Only `nfu.lock` changes. Look for `"reason": "eval-failure"` and
+`"source": "last-known-good"`. The lock pair is now `pending`.
+
+Build the target and run the executable through the `result` link.
 
 ```bash
 nfu build --out-link result
@@ -82,14 +78,13 @@ nfu build --out-link result
 nfu status
 ```
 
-Look for `Hello, world!`, a `validated` pair, and one active override. The
-Nix overlay imports `hello` from the recorded source, bypassing the failing
-definition.
+The program prints `Hello, world!` because the fallback imports `hello`
+without the failing overlay. Look for `Lock pair: validated` and
+`1 active override`.
 
-## 4. Recover the primary package
+## 5. Restore the primary package
 
-Remove just the line containing `Demo failure` from `flake.nix`. Recheck
-the same input pins.
+Remove the `Demo failure` line from `flake.nix` and recheck the same pins.
 
 ```bash
 nfu update --locked
@@ -98,8 +93,8 @@ nfu build
 nfu status
 ```
 
-The update reports `[removed] hello`. Both locks match the initial commit,
-and the build uses the primary package again.
+The update reports `[removed] hello`. Both lockfiles match the initial
+commit, and `nfu status` shows `0 active overrides`.
 
-For your own flake, follow the [NixOS setup](../README.md#getting-started)
-or the [standalone flake guide](reference.md#standalone-flakes).
+Next, [configure your own standalone flake](reference.md#standalone-flakes)
+or [set up a NixOS host](../README.md#getting-started).
