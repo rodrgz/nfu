@@ -535,6 +535,11 @@ fn an_unreadable_answer_of_nix_stops_the_run_without_blaming_a_package() {
             "[]",
             "not one answer for each package",
         ),
+        (
+            "What nfu asks about packages",
+            r#"[{"failed":"other"}]"#,
+            "data did not match any variant",
+        ),
     ] {
         let h = archive_fixture();
         rewrite_config(&h, |cfg| {

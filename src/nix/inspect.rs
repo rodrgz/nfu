@@ -10,11 +10,19 @@ use super::{eval_json, nix_string};
 
 pub(crate) const INSPECT_NIX: &str = include_str!("inspect.nix");
 
+/// The attribute that inspect.nix found not to evaluate.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FailedAttr {
+    Base,
+    Check,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Answer {
     Failed {
-        failed: String,
+        failed: FailedAttr,
     },
     #[serde(rename_all = "camelCase")]
     Evaluated {
@@ -47,10 +55,9 @@ pub(super) fn inspect_packages(
         .zip(packages)
         .map(|(answer, package)| match answer {
             Answer::Failed { failed } => Inspection::Failed {
-                attr: if failed == "check" {
-                    package.check_attr.clone()
-                } else {
-                    package.attr.clone()
+                attr: match failed {
+                    FailedAttr::Base => package.attr.clone(),
+                    FailedAttr::Check => package.check_attr.clone(),
                 },
             },
             Answer::Evaluated {
