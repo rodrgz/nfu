@@ -38,15 +38,16 @@ impl ProbeContext<'_> {
         installables: &[String],
         pkg: &ManagedPackage,
         source_label: &str,
-        step: &FallbackStep,
+        // `None` for the primary package.
+        step: Option<&FallbackStep>,
         prior_plan: Option<Result<super::DryRunPlan, NixFailure>>,
     ) -> Result<ProbeOutcome, EvalDiag> {
         let cache = match step {
-            FallbackStep::Cache(url) => Some(url),
-            FallbackStep::Primary
-            | FallbackStep::Build
-            | FallbackStep::LastKnownGood
-            | FallbackStep::Secondary => None,
+            Some(FallbackStep::Cache(url)) => Some(url),
+            None
+            | Some(FallbackStep::Build | FallbackStep::LastKnownGood | FallbackStep::Secondary) => {
+                None
+            }
         };
         let dry_res =
             prior_plan.unwrap_or_else(|| self.nix.dry_run_installables(self.wt_path, installables));
@@ -79,7 +80,7 @@ impl ProbeContext<'_> {
         };
 
         let non_trivial_builds;
-        let required_builds = if matches!(step, FallbackStep::Primary | FallbackStep::Build) {
+        let required_builds = if matches!(step, None | Some(FallbackStep::Build)) {
             non_trivial_builds = self.nix.filter_non_trivial_drvs(&plan.will_be_built);
             &non_trivial_builds
         } else {
@@ -162,11 +163,13 @@ impl ProbeContext<'_> {
     }
 }
 
-const fn must_have_binary(step: &FallbackStep, pkg: &ManagedPackage) -> bool {
+const fn must_have_binary(step: Option<&FallbackStep>, pkg: &ManagedPackage) -> bool {
     match step {
-        FallbackStep::Primary => !pkg.allow_local_build,
-        FallbackStep::Build => false,
-        FallbackStep::Cache(_) | FallbackStep::Secondary | FallbackStep::LastKnownGood => true,
+        None => !pkg.allow_local_build,
+        Some(FallbackStep::Build) => false,
+        Some(FallbackStep::Cache(_) | FallbackStep::Secondary | FallbackStep::LastKnownGood) => {
+            true
+        }
     }
 }
 

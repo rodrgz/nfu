@@ -1,11 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::order::parse_order;
 use super::repo_config::{
     FallbackConfig, InputsConfig, PackagesConfig, RawBuildCommand, RawPackages, RepoConfig,
 };
-use super::{FallbackStep, PolicyError, Result};
+use super::{FallbackOrder, FallbackStep, PolicyError, Result};
 
 /// Merged policy for a single target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,7 +138,7 @@ impl EffectivePolicy {
         let mut fallback = base.fallback.clone();
         match parsed.fallback.order {
             Some(Some(order)) => {
-                fallback.order = Some(parse_order(&order, "programs.nfu.fallback")?);
+                fallback.order = Some(FallbackOrder::parse(&order, "programs.nfu.fallback")?);
                 explicit.push("order");
             }
             Some(None) => {
@@ -180,6 +179,7 @@ impl EffectivePolicy {
         })
     }
 
+    /// What to try after primary.
     pub(crate) fn fallback_steps(&self) -> Vec<FallbackStep> {
         self.fallback.steps(self.inputs.secondary.is_some())
     }
@@ -188,7 +188,7 @@ impl EffectivePolicy {
         self.fallback
             .order
             .iter()
-            .flatten()
+            .flat_map(FallbackOrder::steps)
             .any(|step| matches!(step, FallbackStep::Cache(url) if url.has_sensitive_components()))
     }
 }
@@ -373,17 +373,16 @@ attr = "nixosConfigurations.host"
         assert_eq!(
             steps,
             vec![
-                Primary,
                 Cache(CacheUrl::parse(url).unwrap()),
                 Build,
                 Cache(CacheUrl::parse("http://[::1]:8000").unwrap()),
                 LastKnownGood
             ]
         );
-        assert_eq!(steps[1].to_string(), "cache:https://example.org:1234");
+        assert_eq!(steps[0].to_string(), "cache:https://example.org:1234");
         let spec = serde_json::json!({"version":1,"fallback":{"order":["primary"]}});
         let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
-        assert_eq!(policy.fallback_steps(), [Primary]);
+        assert!(policy.fallback_steps().is_empty());
         assert!(
             policy
                 .diagnostics
@@ -415,7 +414,7 @@ attr = "nixosConfigurations.host"
         assert_eq!(omitted.inputs.secondary.as_deref(), Some("stable"));
         assert_eq!(omitted.build_command, cfg.build_command);
         assert_eq!(omitted.packages.include, ["qutebrowser"]);
-        assert_eq!(omitted.fallback_steps(), [Primary, LastKnownGood]);
+        assert_eq!(omitted.fallback_steps(), [LastKnownGood]);
 
         // Explicit defaults in v1 (such as `include = []`, `secondary = null`, `buildCommand = null`) override TOML.
         let explicit = serde_json::json!({
@@ -431,10 +430,7 @@ attr = "nixosConfigurations.host"
         assert_eq!(policy.build_command, None);
         assert_eq!(
             policy.fallback_steps(),
-            [
-                Primary,
-                Cache(CacheUrl::parse("https://cache.example.org").unwrap())
-            ]
+            [Cache(CacheUrl::parse("https://cache.example.org").unwrap())]
         );
         assert!(policy.packages.include.is_empty());
         assert_eq!(
@@ -474,7 +470,7 @@ attr = "nixosConfigurations.host"
                 .iter()
                 .any(|line| line.contains("conflicting fallback.enable"))
         );
-        assert_eq!(policy.fallback_steps(), [Primary]);
+        assert!(policy.fallback_steps().is_empty());
 
         base.fallback.enable = true;
         let disabled = serde_json::json!({"version":1, "fallback":{"enable":false}});
@@ -487,7 +483,7 @@ attr = "nixosConfigurations.host"
         );
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
         assert!(policy.fallback.enable);
-        assert_eq!(policy.fallback_steps(), [Primary, LastKnownGood, Secondary]);
+        assert_eq!(policy.fallback_steps(), [LastKnownGood, Secondary]);
     }
 
     #[test]
@@ -584,9 +580,9 @@ attr = "nixosConfigurations.host"
         assert!(!policy.fallback.enable);
         assert_eq!(
             policy.fallback.order,
-            Some(vec![Primary, Build, LastKnownGood])
+            Some(FallbackOrder::of(vec![Build, LastKnownGood]))
         );
-        assert_eq!(policy.fallback_steps(), [Primary]);
+        assert!(policy.fallback_steps().is_empty());
         assert_eq!(policy.packages.mode, PackageMode::Auto);
         assert_eq!(policy.packages.exclude, vec!["fish".to_string()]);
         assert_eq!(base.targets["host"].target_type, TargetType::Nixos);
@@ -623,13 +619,13 @@ attr = "nixosConfigurations.host"
             );
         }
 
-        // Omitted order with secondary configured -> [Primary, LastKnownGood, Secondary]
+        // Omitted order with secondary configured -> [LastKnownGood, Secondary]
         assert_eq!(
             base.fallback_policy().fallback_steps(),
-            vec![Primary, LastKnownGood, Secondary]
+            vec![LastKnownGood, Secondary]
         );
 
-        // Omitted order without secondary (or secondary = "") -> [Primary, LastKnownGood]
+        // Omitted order without secondary (or secondary = "") -> [LastKnownGood]
         let no_secondary = RepoConfig::parse_toml(
             r#"
 [inputs]
@@ -643,7 +639,7 @@ attr = "nixosConfigurations.host"
         .unwrap();
         assert_eq!(
             no_secondary.fallback_policy().fallback_steps(),
-            vec![Primary, LastKnownGood]
+            vec![LastKnownGood]
         );
 
         // Nix module overrides secondary = null and order = null -> clears inherited order/secondary
@@ -659,11 +655,11 @@ attr = "nixosConfigurations.host"
         .unwrap();
         assert_eq!(cleared.inputs.secondary, None);
         assert_eq!(cleared.fallback.order, None);
-        assert_eq!(cleared.fallback_steps(), vec![Primary, LastKnownGood]);
+        assert_eq!(cleared.fallback_steps(), vec![LastKnownGood]);
 
-        // fallback.enable = false -> [Primary]
+        // fallback.enable = false -> nothing after primary
         let disabled = config("enable = false").unwrap();
-        assert_eq!(disabled.fallback_policy().fallback_steps(), vec![Primary]);
+        assert!(disabled.fallback_policy().fallback_steps().is_empty());
     }
 
     #[test]
@@ -715,7 +711,7 @@ attr = "nixosConfigurations.host"
         .unwrap();
         let policy = cfg.fallback_policy();
         assert!(!policy.fallback.enable);
-        assert_eq!(policy.fallback_steps(), [Primary]);
+        assert!(policy.fallback_steps().is_empty());
         assert!(policy.has_sensitive_cache_urls());
     }
 

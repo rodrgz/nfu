@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::effective_policy::EffectivePolicy;
 use super::target::{TargetConfig, TargetType};
-use super::{FallbackStep, PolicyError, Result};
+use super::{FallbackOrder, FallbackStep, PolicyError, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,7 +26,7 @@ impl Default for InputsConfig {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FallbackConfig {
     pub(crate) enable: bool,
-    pub(crate) order: Option<Vec<FallbackStep>>,
+    pub(crate) order: Option<FallbackOrder>,
 }
 
 impl Default for FallbackConfig {
@@ -39,21 +39,18 @@ impl Default for FallbackConfig {
 }
 
 impl FallbackConfig {
+    /// What to try after primary.
     pub(crate) fn steps(&self, has_secondary: bool) -> Vec<FallbackStep> {
         if !self.enable {
-            return vec![FallbackStep::Primary];
+            return Vec::new();
         }
         if let Some(order) = &self.order {
-            return order.clone();
+            return order.steps().to_vec();
         }
         if has_secondary {
-            vec![
-                FallbackStep::Primary,
-                FallbackStep::LastKnownGood,
-                FallbackStep::Secondary,
-            ]
+            vec![FallbackStep::LastKnownGood, FallbackStep::Secondary]
         } else {
-            vec![FallbackStep::Primary, FallbackStep::LastKnownGood]
+            vec![FallbackStep::LastKnownGood]
         }
     }
 }
@@ -164,7 +161,7 @@ impl RawFallback {
         explicit: &mut Vec<&'static str>,
     ) -> Result<()> {
         if let Some(order) = self.order {
-            target.order = Some(super::order::parse_order(&order, source)?);
+            target.order = Some(FallbackOrder::parse(&order, source)?);
             explicit.push("order");
         }
         if let Some(enable) = self.enable {
@@ -480,7 +477,7 @@ allow_local_build = true
         assert!(!config.fallback.enable);
         assert_eq!(
             config.fallback.order,
-            Some(vec![FallbackStep::Primary, FallbackStep::LastKnownGood])
+            Some(FallbackOrder::of(vec![FallbackStep::LastKnownGood]))
         );
         assert_eq!(config.packages.include.len(), 2);
         assert_eq!(

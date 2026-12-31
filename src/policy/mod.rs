@@ -20,6 +20,6 @@ pub(crate) use effective_policy::{
     DiscoveredPackages, EffectivePolicy, ManagedPackage, parse_discovered_packages,
     parse_managed_packages,
 };
-pub(crate) use order::{CacheUrl, FallbackStep};
+pub(crate) use order::{CacheUrl, FallbackOrder, FallbackStep};
 pub(crate) use repo_config::{PackageMode, PackagesConfig, RepoConfig};
 pub(crate) use target::{TargetConfig, TargetType};

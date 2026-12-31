@@ -1,7 +1,7 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::{PolicyError, Result};
 
@@ -48,9 +48,9 @@ impl fmt::Display for CacheUrl {
     }
 }
 
+/// What nfu can try when the primary package can't be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FallbackStep {
-    Primary,
     Cache(CacheUrl),
     Build,
     LastKnownGood,
@@ -60,7 +60,6 @@ pub(crate) enum FallbackStep {
 impl fmt::Display for FallbackStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Primary => f.write_str("primary"),
             Self::Cache(url) => write!(f, "cache:{url}"),
             Self::Build => f.write_str("build"),
             Self::LastKnownGood => f.write_str("last_known_good"),
@@ -69,42 +68,74 @@ impl fmt::Display for FallbackStep {
     }
 }
 
-impl Serialize for FallbackStep {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self {
-            Self::Primary => serializer.serialize_str("primary"),
-            Self::Build => serializer.serialize_str("build"),
-            Self::LastKnownGood => serializer.serialize_str("last_known_good"),
-            Self::Secondary => serializer.serialize_str("secondary"),
-            Self::Cache(url) => {
-                let value = format!("cache:{}", url.as_str());
-                serializer.serialize_str(&value)
-            }
+/// The steps after `primary`, which starts every written order. None repeats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub(crate) struct FallbackOrder(Vec<FallbackStep>);
+
+impl FallbackOrder {
+    /// `source` names the settings that hold the order.
+    pub(super) fn parse(order: &[String], source: &str) -> Result<Self> {
+        let invalid = |problem: String| PolicyError::Invalid(format!("{source}.order{problem}"));
+        if order.first().map(String::as_str) != Some("primary") {
+            return Err(invalid(" must start with primary".into()));
         }
+        let mut steps = Vec::with_capacity(order.len() - 1);
+        for (index, name) in order.iter().enumerate().skip(1) {
+            let step = match name.as_str() {
+                "primary" => return Err(invalid(" contains duplicate entry primary".into())),
+                "last_known_good" => FallbackStep::LastKnownGood,
+                "secondary" => FallbackStep::Secondary,
+                "build" => FallbackStep::Build,
+                value => match value.strip_prefix("cache:").map(CacheUrl::parse) {
+                    Some(Some(url)) => FallbackStep::Cache(url),
+                    Some(None) => {
+                        return Err(invalid(format!(
+                            "[{index}] requires a valid HTTP(S) cache URL"
+                        )));
+                    }
+                    None => {
+                        return Err(invalid(format!(
+                            "[{index}] is unknown; expected primary, cache:<url>, build, last_known_good or secondary"
+                        )));
+                    }
+                },
+            };
+            if steps.contains(&step) {
+                return Err(invalid(format!(" contains duplicate entry {step}")));
+            }
+            steps.push(step);
+        }
+        Ok(Self(steps))
+    }
+
+    pub(crate) fn steps(&self) -> &[FallbackStep] {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(steps: Vec<FallbackStep>) -> Self {
+        Self(steps)
     }
 }
 
-impl<'de> Deserialize<'de> for FallbackStep {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        match raw.as_str() {
-            "primary" => Ok(Self::Primary),
-            "build" => Ok(Self::Build),
-            "last_known_good" => Ok(Self::LastKnownGood),
-            "secondary" => Ok(Self::Secondary),
-            _ => match raw.strip_prefix("cache:").and_then(CacheUrl::parse) {
-                Some(url) => Ok(Self::Cache(url)),
-                None => Err(serde::de::Error::custom(
-                    "invalid fallback step in cached policy",
-                )),
-            },
-        }
+/// Reads a saved order by the rules of the settings.
+impl TryFrom<Vec<String>> for FallbackOrder {
+    type Error = PolicyError;
+
+    fn try_from(order: Vec<String>) -> Result<Self> {
+        Self::parse(&order, "saved")
+    }
+}
+
+impl From<FallbackOrder> for Vec<String> {
+    fn from(order: FallbackOrder) -> Self {
+        let steps = order.0.iter().map(|step| match step {
+            // `Display` leaves out a part of the URL.
+            FallbackStep::Cache(url) => format!("cache:{}", url.as_str()),
+            step => step.to_string(),
+        });
+        std::iter::once("primary".to_owned()).chain(steps).collect()
     }
 }
 
@@ -225,45 +256,6 @@ fn valid_cache(url: &str) -> bool {
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || c == b'-')
             })
-}
-
-pub(super) fn parse_order(order: &[String], source: &str) -> Result<Vec<FallbackStep>> {
-    if order.first().map(String::as_str) != Some("primary") {
-        return Err(PolicyError::Invalid(format!(
-            "{source}.order must start with primary"
-        )));
-    }
-    let mut steps = Vec::with_capacity(order.len());
-    for (index, name) in order.iter().enumerate() {
-        let step = match name.as_str() {
-            "primary" => FallbackStep::Primary,
-            "last_known_good" => FallbackStep::LastKnownGood,
-            "secondary" => FallbackStep::Secondary,
-            "build" => FallbackStep::Build,
-            value => match value.strip_prefix("cache:") {
-                Some(url) => match CacheUrl::parse(url) {
-                    Some(cache_url) => FallbackStep::Cache(cache_url),
-                    None => {
-                        return Err(PolicyError::Invalid(format!(
-                            "{source}.order[{index}] requires a valid HTTP(S) cache URL"
-                        )));
-                    }
-                },
-                None => {
-                    return Err(PolicyError::Invalid(format!(
-                        "{source}.order[{index}] is unknown; expected primary, cache:<url>, build, last_known_good or secondary"
-                    )));
-                }
-            },
-        };
-        if steps.contains(&step) {
-            return Err(PolicyError::Invalid(format!(
-                "{source}.order contains duplicate entry {step}"
-            )));
-        }
-        steps.push(step);
-    }
-    Ok(steps)
 }
 
 #[cfg(test)]

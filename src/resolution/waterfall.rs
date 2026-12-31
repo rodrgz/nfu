@@ -276,9 +276,8 @@ fn log_policy_overview(
     context.observer.verbose(&format!(
         "[{}] order: {}",
         context.target.name,
-        steps
-            .iter()
-            .map(ToString::to_string)
+        std::iter::once("primary".to_owned())
+            .chain(steps.iter().map(ToString::to_string))
             .collect::<Vec<_>>()
             .join(" → ")
     ));
@@ -519,7 +518,7 @@ impl PackageResolver<'_> {
                 &installables,
                 pkg,
                 &policy.inputs.primary,
-                &FallbackStep::Primary,
+                None,
                 None,
             )?
         } else {
@@ -619,7 +618,7 @@ impl PackageResolver<'_> {
         }
 
         let mut cache = ProbeCache::default();
-        for step in self.steps.iter().skip(1) {
+        for step in self.steps {
             let attempts = if matches!(step, FallbackStep::Cache(_)) {
                 context.releases.limit()
             } else {
@@ -704,7 +703,7 @@ impl PackageResolver<'_> {
             }
             return self
                 .probe
-                .probe_package_candidate(installables, pkg, label, step, None);
+                .probe_package_candidate(installables, pkg, label, Some(step), None);
         };
         let context = self.context;
         let marker = provenance_marker(&entry.source)
@@ -733,7 +732,7 @@ impl PackageResolver<'_> {
                         .clone()
                 });
                 self.probe
-                    .probe_package_candidate(installables, pkg, label, step, plan)
+                    .probe_package_candidate(installables, pkg, label, Some(step), plan)
             }
             Ok([Inspection::Failed { attr }]) => {
                 let error = evaluation_error(context.nix, context.worktree, context.target, attr)
@@ -907,7 +906,6 @@ fn candidate_for_step(
 ) -> Result<Candidate, EvalDiag> {
     let limit = context.releases.limit();
     let (source, label) = match step {
-        FallbackStep::Primary => unreachable!("primary is always first"),
         FallbackStep::Build => (None, format!("build {}", policy.inputs.primary)),
         FallbackStep::Secondary => {
             let Some(input) = policy.inputs.secondary.as_ref() else {

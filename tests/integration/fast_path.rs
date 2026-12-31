@@ -146,6 +146,41 @@ fn update_discards_cache_from_older_discovery_rules() {
 }
 
 #[test]
+fn update_discards_a_saved_order_that_the_settings_could_not_hold() {
+    for order in [
+        serde_json::json!(["primary", "primary"]),
+        serde_json::json!(["primary", "secondary", "secondary"]),
+        serde_json::json!(["secondary"]),
+        serde_json::json!([]),
+    ] {
+        let h = TestHarness::new("fast-path-invalid-order");
+        h.set_next_flake_lock("rev-A", "sha256-A=", "other-A");
+        h.set_state("rule-rev-A:primary", "cache-miss");
+        json_success(h.run_nfu(&["update", "--json"]));
+        let path = h.repo_dir.join(".git/nfu/last-update.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        stored["host"]["policy"]["fallback"]["order"] = order.clone();
+        fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        h.clear_state("nix-calls");
+        json_success(h.run_nfu(&["update", "--json"]));
+        assert!(
+            nix_calls(&h)
+                .iter()
+                .any(|call| call.contains("system.build.toplevel")),
+            "{order}"
+        );
+        let replaced: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            replaced["host"]["policy"]["fallback"]["order"].is_null(),
+            "{order}"
+        );
+    }
+}
+
+#[test]
 fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
     let h = archive_fixture();
     rewrite_config(&h, |cfg| {
