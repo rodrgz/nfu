@@ -202,6 +202,14 @@ impl RawPackages {
     }
 }
 
+/// `setting` names the value in the error.
+pub(super) fn parse_primary(value: String, setting: &str) -> Result<String> {
+    if value.trim().is_empty() {
+        return Err(PolicyError::Invalid(format!("{setting} cannot be empty")));
+    }
+    Ok(value)
+}
+
 pub(super) fn parse_secondary(value: String) -> Result<Option<String>> {
     if value.is_empty() {
         return Ok(None);
@@ -304,13 +312,8 @@ impl RepoConfig {
 
         let mut inputs = InputsConfig::default();
         if let Some(primary) = parsed.inputs.primary {
-            if primary.trim().is_empty() {
-                return Err(PolicyError::Invalid(
-                    "nfu.toml: inputs.primary cannot be empty".to_string(),
-                ));
-            }
             explicit.push("inputs.primary");
-            inputs.primary = primary;
+            inputs.primary = parse_primary(primary, "nfu.toml: inputs.primary")?;
         }
         if let Some(secondary) = parsed.inputs.secondary {
             explicit.push("inputs.secondary");

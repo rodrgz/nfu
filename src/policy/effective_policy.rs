@@ -119,13 +119,9 @@ impl EffectivePolicy {
 
         let mut inputs = base.inputs.clone();
         if let Some(primary) = parsed.inputs.primary {
-            if primary.trim().is_empty() {
-                return Err(PolicyError::Invalid(
-                    "programs.nfu.inputs.primary cannot be empty".to_string(),
-                ));
-            }
             explicit.push("inputs.primary");
-            inputs.primary = primary;
+            inputs.primary =
+                super::repo_config::parse_primary(primary, "programs.nfu.inputs.primary")?;
         }
         if let Some(secondary) = parsed.inputs.secondary {
             explicit.push("inputs.secondary");
