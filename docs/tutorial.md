@@ -5,27 +5,22 @@ fail, and see `nfu` use the last successful build. Then you'll fix the
 expression and watch the override disappear. You won't need to wait for a
 real cache miss or change your system configuration.
 
-## 1. Copy the example
+## 1. Create the example
 
-You'll need Git with a commit identity and Nix with `nix-command` and
-`flakes` enabled. Clone the repository and start a shell with the CLI on
-your `PATH`. If you already have a clone, run just the last command from
-its root.
+You'll need Git with a commit identity, and Nix with `nix-command` and
+`flakes` enabled. Start a shell with `nfu` on your `PATH`.
 
 ```bash
-git clone https://github.com/rodrgz/nfu.git
-cd nfu
-nix shell .
+nix shell github:rodrgz/nfu
 ```
 
-In the shell with `nfu`, copy the [minimal example](../examples/minimal)
-into a fresh directory. Keep your terminal there for the rest of the tutorial.
+In that shell, create the [minimal example](../examples/minimal) in a new
+repository. Keep your terminal there for the rest of the tutorial.
 
 ```bash
-demo="$(mktemp -d)"
-cp examples/minimal/flake.nix examples/minimal/nfu.* "$demo/"
-cd "$demo"
+cd "$(mktemp -d)"
 git init -q
+nix flake init -t github:rodrgz/nfu
 ```
 
 The example targets `x86_64-linux`. On another supported system, replace
@@ -34,7 +29,7 @@ The example targets `x86_64-linux`. On another supported system, replace
 
 ## 2. Record a working version
 
-The example already contains an overlay, an empty override lock, and a
+The example already contains an overlay, an empty `nfu.lock`, and a
 [configuration](../examples/minimal/nfu.toml) that manages `hello`. Stage
 these files so Nix sees them, lock the inputs, and create the first commit.
 
@@ -52,8 +47,8 @@ gives `last_known_good` a working source for `hello` in this repository.
 
 ## 3. Make the primary package fail
 
-In the **temporary copy** of `flake.nix`, insert this line immediately after
-`overlays = [`, before the `nfu.lib.mkOverlay` entry.
+In `flake.nix`, insert this line immediately after `overlays = [`, before the
+`nfu.lib.mkOverlay` entry.
 
 ```nix
 (_final: _prev: { hello = throw "Demo failure"; })

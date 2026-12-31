@@ -13,6 +13,7 @@ checks = false
 
 [fallback]
 enable = true
+# Without a "cache:" step, so that the tutorial falls back to local history.
 order = ["primary", "last_known_good", "secondary"]
 
 [packages]

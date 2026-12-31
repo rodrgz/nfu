@@ -57,8 +57,8 @@
       darwinModules.default = import ./modules/darwin.nix packagesBySystem;
 
       templates.default = {
-        path = ./templates/default;
-        description = "Minimal Nix flake integrated with nfu (Nix Flake Updater)";
+        path = ./examples/minimal;
+        description = "Minimal flake that manages GNU Hello with nfu, as in docs/tutorial.md";
       };
 
       checks = forAllSystems (
