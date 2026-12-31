@@ -2,75 +2,70 @@
 
 Update your Nix flake even when one package is missing from the binary cache.
 
-Suppose a new `nixpkgs` revision would require compiling Chromium. You can
-tell `nfu` to use a cached build of Chromium from an earlier revision while
-the rest of your flake moves to the new pin. When Chromium passes the checks
-again, `nfu update` removes the override.
+Suppose the new `nixpkgs` revision has no binary for Chromium yet. `nfu` takes
+Chromium from an earlier release that still has one, and moves the rest of your
+flake forward. Once the new revision has the binary, the next `nfu update`
+removes the override.
 
 ```text
 Overrides:
   [opened] chromium  primary -> release (23bf3288d87f)  primary: cache miss
 ```
 
-You choose which packages to check and [which sources to try][fallbacks].
-`nfu init` sets up the new revision, earlier releases of the same channel, a
-previously validated revision from local history, and a second input if your
-flake has one.
+> **Status:** early development. There is no tagged release yet, and the
+> formats of `nfu.toml` and `nfu.lock` can still change.
 
-**[Try a fallback with GNU Hello][tutorial]** · [Set up NixOS](#getting-started)
-· [Reference][reference]
+**[Try it with GNU Hello][tutorial]** · [Getting started](#getting-started) ·
+[Reference][reference]
 
 ## How it works
 
-1. **Prepare.** `nfu update` updates input pins in `flake.lock` and records
-   per-package overrides in `nfu.lock`. It checks Nix's build plan for the
-   packages you manage. If no source passes, it leaves both locks alone.
-2. **Review.** Use `git diff HEAD` to inspect the pins and overrides together.
-3. **Build.** `nfu build` checks and builds the exact pair on disk. It never
-   refreshes inputs or picks new fallbacks. A successful build records the
-   result locally. You decide when to commit and activate.
+1. **Update.** `nfu update` refreshes `flake.lock` and checks the packages you
+   chose. A package that has no binary or doesn't evaluate gets an override in
+   `nfu.lock`, with a source that works. If there is none, both files stay as
+   they were.
+2. **Review.** `git diff HEAD` shows the new pins and the overrides together.
+3. **Build.** `nfu build` builds with exactly these two files, and records the
+   success locally.
 
-`update` and `build` use temporary Git worktrees that include your tracked
-edits and staged files. Commit both locks together. The Nix overlay reads
-`nfu.lock`, so others can build your flake with standard Nix commands
-without the CLI or your local history.
+`nfu` never commits or activates anything. A Nix overlay reads `nfu.lock`, so
+others can build your flake with the usual Nix commands, without installing
+`nfu`.
 
 ## Getting started
 
-You'll need Git and Nix 2.34.9 or later with `nix-command` and `flakes`
-enabled. The project provides packages for x86-64 and ARM64 on Linux, and for
-ARM64 on macOS. CI tests `nfu` with Nix 2.34.9 and 2.36.1 on x86-64 Linux. On macOS it
-runs the test suite, which doesn't use a real Nix.
+You need Git and Nix 2.34.9 or later, with `nix-command` and `flakes` enabled.
+There are packages for Linux on x86-64 and ARM64, and for macOS on ARM64. Only
+x86-64 Linux is tested with a real Nix, in versions 2.34.9 and 2.36.1.
 
-Start a shell with `nfu` on your `PATH` for the rest of this guide.
+Open a shell that has `nfu`. To install it permanently, use the
+[Nix module][install].
 
 ```bash
 nix shell github:rodrgz/nfu
 ```
 
-For a single command, try `nix run github:rodrgz/nfu -- --help`. You can
-also [install the CLI with a Nix module][modules].
+These steps set up a NixOS host called `myhost` whose `nixpkgs` input is called
+`nixpkgs`. Use your own names. There are separate notes for
+[Home Manager and nix-darwin][install] and for [other flakes][standalone].
 
-The steps below use an existing NixOS flake with a host called `myhost` and
-an input called `nixpkgs`. Substitute your own names. For other targets, see
-[Home Manager and nix-darwin][modules] or [standalone flakes][standalone].
+### 1. Choose the packages
 
-### 1. Choose packages to manage
-
-Start at the root of a clean Git repository with `flake.nix` and `flake.lock`
-committed. Generate `nfu.toml` and `nfu.lock`.
+In a Git repository with `flake.nix` and `flake.lock` committed, create
+`nfu.toml` and an empty `nfu.lock`.
 
 ```bash
 nfu init --target myhost --mode explicit
 ```
 
-In `nfu.toml`, check the detected input names. Under `[packages]`, replace
-`include = []` with a list such as `include = ["chromium"]`. Listing a
-package enables checks for it without installing it on your system.
+In `nfu.toml`, replace `include = []` with the packages to check, such as
+`include = ["chromium"]`. `nfu` doesn't install them, and it doesn't check any
+others. If you use Home Manager, `nfu` can also
+[find your applications][packages].
 
 ### 2. Add the overlay
 
-Add the following input to `flake.nix` alongside your existing inputs.
+In `flake.nix`, add the input.
 
 ```nix
 inputs.nfu = {
@@ -79,8 +74,7 @@ inputs.nfu = {
 };
 ```
 
-Bind the inputs with `@inputs` and add the overlay to your host. Keep your
-existing modules, system settings, and other outputs.
+Then bind the inputs with `@inputs` and add the overlay to the host.
 
 ```nix
 outputs = { nixpkgs, ... }@inputs: {
@@ -101,71 +95,55 @@ outputs = { nixpkgs, ... }@inputs: {
 };
 ```
 
-### 3. Validate the setup
+### 3. Check and build
 
-Stage the new files so Nix can see them. Lock the new input, then check the
-packages against your existing pins.
+Nix only sees files that Git tracks, so add the new ones first. `--locked`
+checks the packages without moving your current pins.
 
 ```bash
 git add nfu.toml nfu.lock
 nix flake lock
 nfu update --locked
 git diff HEAD
-```
-
-If the changes look right, build the host and check the validation status.
-
-```bash
 nfu build
 nfu status
 ```
 
-After a successful build, look for `Lock pair: validated` and commit the setup.
+When `nfu status` shows `Lock pair: validated`, commit the setup.
 
 ```bash
 git add flake.nix flake.lock nfu.toml nfu.lock
 git commit -m "feat(flake): integrate nfu"
 ```
 
-## Commands
-
-For subsequent updates, prepare the locks and review the changes.
+## Everyday use
 
 ```bash
 nfu update
 git diff HEAD -- flake.lock nfu.lock
+nfu build
 ```
 
-To build the reviewed pair and create a link to the output, run the following.
-
-```bash
-nfu build --out-link result
-```
-
-After the build succeeds, commit the updated locks. Activate the system
-separately when you're ready.
+Commit both locks together. Then activate the system as usual, for example with
+`sudo nixos-rebuild switch --flake .#myhost`.
 
 | Task | Command |
 | --- | --- |
-| Preview an update without writing either lock | `nfu update --dry-run` |
-| Refresh one input | `nfu update --input nixpkgs` |
-| Recheck fallbacks without moving input pins | `nfu update --locked` |
-| Inspect why a package uses a fallback | `nfu status -v` |
-| [Restore locks in the working tree][recovery] | `nfu rollback` |
+| Preview an update without changing the locks | `nfu update --dry-run` |
+| Update one input | `nfu update --input nixpkgs` |
+| Check the packages again with the same pins | `nfu update --locked` |
+| See why a package has an override | `nfu status -v` |
+| [Undo the last update][rollback] | `nfu rollback` |
 
-A matching update reuses a saved preview. Even a preview can fetch sources
-and build dependencies needed for Nix evaluation. The cache policy applies
-only to managed packages.
+**`nfu rollback` discards uncommitted changes to both locks.** If there are
+none, it goes back to before the last commit that changed them.
 
-**Review staged and unstaged changes before rollback.** `nfu rollback`
-discards uncommitted lock edits in the working tree. With clean locks, it
-restores the state before the last commit that changed either lock, or,
-with `--input`, before the last commit that changed that input.
+The [reference][reference] covers every command, setting, and file.
 
 ## Contributing
 
-See the [contributor guide][contributing] to report a bug, run the tests, or
-submit a change.
+The [contributor guide][contributing] explains how to report a bug, run the
+tests, and submit a change.
 
 ## License
 
@@ -173,9 +151,9 @@ submit a change.
 
 [tutorial]: https://github.com/rodrgz/nfu/blob/main/docs/tutorial.md
 [reference]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md
-[fallbacks]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#inputs-and-fallback-order
-[modules]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#nix-modules
-[standalone]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#standalone-application-flakes
-[recovery]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#recovery
+[install]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#install-with-a-nix-module
+[standalone]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#standalone-flakes
+[packages]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#managed-packages
+[rollback]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#nfu-rollback
 [contributing]: https://github.com/rodrgz/nfu/blob/main/CONTRIBUTING.md
 [license]: https://github.com/rodrgz/nfu/blob/main/LICENSE

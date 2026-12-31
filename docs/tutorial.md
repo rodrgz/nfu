@@ -102,4 +102,4 @@ The update reports `[removed] hello`. Both locks match the initial commit,
 and the build uses the primary package again.
 
 For your own flake, follow the [NixOS setup](../README.md#getting-started)
-or the [standalone flake guide](reference.md#standalone-application-flakes).
+or the [standalone flake guide](reference.md#standalone-flakes).
