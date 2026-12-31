@@ -36,7 +36,7 @@ struct Failure<'a> {
 impl ExecutionError {
     pub(super) fn new(error: TransactionError, json: bool) -> Self {
         // Whatever a signal cut short, the run stopped because of the signal.
-        let signal = signal::first_signal();
+        let signal = signal::stop_signal();
         let kind = signal.map_or_else(|| error.kind(), |_| FailureKind::Interrupted);
         let report = Report {
             error: Failure {

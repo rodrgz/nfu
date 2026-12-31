@@ -127,7 +127,7 @@ fn a_second_signal_kills_the_running_command_and_the_next_run_cleans_up() {
     let descendant: u32 = fs::read_to_string(marker).unwrap().trim().parse().unwrap();
 
     // Leave both signals pending on the main thread while nfu is stopped, so
-    // that it gets them together. It takes SIGHUP, the lower number, last.
+    // that it gets them together. Either one can count as the second.
     let pid = libc::pid_t::try_from(child.id()).unwrap();
     let mut status = 0;
     // SAFETY: the calls target only our own child, and status is writable.
@@ -151,7 +151,7 @@ fn a_second_signal_kills_the_running_command_and_the_next_run_cleans_up() {
             .status();
     }
     assert!(!survived, "the running command outlived nfu");
-    assert_eq!(exit.code(), Some(129));
+    assert!(matches!(exit.code(), Some(129 | 143)), "{exit}");
 
     // The second signal skipped cleanup.
     assert!(worktree.is_dir(), "{}", worktree.display());
