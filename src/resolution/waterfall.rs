@@ -817,10 +817,7 @@ impl PackageResolver<'_> {
                 Ok(self.does_not_evaluate(label, error.as_ref(), String::new()))
             }
             Ok(_) => Err(overlay_failure(&pkg.attr, marker.expected)),
-            // Exit status 0 means that the answer was unreadable.
-            Err(error) if error.aborts_resolution() || error.exit_code == Some(0) => {
-                Err(inconclusive(error.clone()))
-            }
+            Err(error) if error.aborts_resolution() => Err(inconclusive(error.clone())),
             // `tryEval` does not catch type errors. When the package set still
             // evaluates, the error is this package's.
             Err(error) => {

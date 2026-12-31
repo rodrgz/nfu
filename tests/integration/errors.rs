@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    TestHarness, archive_fixture, rewrite_config, success, write_stable_override,
+    TestHarness, archive_fixture, failure, rewrite_config, success, write_stable_override,
 };
 
 struct Case {
@@ -520,4 +520,39 @@ fn repository_discovery_names_its_cause() {
     let repo = h.repo_dir.to_str().unwrap();
     success(status(&outside, &[("FLAKE", repo)]));
     success(status(&h.repo_dir, &[("FLAKE", "/absent")]));
+}
+
+#[test]
+fn an_unreadable_answer_of_nix_stops_the_run_without_blaming_a_package() {
+    for (part, answer, cause) in [
+        (
+            "in discovery.discoverExplicit",
+            r#"[{"attr":1}]"#,
+            "invalid discovered packages payload",
+        ),
+        (
+            "What nfu asks about packages",
+            "[]",
+            "not one answer for each package",
+        ),
+    ] {
+        let h = archive_fixture();
+        rewrite_config(&h, |cfg| {
+            cfg.replace(
+                "include = [\"qutebrowser\"]",
+                "include = [\"qutebrowser\", \"git\", \"hello\"]",
+            )
+        });
+        let locks = (h.read_flake_lock(), h.read_nfu_lock());
+        h.answer_nix_calls_with(part, answer);
+
+        let stderr = failure(h.run_nfu(&["update"]), 1);
+        assert!(
+            stderr.contains(&format!("error: could not read the answer of Nix: {cause}")),
+            "{stderr}"
+        );
+        let calls = fs::read_to_string(h.state_dir.join("answered")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "{part}");
+        assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+    }
 }

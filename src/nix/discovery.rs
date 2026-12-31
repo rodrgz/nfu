@@ -138,29 +138,11 @@ fn parse_discovered_packages(
     value: &Value,
     command: &str,
 ) -> Result<DiscoveredPackages, NixFailure> {
-    crate::policy::parse_discovered_packages(value).map_err(|error| {
-        let summary = error.to_string();
-        NixFailure {
-            kind: NixFailureKind::EvalOrBuildFailure,
-            command: command.to_string(),
-            exit_code: Some(0),
-            stdout: value.to_string(),
-            stderr: summary.clone(),
-            summary,
-        }
-    })
+    crate::policy::parse_discovered_packages(value)
+        .map_err(|error| NixFailure::unreadable(command, value.to_string(), error))
 }
 
 fn parse_managed_packages(value: &Value, command: &str) -> Result<Vec<ManagedPackage>, NixFailure> {
-    crate::policy::parse_managed_packages(value).map_err(|error| {
-        let summary = error.to_string();
-        NixFailure {
-            kind: NixFailureKind::EvalOrBuildFailure,
-            command: command.to_string(),
-            exit_code: Some(0),
-            stdout: value.to_string(),
-            stderr: summary.clone(),
-            summary,
-        }
-    })
+    crate::policy::parse_managed_packages(value)
+        .map_err(|error| NixFailure::unreadable(command, value.to_string(), error))
 }

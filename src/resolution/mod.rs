@@ -35,6 +35,8 @@ pub(crate) enum NixFailureKind {
     /// The primary dry run of a package that evaluates failed, so it says
     /// nothing about the package.
     PrimaryDryRun,
+    /// Nix answered, but not in a form that nfu can read.
+    UnreadableAnswer,
     EvalOrBuildFailure,
 }
 
@@ -47,7 +49,9 @@ impl NixFailureKind {
                 FailureKind::Machine
             }
             Self::MissingBinary => FailureKind::NoAcceptableSource,
-            Self::ImportFromDerivationDisabled | Self::EvalOrBuildFailure => FailureKind::Failure,
+            Self::ImportFromDerivationDisabled
+            | Self::UnreadableAnswer
+            | Self::EvalOrBuildFailure => FailureKind::Failure,
         }
     }
 }
@@ -72,6 +76,23 @@ impl NixFailure {
             exit_code: None,
             stdout: String::new(),
             stderr: String::new(),
+            summary,
+        }
+    }
+
+    /// An answer of Nix, `stdout`, that `error` says is not what was asked.
+    pub(crate) fn unreadable(
+        command: impl Into<String>,
+        stdout: impl Into<String>,
+        error: impl std::fmt::Display,
+    ) -> Self {
+        let summary = error.to_string();
+        Self {
+            kind: NixFailureKind::UnreadableAnswer,
+            command: command.into(),
+            exit_code: Some(0),
+            stdout: stdout.into(),
+            stderr: summary.clone(),
             summary,
         }
     }
@@ -297,6 +318,9 @@ impl EvalDiag {
                 "a command did not run to completion, so nothing was decided: {}",
                 err.summary
             ),
+            NixFailureKind::UnreadableAnswer => {
+                format!("could not read the answer of Nix: {}", err.summary)
+            }
             NixFailureKind::EvalOrBuildFailure => format!("{failure_summary}: {}", err.summary),
         };
         let kind = match err.kind {

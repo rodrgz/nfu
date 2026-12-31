@@ -202,7 +202,7 @@ fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<Value
         NetworkCheckMode::AlsoWarnOnSuccess,
     )?;
     serde_json::from_str(&stdout)
-        .map_err(|error| parse_failure(&format_command("nix", &args), stdout, error.to_string()))
+        .map_err(|error| NixFailure::unreadable(format_command("nix", &args), stdout, error))
 }
 
 impl FlakeInspectorPort for NixCliAdapter {
@@ -215,21 +215,20 @@ impl FlakeInspectorPort for NixCliAdapter {
             None,
             NetworkCheckMode::AlsoWarnOnSuccess,
         )?;
-        serde_json::from_str(&stdout).map_err(|error| {
-            parse_failure(&format_command("nix", &args), stdout, error.to_string())
-        })
+        serde_json::from_str(&stdout)
+            .map_err(|error| NixFailure::unreadable(format_command("nix", &args), stdout, error))
     }
 
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure> {
         let installable = format!(".#{attr}");
         let value = eval_json(cwd, &installable, Some("builtins.attrNames"))?;
         serde_json::from_value(value).map_err(|error| {
-            parse_failure(
-                &format!(
+            NixFailure::unreadable(
+                format!(
                     "nix eval --json --no-update-lock-file {installable} --apply builtins.attrNames"
                 ),
-                String::new(),
-                error.to_string(),
+                "",
+                error,
             )
         })
     }
@@ -290,9 +289,8 @@ impl FlakeInspectorPort for NixCliAdapter {
             None,
             NetworkCheckMode::OnFailureOnly,
         )?;
-        serde_json::from_str(&stdout).map_err(|error| {
-            parse_failure(&format_command("nix", &args), stdout, error.to_string())
-        })
+        serde_json::from_str(&stdout)
+            .map_err(|error| NixFailure::unreadable(format_command("nix", &args), stdout, error))
     }
 
     fn settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure> {
@@ -586,7 +584,7 @@ fn changed_input_names(cwd: &Path) -> Option<String> {
 
 fn parse_module_spec_json(command: &str, stdout: &str) -> Result<Option<Value>, NixFailure> {
     let parsed: Value = serde_json::from_str(stdout)
-        .map_err(|error| parse_failure(command, stdout.to_owned(), error.to_string()))?;
+        .map_err(|error| NixFailure::unreadable(command, stdout, error))?;
     Ok((!parsed.is_null()).then_some(parsed))
 }
 
@@ -916,17 +914,6 @@ fn without_dirty_warning(stderr: &[u8], worktree: &Path) -> Vec<u8> {
         .flatten()
         .copied()
         .collect()
-}
-
-fn parse_failure(command: &str, stdout: String, summary: String) -> NixFailure {
-    NixFailure {
-        kind: NixFailureKind::EvalOrBuildFailure,
-        command: command.to_string(),
-        exit_code: Some(0),
-        stdout,
-        stderr: summary.clone(),
-        summary,
-    }
 }
 
 pub(crate) fn nix_string(value: &str) -> String {

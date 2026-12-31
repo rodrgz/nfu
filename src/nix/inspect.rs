@@ -6,7 +6,7 @@ use serde::Deserialize;
 use crate::policy::TargetConfig;
 use crate::resolution::{Evaluated, Inspection, NixFailure, PackageQuery};
 
-use super::{eval_json, nix_string, parse_failure};
+use super::{eval_json, nix_string};
 
 pub(crate) const INSPECT_NIX: &str = include_str!("inspect.nix");
 
@@ -34,12 +34,12 @@ pub(super) fn inspect_packages(
     let value = eval_json(cwd, &root, Some(&expression(packages)))?;
     let command = format!("nix eval {root} --apply <inspect>");
     let answers: Vec<Answer> = serde_json::from_value(value.clone())
-        .map_err(|error| parse_failure(&command, value.to_string(), error.to_string()))?;
+        .map_err(|error| NixFailure::unreadable(&command, value.to_string(), error))?;
     if answers.len() != packages.len() {
-        return Err(parse_failure(
+        return Err(NixFailure::unreadable(
             &command,
             value.to_string(),
-            "not one answer for each package".to_string(),
+            "not one answer for each package",
         ));
     }
     Ok(answers

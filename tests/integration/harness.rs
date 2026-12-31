@@ -730,6 +730,24 @@ exit 1
         fs::write(self.state_dir.join(name), value).unwrap();
     }
 
+    /// Makes `nix` give `answer` to every call whose arguments contain `part`,
+    /// and record those calls in the state file `answered`.
+    pub(super) fn answer_nix_calls_with(&self, part: &str, answer: &str) {
+        let nix = self.bin_dir.join("nix");
+        let real = self.bin_dir.join("nix-fixture");
+        fs::rename(&nix, &real).unwrap();
+        fs::write(
+            &nix,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *'{part}'*) echo call >> '{}/answered'; printf '%s\\n' '{answer}'; exit 0 ;;\nesac\nexec '{}' \"$@\"\n",
+                self.state_dir.display(),
+                real.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     pub(super) fn clear_state(&self, name: &str) {
         let _ = fs::remove_file(self.state_dir.join(name));
     }
