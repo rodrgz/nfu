@@ -106,12 +106,8 @@ impl GitWorkspacePort for MemoryWorkspace {
         Path::new("/base")
     }
 
-    fn preview_path(&self) -> PathBuf {
-        PathBuf::from("/git/nfu/preview.json")
-    }
-
-    fn update_cache_path(&self) -> PathBuf {
-        PathBuf::from("/git/nfu/last-update.json")
+    fn state_dir(&self) -> PathBuf {
+        PathBuf::from("/git/nfu")
     }
 
     fn read_file_bytes(&self, path: &Path) -> GitResult<Option<Vec<u8>>> {
@@ -436,10 +432,6 @@ impl FlakeInspectorPort for MockNix<'_> {
     }
 
     fn settings_fingerprint(&self, _: &Path) -> NixResult<String> {
-        Ok("nix settings".to_owned())
-    }
-
-    fn update_settings_fingerprint(&self, _: &Path) -> NixResult<String> {
         Ok("nix settings".to_owned())
     }
 }

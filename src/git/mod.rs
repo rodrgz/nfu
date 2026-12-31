@@ -178,12 +178,8 @@ impl GitWorkspacePort for GitCliAdapter {
         &self.root
     }
 
-    fn preview_path(&self) -> PathBuf {
-        self.git_dir.join("nfu/preview.json")
-    }
-
-    fn update_cache_path(&self) -> PathBuf {
-        self.git_dir.join("nfu/last-update.json")
+    fn state_dir(&self) -> PathBuf {
+        self.git_dir.join("nfu")
     }
 
     fn head_sha(&self) -> Result<String, GitError> {

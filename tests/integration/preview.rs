@@ -435,3 +435,23 @@ fn update_preview_explains_invalidation() {
     let preview = fs::read_to_string(h.repo_dir.join(".git/nfu/preview.json")).unwrap();
     assert!(!preview.contains("secret-cache"), "{preview}");
 }
+
+#[test]
+fn a_new_access_token_keeps_the_saved_preview() {
+    let h = TestHarness::new("preview-access-tokens");
+    let run = |token: &str, args: &[&str]| {
+        h.set_state(
+            "effective-nix-config",
+            &format!(r#"{{"access-tokens":{{"value":["github.com={token}"]}}}}"#),
+        );
+        let out = h
+            .nfu_command(args)
+            .env("NIX_CONFIG", format!("access-tokens = github.com={token}"))
+            .output()
+            .unwrap();
+        json_success(out)
+    };
+    run("token-1", &["update", "--dry-run", "--json"]);
+    let update = run("token-2", &["update", "--json"]);
+    assert_eq!(update["previewReused"], true, "{update}");
+}

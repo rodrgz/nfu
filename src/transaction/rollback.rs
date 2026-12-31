@@ -2,6 +2,7 @@ use std::str::FromStr;
 
 use crate::lockfile::{FlakeLock, NfuLock};
 
+use super::plan::SavedRuns;
 use super::promote::write_lock_pair;
 use super::workspace::GitWorkspacePort;
 use super::{
@@ -111,7 +112,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             });
         }
 
-        let _ = repo.remove_file(&repo.preview_path());
+        SavedRuns { repo }.discard_preview();
         let (mode, message) = match baseline.source {
             BaselineSource::Uncommitted => (
                 RollbackOutcomeMode::Uncommitted,

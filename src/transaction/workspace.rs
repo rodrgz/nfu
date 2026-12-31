@@ -84,8 +84,8 @@ pub(crate) trait GitWorkspacePort {
     type RunLock;
 
     fn root(&self) -> &Path;
-    fn preview_path(&self) -> PathBuf;
-    fn update_cache_path(&self) -> PathBuf;
+    /// Where nfu keeps what it remembers between runs.
+    fn state_dir(&self) -> PathBuf;
     fn read_file_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>>;
     fn write_file_bytes(&self, path: &Path, content: &[u8]) -> Result<()>;
     fn read_file(&self, path: &Path) -> Result<Option<String>> {

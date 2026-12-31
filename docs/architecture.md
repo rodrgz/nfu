@@ -66,9 +66,10 @@ a required field is skipped with a warning on stderr and stays in the file.
 
 `preview.json` has the last dry run and a fingerprint of all it depends on: the
 options, `HEAD`, both locks, `nfu.toml`, the tracked files, the history, and the
-Nix settings. `last-update.json` has the package checks of the last update. If
-nothing changed since, the next `update` only checks packages with an override
-or a planned local build. `--locked` and `--dry-run` always check everything.
+Nix settings without access tokens. `last-update.json` has the package checks of
+the last update. If nothing changed since, the next `update` only checks packages
+with an override or a planned local build. `--locked` and `--dry-run` always
+check everything.
 
 ## Failures
 

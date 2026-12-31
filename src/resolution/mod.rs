@@ -172,7 +172,6 @@ pub(crate) trait FlakeInspectorPort {
     /// Whether `flake.nix` sets `inputs.self.submodules`.
     fn flake_uses_submodules(&self, cwd: &Path) -> Result<bool, NixFailure>;
     fn settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure>;
-    fn update_settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure>;
     fn check_locked_inputs(&self, cwd: &Path) -> Result<(), NixFailure>;
 }
 

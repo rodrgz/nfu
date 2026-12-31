@@ -57,10 +57,6 @@ impl FlakeInspectorPort for TestNix {
         unreachable!()
     }
 
-    fn update_settings_fingerprint(&self, _: &Path) -> Result<String, NixFailure> {
-        unreachable!()
-    }
-
     fn check_locked_inputs(&self, _: &Path) -> Result<(), NixFailure> {
         unreachable!()
     }
@@ -2113,9 +2109,6 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
             Ok(())
         }
         fn settings_fingerprint(&self, _: &Path) -> Result<String, NixFailure> {
-            Ok(String::new())
-        }
-        fn update_settings_fingerprint(&self, _: &Path) -> Result<String, NixFailure> {
             Ok(String::new())
         }
         fn check_locked_inputs(&self, _: &Path) -> Result<(), NixFailure> {

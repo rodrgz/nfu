@@ -1,14 +1,89 @@
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry};
-use crate::policy::{EffectivePolicy, ManagedPackage};
+use crate::policy::{EffectivePolicy, ManagedPackage, RepoConfig, TargetConfig};
 
-use super::{RunAction, RunPhase, RunReport};
+use super::workspace::GitWorkspacePort;
+use super::{Result, RunAction, RunPhase, RunReport, TransactionError};
 
 const VERSION: u32 = 2;
 const UPDATE_CACHE_VERSION: u32 = 2;
+
+/// What `update` keeps between runs, in the state directory of nfu.
+pub(super) struct SavedRuns<'a, G> {
+    pub(super) repo: &'a G,
+}
+
+impl<G: GitWorkspacePort> SavedRuns<'_, G> {
+    fn preview_path(&self) -> PathBuf {
+        self.repo.state_dir().join("preview.json")
+    }
+
+    fn checks_path(&self) -> PathBuf {
+        self.repo.state_dir().join("last-update.json")
+    }
+
+    /// `None` for a file that can't be read, except when interrupted.
+    fn read(&self, path: &Path) -> Result<Option<Option<String>>> {
+        match self.repo.read_file(path) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(error) if error.is_interrupted() => Err(TransactionError::Interrupted),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The saved preview, or a note when there is one that can't be used.
+    pub(super) fn preview(&self) -> Result<(Option<SavedPreview>, Option<String>)> {
+        let preview = match self.read(&self.preview_path())? {
+            Some(None) => return Ok((None, None)),
+            Some(Some(raw)) => SavedPreview::parse(&raw),
+            None => None,
+        };
+        let note = preview
+            .is_none()
+            .then(|| "Saved preview is unreadable; preparing a new candidate.".to_string());
+        Ok((preview, note))
+    }
+
+    pub(super) fn save_preview(&self, preview: &SavedPreview) -> Result<()> {
+        self.repo
+            .write_file(&self.preview_path(), &serde_json::to_string(preview)?)?;
+        Ok(())
+    }
+
+    pub(super) fn discard_preview(&self) {
+        let _ = self.repo.remove_file(&self.preview_path());
+    }
+
+    /// What the last update checked for each target.
+    pub(super) fn checks(&self) -> Result<BTreeMap<String, UpdateCache>> {
+        let raw = self.read(&self.checks_path())?.flatten();
+        Ok(raw.map_or_else(BTreeMap::new, |raw| UpdateCache::parse_all(&raw)))
+    }
+
+    /// Best-effort; never fails a completed update. Targets that this run did
+    /// not check keep their entry.
+    pub(super) fn save_checks(
+        &self,
+        config: &RepoConfig,
+        checked: &[&TargetConfig],
+        prepared: BTreeMap<String, UpdateCache>,
+    ) {
+        let mut caches = self.checks().unwrap_or_default();
+        caches.retain(|name, _| {
+            config.targets.contains_key(name) && checked.iter().all(|target| target.name != *name)
+        });
+        caches.extend(prepared);
+        if !caches.is_empty()
+            && let Ok(serialized) = serde_json::to_string(&caches)
+        {
+            let _ = self.repo.write_file(&self.checks_path(), &serialized);
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
