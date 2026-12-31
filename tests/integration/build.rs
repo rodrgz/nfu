@@ -358,11 +358,14 @@ fn a_record_that_does_not_fit_is_taken_back() {
             .output()
             .unwrap()
     };
-    // Shells differ in the unit of the limit, so a blank line finds it out.
-    limited(r#"tr '\0' ' ' </dev/zero >"$HISTORY""#);
-    let file = fs::File::options().write(true).open(&history).unwrap();
-    let earlier = file.metadata().unwrap().len() - 100;
-    file.set_len(earlier).unwrap();
+    // Shells differ in the unit of the limit, so find it out. `dd` stops at the
+    // first failed write, unlike `tr` on macOS, and `count` is above any limit.
+    limited(r#"dd if=/dev/zero of="$HISTORY" bs=1024 count=8192"#);
+    let limit = fs::metadata(&history).unwrap().len();
+    assert!(limit < 8192 * 1024, "the limit had no effect");
+    // A blank line that leaves too little room for a record.
+    let earlier = limit - 100;
+    fs::write(&history, " ".repeat(earlier as usize)).unwrap();
 
     let message = failure(limited(r#"exec "$NFU" build"#), 3);
     assert!(message.contains("Run `nfu build` again"), "{message}");

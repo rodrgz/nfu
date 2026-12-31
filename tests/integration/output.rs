@@ -215,14 +215,13 @@ fn pty_configuration_failure_closes_both_descriptors() {
 
     let (master, mut master_peer) = UnixStream::pair().unwrap();
     let (slave, mut slave_peer) = UnixStream::pair().unwrap();
-    assert_eq!(
-        configure_pty_pair(master.into(), slave.into())
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::ENOTTY),
-    );
-    for peer in [&mut master_peer, &mut slave_peer] {
+    // macOS rejects socket options once the other end is closed.
+    for peer in [&master_peer, &slave_peer] {
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    }
+    // The error for a socket that is not a terminal differs between systems.
+    configure_pty_pair(master.into(), slave.into()).unwrap_err();
+    for peer in [&mut master_peer, &mut slave_peer] {
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 }
