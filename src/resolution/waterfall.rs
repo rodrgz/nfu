@@ -777,19 +777,13 @@ fn verify_combined_lock_and_versions(
 ) -> Result<(), EvalDiag> {
     // Check the combined lock again. Another overlay may have replaced a
     // package after the isolated probe, even with a successful system build.
-    let overridden: Vec<_> = packages
-        .iter()
-        .filter_map(|pkg| {
-            let entry = selected_overrides.get(&pkg.attr)?;
-            Some((PackageQuery::of(pkg), &entry.source))
-        })
-        .collect();
-    let versions = verify_overrides(
+    verify_overrides(
         context.nix,
         context.worktree,
         context.candidate_flake_lock,
         context.target,
-        &overridden,
+        packages,
+        selected_overrides,
     )
     .map_err(|e| {
         EvalDiag::from_nix(
@@ -798,15 +792,7 @@ fn verify_combined_lock_and_versions(
             "override verification failed",
             FailureKind::Failure,
         )
-    })?;
-    for (pkg, version) in packages
-        .iter_mut()
-        .filter(|pkg| selected_overrides.contains_key(&pkg.attr))
-        .zip(versions)
-    {
-        pkg.version = version;
-    }
-    Ok(())
+    })
 }
 
 fn refresh_recovered_primary_versions(

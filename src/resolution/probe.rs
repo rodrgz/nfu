@@ -630,29 +630,19 @@ pub(crate) fn validate_locked_packages(
         }
     }
 
-    let overridden: Vec<_> = packages
-        .iter()
-        .filter_map(|package| {
-            let entry = context.overrides.get(&package.attr)?;
-            Some((PackageQuery::of(package), &entry.source))
-        })
-        .collect();
-    let mut versions = verify_overrides(
+    verify_overrides(
         nix,
         context.cwd,
         context.flake_lock,
         context.target,
-        &overridden,
-    )?
-    .into_iter();
+        &mut packages,
+        context.overrides,
+    )?;
 
     for (index, package) in packages.iter_mut().enumerate() {
         let entry = context.overrides.get(&package.attr);
         let binary_only = entry.is_some() || !may_build_locally(context.policy, package);
         let label = format!("package '{}'", package.attr);
-        if entry.is_some() {
-            package.version = versions.next().unwrap_or_default();
-        }
         let installables =
             package_probe_installables(context.target, package).map_err(|error| {
                 NixFailure::validation("assemble locked package installable", error.to_string())
@@ -766,15 +756,20 @@ pub(super) fn overlay_missing(label: &str, expected: &str) -> String {
 }
 
 /// Checks, with one evaluation, that every overridden package comes from the
-/// source its override names. Returns their versions, in order.
+/// source its override names, and updates their versions.
 pub(super) fn verify_overrides(
     nix: &dyn BuildProbePort,
     cwd: &Path,
     flake_lock: &FlakeLock,
     target: &TargetConfig,
-    overrides: &[(PackageQuery, &OverrideSource)],
-) -> Result<Vec<String>, NixFailure> {
-    for (package, source) in overrides {
+    packages: &mut [ManagedPackage],
+    overrides: &BTreeMap<String, OverrideEntry>,
+) -> Result<(), NixFailure> {
+    let overridden: Vec<_> = packages
+        .iter_mut()
+        .filter_map(|package| Some((&overrides.get(&package.attr)?.source, package)))
+        .collect();
+    for (source, package) in &overridden {
         if let OverrideSource::Input { input } = source {
             flake_lock.root_input_locked(input).map_err(|error| {
                 NixFailure::validation(
@@ -784,13 +779,13 @@ pub(super) fn verify_overrides(
             })?;
         }
     }
-    if overrides.is_empty() {
-        return Ok(Vec::new());
+    if overridden.is_empty() {
+        return Ok(());
     }
 
-    let queries: Vec<_> = overrides
+    let queries: Vec<_> = overridden
         .iter()
-        .map(|(package, _)| package.clone())
+        .map(|(_, package)| PackageQuery::of(package))
         .collect();
     let found = nix
         .inspect_packages(cwd, target, &queries)
@@ -804,33 +799,34 @@ pub(super) fn verify_overrides(
                 names.join(", ")
             ))
         })?;
-    found
-        .into_iter()
-        .zip(overrides)
-        .map(|(inspection, (package, source))| {
-            let label = format!("'{}'", package.attr);
-            let marker = provenance_marker(source)?;
-            let cause = overlay_missing(&label, marker.expected);
-            match inspection {
-                Inspection::Evaluated(found) if found.marker(marker.attr) == marker.expected => {
-                    Ok(found.version)
-                }
-                Inspection::Evaluated(_) => Err(NixFailure::validation(
-                    "verify locked package provenance",
-                    cause,
-                )),
-                Inspection::Failed { attr } => {
-                    Err(match evaluation_error(nix, cwd, target, &attr)? {
-                        Some(error) => error.with_context(&format!(
+    for (inspection, (source, package)) in found.into_iter().zip(overridden) {
+        let label = format!("'{}'", package.attr);
+        let marker = provenance_marker(source)?;
+        let unproven = || {
+            NixFailure::validation(
+                "verify locked package provenance",
+                overlay_missing(&label, marker.expected),
+            )
+        };
+        match inspection {
+            Inspection::Evaluated(found) if found.marker(marker.attr) == marker.expected => {
+                package.version = found.version;
+            }
+            Inspection::Evaluated(_) => return Err(unproven()),
+            Inspection::Failed { attr } => {
+                return Err(evaluation_error(nix, cwd, target, &attr)?.map_or_else(
+                    unproven,
+                    |error| {
+                        error.with_context(&format!(
                             "cannot verify {label} from {}",
                             source.display_label()
-                        )),
-                        None => NixFailure::validation("verify locked package provenance", cause),
-                    })
-                }
+                        ))
+                    },
+                ));
             }
-        })
-        .collect()
+        }
+    }
+    Ok(())
 }
 
 fn realize_locked_binary(
