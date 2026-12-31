@@ -71,20 +71,23 @@ enum PrimaryProbe {
     /// Those that need one of these derivations, and those whose check is
     /// another attribute.
     Affected(HashSet<String>),
+    /// These packages. The others passed before, with the same pins.
+    Only(BTreeSet<String>),
 }
 
 impl PrimaryProbe {
     fn is_needed_for(&self, pkg: &ManagedPackage) -> bool {
-        !pkg.eval_ok
-            || match self {
-                Self::Unneeded => false,
-                Self::Every => true,
-                Self::Affected(drvs) => {
-                    pkg.drv_path.is_empty()
-                        || pkg.check_attr != pkg.attr
-                        || drvs.contains(&pkg.drv_path)
-                }
+        match self {
+            Self::Only(attrs) => attrs.contains(&pkg.attr),
+            _ if !pkg.eval_ok => true,
+            Self::Unneeded => false,
+            Self::Every => true,
+            Self::Affected(drvs) => {
+                pkg.drv_path.is_empty()
+                    || pkg.check_attr != pkg.attr
+                    || drvs.contains(&pkg.drv_path)
             }
+        }
     }
 }
 
@@ -112,65 +115,51 @@ pub(crate) fn evaluate_candidate_in_worktree(
     log_policy_overview(context, &policy, &steps);
 
     if !policy.fallback.enable {
-        return Ok(CandidateEvalResult {
-            policy,
-            packages: Vec::new(),
-            verified_primary_packages: BTreeSet::new(),
-            selected_overrides: BTreeMap::new(),
-            planned_local_builds: Vec::new(),
-            notes: Vec::new(),
-        });
+        return Ok(PackageSelections::default().into_result(policy, Vec::new()));
     }
 
     let mut packages = discover_with_baseline_fallback(context, &policy)?;
     if packages.is_empty() {
-        return Ok(CandidateEvalResult {
-            policy,
-            packages,
-            verified_primary_packages: BTreeSet::new(),
-            selected_overrides: BTreeMap::new(),
-            planned_local_builds: Vec::new(),
-            notes: Vec::new(),
-        });
+        return Ok(PackageSelections::default().into_result(policy, packages));
     }
 
     let primary_probe = run_batch_primary_dry_run(context, &packages)?;
-    let mut selections = PackageSelections::default();
-    let probe = ProbeContext {
-        nix: context.nix,
-        wt_path: context.worktree,
-    };
-
-    let resolver = PackageResolver {
-        context,
-        worktree_lock: &worktree_lock,
-        policy: &policy,
-        steps: &steps,
-        primary_probe: &primary_probe,
-        probe: &probe,
-    };
-
-    for pkg in &packages {
-        check_interrupted().map_err(|e| EvalDiag::from_error(e, FailureKind::Interrupted))?;
-        resolver.resolve_package(pkg, &mut selections)?;
-    }
-
-    worktree_lock.set_overrides_for_target(&context.target.name, selections.overrides.clone());
-    (context.write_lock)(&worktree_lock)?;
-
+    let selections = select_sources(context, worktree_lock, &policy, &packages, &primary_probe)?;
     verify_combined_lock_and_versions(context, &mut packages, &selections.overrides)?;
 
     if steps.iter().any(|s| matches!(s, FallbackStep::Cache(_))) {
         context.observer.verbose(&context.releases.metrics());
     }
-    Ok(CandidateEvalResult {
+    Ok(selections.into_result(policy, packages))
+}
+
+/// Chooses a source for each package and writes the overrides to the worktree.
+fn select_sources(
+    context: &EvaluationContext<'_>,
+    mut worktree_lock: NfuLock,
+    policy: &EffectivePolicy,
+    packages: &[ManagedPackage],
+    primary_probe: &PrimaryProbe,
+) -> Result<PackageSelections, EvalDiag> {
+    let resolver = PackageResolver {
+        context,
+        worktree_lock: &worktree_lock,
         policy,
-        packages,
-        verified_primary_packages: selections.verified_primary,
-        selected_overrides: selections.overrides,
-        planned_local_builds: selections.planned_local_builds,
-        notes: selections.notes,
-    })
+        steps: &policy.fallback_steps(),
+        primary_probe,
+        probe: &ProbeContext {
+            nix: context.nix,
+            wt_path: context.worktree,
+        },
+    };
+    let mut selections = PackageSelections::default();
+    for pkg in packages {
+        check_interrupted().map_err(|e| EvalDiag::from_error(e, FailureKind::Interrupted))?;
+        resolver.resolve_package(pkg, &mut selections)?;
+    }
+    worktree_lock.set_overrides_for_target(&context.target.name, selections.overrides.clone());
+    (context.write_lock)(&worktree_lock)?;
+    Ok(selections)
 }
 
 pub(crate) fn reprobe_cached_overrides_in_worktree(
@@ -183,13 +172,11 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
     verify_primary_input_locked(context.target, policy, context.candidate_flake_lock)
         .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
 
-    let mut worktree_lock = context.worktree_lock.clone();
     let mut packages = cached_packages.to_vec();
-    let steps = policy.fallback_steps();
-    let probe_targets: BTreeSet<&str> = cached_overrides
+    let probe_targets: BTreeSet<String> = cached_overrides
         .keys()
-        .map(String::as_str)
-        .chain(cached_planned_local_builds.iter().map(String::as_str))
+        .chain(cached_planned_local_builds)
+        .cloned()
         .collect();
 
     let skipped = packages.len().saturating_sub(probe_targets.len());
@@ -199,37 +186,13 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
             probe_targets.len()
         ));
 
-    let mut selections = PackageSelections::default();
-    for pkg in &packages {
-        if !probe_targets.contains(pkg.attr.as_str()) {
-            selections.verified_primary.insert(pkg.attr.clone());
-        }
-    }
-
-    let primary_probe = PrimaryProbe::Every;
-    let probe = ProbeContext {
-        nix: context.nix,
-        wt_path: context.worktree,
-    };
-    let resolver = PackageResolver {
+    let selections = select_sources(
         context,
-        worktree_lock: &worktree_lock,
+        context.worktree_lock.clone(),
         policy,
-        steps: &steps,
-        primary_probe: &primary_probe,
-        probe: &probe,
-    };
-
-    for pkg in &packages {
-        if !probe_targets.contains(pkg.attr.as_str()) {
-            continue;
-        }
-        check_interrupted().map_err(|e| EvalDiag::from_error(e, FailureKind::Interrupted))?;
-        resolver.resolve_package(pkg, &mut selections)?;
-    }
-
-    worktree_lock.set_overrides_for_target(&context.target.name, selections.overrides.clone());
-    (context.write_lock)(&worktree_lock)?;
+        &packages,
+        &PrimaryProbe::Only(probe_targets),
+    )?;
 
     let selections_changed =
         !NfuLock::semantic_overrides_eq(cached_overrides, &selections.overrides)
@@ -245,19 +208,17 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
         )?;
     }
 
-    if selections.fallback_probed && steps.iter().any(|s| matches!(s, FallbackStep::Cache(_))) {
+    if selections.fallback_probed
+        && policy
+            .fallback_steps()
+            .iter()
+            .any(|s| matches!(s, FallbackStep::Cache(_)))
+    {
         context.observer.verbose(&context.releases.metrics());
     }
 
     Ok(TargetedReprobeResult {
-        eval: CandidateEvalResult {
-            policy: policy.clone(),
-            packages,
-            verified_primary_packages: selections.verified_primary,
-            selected_overrides: selections.overrides,
-            planned_local_builds: selections.planned_local_builds,
-            notes: selections.notes,
-        },
+        eval: selections.into_result(policy.clone(), packages),
         selections_changed,
     })
 }
@@ -540,10 +501,12 @@ impl PackageResolver<'_> {
             .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
 
         if !self.primary_probe.is_needed_for(pkg) {
-            context.observer.verbose(&format!(
-                "[{}] {} available on primary (batch)",
-                context.target.name, pkg.attr
-            ));
+            if !matches!(self.primary_probe, PrimaryProbe::Only(_)) {
+                context.observer.verbose(&format!(
+                    "[{}] {} available on primary (batch)",
+                    context.target.name, pkg.attr
+                ));
+            }
             selections.verified_primary.insert(pkg.attr.clone());
             return Ok(());
         }
@@ -877,6 +840,21 @@ fn refresh_recovered_primary_versions(
 }
 
 impl PackageSelections {
+    fn into_result(
+        self,
+        policy: EffectivePolicy,
+        packages: Vec<ManagedPackage>,
+    ) -> CandidateEvalResult {
+        CandidateEvalResult {
+            policy,
+            packages,
+            verified_primary_packages: self.verified_primary,
+            selected_overrides: self.overrides,
+            planned_local_builds: self.planned_local_builds,
+            notes: self.notes,
+        }
+    }
+
     fn record(
         &mut self,
         attr: &str,
