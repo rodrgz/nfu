@@ -14,9 +14,15 @@ use super::{
     NixFailureKind, NixToolchainPort, PackageDiscoveryPort, PackageQuery,
 };
 
+/// How a package that nfu accepts gets into the store.
+#[derive(Clone, Copy)]
+pub(super) enum Accepted {
+    Binary,
+    LocalBuild,
+}
+
 pub(super) enum ProbeOutcome {
-    Passed,
-    PlannedLocalBuild,
+    Accepted(Accepted),
     Failed {
         reason: OverrideReason,
         /// Goes into the override lock, so it holds nothing that Nix printed.
@@ -119,7 +125,7 @@ impl ProbeContext<'_> {
             });
         }
 
-        Ok(ProbeOutcome::PlannedLocalBuild)
+        Ok(ProbeOutcome::Accepted(Accepted::LocalBuild))
     }
 
     fn check_remote_caches(
@@ -130,7 +136,7 @@ impl ProbeContext<'_> {
         cache: Option<&CacheUrl>,
     ) -> Result<ProbeOutcome, EvalDiag> {
         let Some(url) = cache else {
-            return Ok(ProbeOutcome::Passed);
+            return Ok(ProbeOutcome::Accepted(Accepted::Binary));
         };
         let display = url.redacted();
         for installable in installables {
@@ -159,7 +165,7 @@ impl ProbeContext<'_> {
                 }
             }
         }
-        Ok(ProbeOutcome::Passed)
+        Ok(ProbeOutcome::Accepted(Accepted::Binary))
     }
 }
 

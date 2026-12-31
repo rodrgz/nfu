@@ -13,7 +13,7 @@ use crate::shared::observer::{RunEvent, RunObserverPort};
 use crate::shared::signal::check_interrupted;
 
 use super::probe::{
-    ProbeContext, ProbeOutcome, discover_packages, evaluation_error, overlay_missing,
+    Accepted, ProbeContext, ProbeOutcome, discover_packages, evaluation_error, overlay_missing,
     package_probe_installables, provenance_marker, recover_discovery, resolve_effective_policy,
     verify_overrides, verify_primary_input_locked,
 };
@@ -526,8 +526,8 @@ impl PackageResolver<'_> {
         };
 
         let (primary_reason, primary_detail, failure_log) = match primary_outcome {
-            outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
-                selections.record(&pkg.attr, &outcome, None);
+            ProbeOutcome::Accepted(accepted) => {
+                selections.record(&pkg.attr, accepted, None);
                 return Ok(());
             }
             ProbeOutcome::Failed {
@@ -655,11 +655,11 @@ impl PackageResolver<'_> {
                     &mut cache,
                 )?;
                 match outcome {
-                    outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
+                    ProbeOutcome::Accepted(accepted) => {
                         context
                             .observer
                             .verbose(&format!("  -> '{}' resolved via {label}", pkg.attr));
-                        selections.record(&pkg.attr, &outcome, probe_entry);
+                        selections.record(&pkg.attr, accepted, probe_entry);
                         return Ok(());
                     }
                     ProbeOutcome::Failed {
@@ -840,23 +840,17 @@ impl PackageSelections {
         }
     }
 
-    fn record(
-        &mut self,
-        attr: &str,
-        outcome: &ProbeOutcome,
-        override_entry: Option<OverrideEntry>,
-    ) {
-        match (override_entry, outcome) {
+    fn record(&mut self, attr: &str, accepted: Accepted, override_entry: Option<OverrideEntry>) {
+        match (override_entry, accepted) {
             (Some(entry), _) => {
                 self.overrides.insert(attr.to_string(), entry);
             }
-            (None, ProbeOutcome::Passed) => {
+            (None, Accepted::Binary) => {
                 self.verified_primary.insert(attr.to_string());
             }
-            (None, ProbeOutcome::PlannedLocalBuild) => {
+            (None, Accepted::LocalBuild) => {
                 self.planned_local_builds.push(attr.to_string());
             }
-            (None, ProbeOutcome::Failed { .. }) => unreachable!("recording a failed probe"),
         }
     }
 }
