@@ -7,7 +7,7 @@ use crate::history::{
     PreparedHistoryAppend, Validation,
 };
 use crate::lockfile::{FlakeLock, LockedSource, NfuLock, OverrideSource};
-use crate::policy::{ManagedPackage, PackagesConfig, TargetConfig};
+use crate::policy::{CacheUrl, ManagedPackage, PackagesConfig, TargetConfig};
 use crate::resolution::tests::{FLAKE_LOCK, TestNix, TestObserver, config};
 use crate::resolution::{
     BuildOutput, BuildProbePort, DryRunPlan, EvalDiag, FlakeInspectorPort, NixFailure,
@@ -544,7 +544,7 @@ impl BuildProbePort for MockNix<'_> {
             .unwrap_or_else(|| Ok(DryRunPlan::default()))
     }
 
-    fn missing_remote_path(&self, _: &Path, _: &str, _: &str) -> NixResult<Option<String>> {
+    fn missing_remote_path(&self, _: &Path, _: &str, _: &CacheUrl) -> NixResult<Option<String>> {
         Ok(None)
     }
 

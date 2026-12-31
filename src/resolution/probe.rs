@@ -93,8 +93,7 @@ impl ProbeContext<'_> {
             let drvs = drv_short_names(required_builds, 4);
             if let Some(url) = cache {
                 let display = url.redacted();
-                let safe_stderr =
-                    crate::policy::redact_cache_url_in(&plan.raw_stderr, url.as_str());
+                let safe_stderr = url.redact_in(&plan.raw_stderr);
                 return Ok(ProbeOutcome::Failed {
                     reason: OverrideReason::CacheMiss,
                     detail: format!(
@@ -134,13 +133,10 @@ impl ProbeContext<'_> {
         };
         let display = url.redacted();
         for installable in installables {
-            match self
-                .nix
-                .missing_remote_path(self.wt_path, installable, url.as_str())
-            {
+            match self.nix.missing_remote_path(self.wt_path, installable, url) {
                 Ok(None) => {}
                 Ok(Some(missing)) => {
-                    let safe_missing = crate::policy::redact_cache_url_in(&missing, url.as_str());
+                    let safe_missing = url.redact_in(&missing);
                     return Ok(ProbeOutcome::Failed {
                         reason: OverrideReason::CacheMiss,
                         detail: format!(

@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::lockfile::FlakeLock;
-use crate::policy::{DiscoveredPackages, ManagedPackage, PackagesConfig, TargetConfig, TargetType};
+use crate::policy::{
+    CacheUrl, DiscoveredPackages, ManagedPackage, PackagesConfig, TargetConfig, TargetType,
+};
 use crate::resolution::{
     BuildOutput, BuildProbePort, DryRunPlan, FlakeInspectorPort, Inspection, NixFailure,
     NixFailureKind, PackageDiscoveryPort, PackageQuery,
@@ -491,9 +493,9 @@ impl BuildProbePort for NixCliAdapter {
         &self,
         cwd: &Path,
         installable: &str,
-        store_url: &str,
+        cache: &CacheUrl,
     ) -> Result<Option<String>, NixFailure> {
-        remote_cache::missing_remote_path(self, cwd, installable, store_url)
+        remote_cache::missing_remote_path(self, cwd, installable, cache)
     }
 
     fn build_target(

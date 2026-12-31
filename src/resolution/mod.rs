@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::lockfile::{FlakeLock, LockedSource};
-use crate::policy::{DiscoveredPackages, ManagedPackage, PackagesConfig, TargetConfig};
+use crate::policy::{CacheUrl, DiscoveredPackages, ManagedPackage, PackagesConfig, TargetConfig};
 use crate::shared::failure::FailureKind;
 
 pub(crate) use probe::{
@@ -209,7 +209,7 @@ pub(crate) trait BuildProbePort {
         &self,
         cwd: &Path,
         installable: &str,
-        store_url: &str,
+        cache: &CacheUrl,
     ) -> Result<Option<String>, NixFailure>;
     fn build_target(
         &self,

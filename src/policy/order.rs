@@ -1,22 +1,14 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use thiserror::Error;
 
 use super::{PolicyError, Result};
-
-/// Error returned when parsing a non-HTTP(S) or malformed binary cache URL.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("invalid HTTP(S) binary cache URL")]
-pub(crate) struct InvalidCacheUrl;
 
 /// Validated remote HTTP(S) binary cache URL.
 ///
 /// Always redacts credentials and query strings in both `Display` and `Debug`.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CacheUrl(String);
 
 impl CacheUrl {
@@ -36,34 +28,11 @@ impl CacheUrl {
     pub(crate) fn has_sensitive_components(&self) -> bool {
         self.0.contains(['@', '?', '#'])
     }
-}
 
-impl Serialize for CacheUrl {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl FromStr for CacheUrl {
-    type Err = InvalidCacheUrl;
-
-    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
-        Self::parse(raw).ok_or(InvalidCacheUrl)
-    }
-}
-
-impl TryFrom<String> for CacheUrl {
-    type Error = InvalidCacheUrl;
-
-    fn try_from(raw: String) -> std::result::Result<Self, Self::Error> {
-        if valid_cache(&raw) {
-            Ok(Self(raw))
-        } else {
-            Err(InvalidCacheUrl)
-        }
+    /// `text` without the credentials of this cache, or of any other URL.
+    #[must_use]
+    pub(crate) fn redact_in(&self, text: &str) -> String {
+        redact_cache_url_in(text, &self.0)
     }
 }
 
@@ -139,8 +108,7 @@ impl<'de> Deserialize<'de> for FallbackStep {
     }
 }
 
-#[must_use]
-pub(crate) fn redacted_cache(url: &str) -> String {
+fn redacted_cache(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return "<cache>".to_string();
     };
@@ -151,8 +119,7 @@ pub(crate) fn redacted_cache(url: &str) -> String {
     )
 }
 
-#[must_use]
-pub(crate) fn redact_cache_url_in(text: &str, raw_url: &str) -> String {
+fn redact_cache_url_in(text: &str, raw_url: &str) -> String {
     let safe_url = redacted_cache(raw_url);
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
@@ -274,9 +241,9 @@ pub(super) fn parse_order(order: &[String], source: &str) -> Result<Vec<Fallback
             "secondary" => FallbackStep::Secondary,
             "build" => FallbackStep::Build,
             value => match value.strip_prefix("cache:") {
-                Some(url) => match url.parse::<CacheUrl>() {
-                    Ok(cache_url) => FallbackStep::Cache(cache_url),
-                    Err(_) => {
+                Some(url) => match CacheUrl::parse(url) {
+                    Some(cache_url) => FallbackStep::Cache(cache_url),
+                    None => {
                         return Err(PolicyError::Invalid(format!(
                             "{source}.order[{index}] requires a valid HTTP(S) cache URL"
                         )));
@@ -306,7 +273,7 @@ mod tests {
     #[test]
     fn debug_and_display_both_redact_credentials_and_query_tokens() {
         let raw = "https://alice:super-secret@cache.example.org:8443/path?token=topsecret#frag";
-        let url: CacheUrl = raw.parse().expect("valid cache URL");
+        let url = CacheUrl::parse(raw).expect("valid cache URL");
 
         let display = format!("{url}");
         let debug = format!("{url:?}");
@@ -349,7 +316,7 @@ mod tests {
                     let idx = (seed as usize) % alphabet.len();
                     candidate.push(alphabet[idx]);
                 }
-                if let Ok(url) = candidate.parse::<CacheUrl>() {
+                if let Some(url) = CacheUrl::parse(&candidate) {
                     assert!(
                         url.as_str().starts_with("http://") || url.as_str().starts_with("https://")
                     );

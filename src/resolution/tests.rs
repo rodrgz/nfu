@@ -239,7 +239,7 @@ impl BuildProbePort for TestNix {
         &self,
         _: &Path,
         _: &str,
-        _: &str,
+        _: &CacheUrl,
     ) -> Result<Option<String>, NixFailure> {
         self.remote_calls.set(self.remote_calls.get() + 1);
         if let Some(res) = self.remote_results.borrow_mut().pop_front() {
@@ -2240,7 +2240,7 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
             &self,
             _: &Path,
             _: &str,
-            _: &str,
+            _: &CacheUrl,
         ) -> Result<Option<String>, NixFailure> {
             Ok(None)
         }

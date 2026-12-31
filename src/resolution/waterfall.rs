@@ -7,7 +7,6 @@ use crate::lockfile::{
 };
 use crate::policy::{
     DiscoveredPackages, EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig,
-    redact_cache_url_in,
 };
 use crate::shared::failure::FailureKind;
 use crate::shared::observer::{RunEvent, RunObserverPort};
@@ -656,7 +655,7 @@ impl PackageResolver<'_> {
         }
         let redact = |text: String| {
             self.steps.iter().fold(text, |text, step| match step {
-                FallbackStep::Cache(url) => redact_cache_url_in(&text, url.as_str()),
+                FallbackStep::Cache(url) => url.redact_in(&text),
                 _ => text,
             })
         };
