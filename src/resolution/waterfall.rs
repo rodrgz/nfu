@@ -64,10 +64,29 @@ pub(crate) struct EvaluationContext<'a> {
     pub(crate) verbose: bool,
 }
 
-struct BatchDryRunSummary {
-    probe_all: bool,
-    has_non_trivial: bool,
-    affected_drvs: HashSet<String>,
+/// What the batch dry run says about the packages that evaluate on primary.
+enum PrimaryProbe {
+    /// The cache has all of them.
+    Unneeded,
+    Every,
+    /// Those that need one of these derivations, and those whose check is
+    /// another attribute.
+    Affected(HashSet<String>),
+}
+
+impl PrimaryProbe {
+    fn is_needed_for(&self, pkg: &ManagedPackage) -> bool {
+        !pkg.eval_ok
+            || match self {
+                Self::Unneeded => false,
+                Self::Every => true,
+                Self::Affected(drvs) => {
+                    pkg.drv_path.is_empty()
+                        || pkg.check_attr != pkg.attr
+                        || drvs.contains(&pkg.drv_path)
+                }
+            }
+    }
 }
 
 #[derive(Default)]
@@ -116,7 +135,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         });
     }
 
-    let batch = run_batch_primary_dry_run(context, &packages)?;
+    let primary_probe = run_batch_primary_dry_run(context, &packages)?;
     let mut selections = PackageSelections::default();
     let probe = ProbeContext {
         nix: context.nix,
@@ -128,7 +147,7 @@ pub(crate) fn evaluate_candidate_in_worktree(
         worktree_lock: &worktree_lock,
         policy: &policy,
         steps: &steps,
-        batch: &batch,
+        primary_probe: &primary_probe,
         probe: &probe,
     };
 
@@ -192,11 +211,7 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
         }
     }
 
-    let batch = BatchDryRunSummary {
-        probe_all: true,
-        has_non_trivial: true,
-        affected_drvs: HashSet::new(),
-    };
+    let primary_probe = PrimaryProbe::Every;
     let probe = ProbeContext {
         nix: context.nix,
         wt_path: context.worktree,
@@ -206,7 +221,7 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
         worktree_lock: &worktree_lock,
         policy,
         steps: &steps,
-        batch: &batch,
+        primary_probe: &primary_probe,
         probe: &probe,
     };
 
@@ -412,7 +427,7 @@ fn discover_with_baseline_fallback(
 fn run_batch_primary_dry_run(
     context: &EvaluationContext<'_>,
     packages: &[ManagedPackage],
-) -> Result<BatchDryRunSummary, EvalDiag> {
+) -> Result<PrimaryProbe, EvalDiag> {
     context.observer.emit(RunEvent::Status(&format!(
         "Querying binary cache for {} managed package(s)...",
         packages.len()
@@ -478,18 +493,10 @@ fn run_batch_primary_dry_run(
     }
 
     if batch_failed_eval {
-        return Ok(BatchDryRunSummary {
-            probe_all: true,
-            has_non_trivial: true,
-            affected_drvs: HashSet::new(),
-        });
+        return Ok(PrimaryProbe::Every);
     }
     if non_trivial_batch.is_empty() {
-        return Ok(BatchDryRunSummary {
-            probe_all: false,
-            has_non_trivial: false,
-            affected_drvs: HashSet::new(),
-        });
+        return Ok(PrimaryProbe::Unneeded);
     }
 
     let package_drvs: Vec<String> = packages
@@ -505,21 +512,13 @@ fn run_batch_primary_dry_run(
         .any(|pkg| pkg.eval_ok && pkg.check_attr != pkg.attr);
     // Fail-safe: a non-empty non-trivial build list must never be silently skipped.
     if affected_drvs.is_empty() && !has_split_check_attr {
-        return Ok(BatchDryRunSummary {
-            probe_all: true,
-            has_non_trivial: true,
-            affected_drvs,
-        });
+        return Ok(PrimaryProbe::Every);
     }
+    let primary_probe = PrimaryProbe::Affected(affected_drvs);
     if context.verbose {
         let isolated = packages
             .iter()
-            .filter(|pkg| {
-                pkg.eval_ok
-                    && (pkg.drv_path.is_empty()
-                        || pkg.check_attr != pkg.attr
-                        || affected_drvs.contains(&pkg.drv_path))
-            })
+            .filter(|pkg| pkg.eval_ok && primary_probe.is_needed_for(pkg))
             .count();
         context.observer.emit(RunEvent::Verbose(&format!(
             "batch dry-run isolated {isolated} of {} package(s) needing individual probe",
@@ -527,11 +526,7 @@ fn run_batch_primary_dry_run(
         )));
     }
 
-    Ok(BatchDryRunSummary {
-        probe_all: false,
-        has_non_trivial: true,
-        affected_drvs,
-    })
+    Ok(primary_probe)
 }
 
 struct PackageResolver<'a> {
@@ -539,7 +534,7 @@ struct PackageResolver<'a> {
     worktree_lock: &'a NfuLock,
     policy: &'a EffectivePolicy,
     steps: &'a [FallbackStep],
-    batch: &'a BatchDryRunSummary,
+    primary_probe: &'a PrimaryProbe,
     probe: &'a ProbeContext<'a>,
 }
 
@@ -557,18 +552,10 @@ impl PackageResolver<'_> {
     ) -> Result<(), EvalDiag> {
         let context = self.context;
         let policy = self.policy;
-        let batch = self.batch;
         let installables = package_probe_installables(context.target, pkg)
             .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
 
-        let primary_needs_probe = !pkg.eval_ok
-            || batch.probe_all
-            || (batch.has_non_trivial
-                && (pkg.drv_path.is_empty()
-                    || pkg.check_attr != pkg.attr
-                    || batch.affected_drvs.contains(&pkg.drv_path)));
-
-        if !primary_needs_probe {
+        if !self.primary_probe.is_needed_for(pkg) {
             if context.verbose {
                 context.observer.emit(RunEvent::Verbose(&format!(
                     "[{}] {} available on primary (batch)",
