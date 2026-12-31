@@ -25,6 +25,9 @@ fn init_scaffolds_nfu_toml_and_nfu_lock() {
     assert!(toml.contains("primary = \"nixpkgs\""));
     assert!(toml.contains("secondary = \"nixpkgs-stable\""));
     assert!(toml.contains("mode = \"auto\""));
+    assert!(toml.contains(
+        r#"order = ["primary", "cache:https://cache.nixos.org", "last_known_good", "secondary"]"#
+    ));
 
     fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
     let out_exp = h.run_nfu(&["init", "--mode", "explicit", "--force"]);
@@ -32,7 +35,25 @@ fn init_scaffolds_nfu_toml_and_nfu_lock() {
     let toml_exp = fs::read_to_string(h.repo_dir.join("nfu.toml")).unwrap();
     assert!(toml_exp.contains(r#"secondary = """#));
     assert!(toml_exp.contains("mode = \"explicit\""));
-    assert!(String::from_utf8_lossy(&out_exp.stdout).contains("include = []"));
+    assert!(
+        toml_exp
+            .contains(r#"order = ["primary", "cache:https://cache.nixos.org", "last_known_good"]"#)
+    );
+    let steps = success(out_exp);
+    assert!(steps.contains("include = []"), "{steps}");
+    assert!(steps.contains("to `nixpkgs.overlays`"), "{steps}");
+    let readme = include_str!("../../README.md");
+    for step in [
+        "inputs.nfu.lib.mkOverlay",
+        "git add nfu.toml nfu.lock",
+        "nix flake lock",
+        "nfu update --locked",
+        "git diff HEAD",
+        "nfu build",
+    ] {
+        assert!(steps.contains(step), "missing {step:?}: {steps}");
+        assert!(readme.contains(step), "README.md does not teach {step:?}");
+    }
 }
 
 #[test]
@@ -115,7 +136,12 @@ fn init_discovers_opaque_home_configurations_and_honors_umask() {
             mask,
             env!("CARGO_BIN_EXE_nfu"),
         ]);
-        success(command.output().unwrap());
+        let steps = success(command.output().unwrap());
+        assert!(
+            steps.contains("passed to homeManagerConfiguration")
+                && steps.contains("inputs.nfu.homeManagerModules.default"),
+            "{steps}"
+        );
         for file in ["nfu.toml", "nfu.lock"] {
             let actual = fs::metadata(h.repo_dir.join(file))
                 .unwrap()

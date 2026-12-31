@@ -45,8 +45,10 @@ nfu init --target myhost --mode explicit
 ```
 
 `init` writes `nfu.toml`, creates an empty `nfu.lock` if missing, and prints
-integration instructions. Check the [inputs](#inputs-and-fallback-order)
-and target before committing.
+the next steps. Check the [inputs](#inputs-and-fallback-order) and target before
+committing. The `order` it writes also tries
+[earlier releases](#earlier-releases-and-binary-caches) from
+`https://cache.nixos.org`, before local history.
 
 If `nfu.toml` already exists, `init` stops. **`--force` overwrites both
 files**, including any existing overrides.
@@ -388,10 +390,10 @@ During initialization, `nfu` prefers `nixpkgs`, then a name containing
 `nixpkgs-stable`, or `stable`. Omit `inputs.secondary` or set it to `""`
 to disable it in TOML.
 
-By default, `nfu` tries `primary`, then `last_known_good`, then `secondary`
-if configured. An explicit `order` replaces this list. It must start with
-`primary` and contain no duplicate steps. Adding a secondary input won't
-change an explicit order.
+Without an `order`, `nfu` tries `primary`, then `last_known_good`, then
+`secondary` if configured. An explicit `order` replaces this list. It must
+start with `primary` and contain no duplicate steps. Adding a secondary input
+won't change an explicit order.
 
 For example, if your flake has a `nixpkgs-stable` input, replace the
 `[inputs]` and `[fallback]` tables to try the release archive before local

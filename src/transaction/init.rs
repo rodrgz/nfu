@@ -82,9 +82,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         };
 
         let snippet = if detected.kind == TargetType::FlakeAttr {
-            "git add nfu.toml nfu.lock\nnfu update\ngit diff\nnfu build".to_owned()
+            "Next steps:\n\n   git add nfu.toml nfu.lock\n   nfu update\n   git diff HEAD\n   nfu build"
+                .to_owned()
         } else {
-            render_init_snippet(&primary_input, &detected.name, effective_mode)
+            render_init_snippet(&primary_input, &detected, effective_mode)
         };
 
         Ok(InitReport {
@@ -156,10 +157,12 @@ fn render_init_toml(
             "mode = \"explicit\"\n# Add the package attribute names you want nfu to manage:\ninclude = []\n"
         }
     };
+    // Local history is empty until the first build, so without earlier releases a
+    // new repository would have nothing to fall back to.
     let order = if secondary_input.is_some() {
-        r#"["primary", "last_known_good", "secondary"]"#
+        r#"["primary", "cache:https://cache.nixos.org", "last_known_good", "secondary"]"#
     } else {
-        r#"["primary", "last_known_good"]"#
+        r#"["primary", "cache:https://cache.nixos.org", "last_known_good"]"#
     };
     let pkgs_attr_line = pkgs_attr.map_or_else(String::new, |attr| {
         format!("pkgs_attr = {}\n", toml::Value::String(attr.to_owned()))
@@ -179,6 +182,7 @@ attr = {attr}
 
 [fallback]
 enable = true
+# Tried in order. "cache:" looks for an earlier nixpkgs release on that binary cache.
 order = {order}
 
 [packages]
@@ -191,40 +195,63 @@ order = {order}
     )
 }
 
+/// The steps that follow `init`, which README.md teaches too.
 fn render_init_snippet(
     primary_input: &str,
-    detected_target: &str,
+    detected: &DetectedTarget,
     effective_mode: PackageMode,
 ) -> String {
-    let explicit_note = if effective_mode == PackageMode::Explicit {
-        "\n# Note: mode = \"explicit\" starts with include = []. Add package names in nfu.toml\n# before running `nfu update` (or re-run `nfu init --mode auto --force`).\n"
-    } else {
-        ""
+    let packages = match effective_mode {
+        PackageMode::Explicit => {
+            "In nfu.toml, replace `include = []` with the packages to check, such as
+   `include = [\"chromium\"]`."
+        }
+        PackageMode::Auto => {
+            "In nfu.toml, check the inputs and the target. nfu looks for applications in
+   Home Manager. Without it, set `mode = \"explicit\"` and list packages in
+   `include`."
+        }
+    };
+    let (overlays, modules) = match detected.kind {
+        TargetType::HomeManager => (
+            "the `overlays` of the `pkgs` passed to homeManagerConfiguration",
+            "homeManagerModules",
+        ),
+        TargetType::Darwin => ("`nixpkgs.overlays`", "darwinModules"),
+        TargetType::Nixos | TargetType::FlakeAttr => ("`nixpkgs.overlays`", "nixosModules"),
     };
     format!(
-        r#"# 1. Add to your flake.nix inputs:
-inputs.nfu = {{
-  url = "github:rodrgz/nfu";
-  inputs.nixpkgs.follows = {primary};
-}};
+        r#"Next steps:
 
-# 2. Add to your nixpkgs overlays (in flake.nix or overlays/default.nix):
-nfu = inputs.nfu.lib.mkOverlay {{
-  inherit inputs;
-  target = {target}; # use the matching target for each host
-  lockFile = ./nfu.lock; # adjust relative path if inside overlays/default.nix
-}};
+1. {packages}
 
-# 3. (Optional) To install `nfu` in PATH and configure policy in Nix, import
-#    inputs.nfu.nixosModules.default (or homeManagerModules / darwinModules)
-#    and set `programs.nfu.enable = true;`.
-{explicit_note}
-# 4. Stage new files, lock the input, and preview the candidate:
-#   git add nfu.toml nfu.lock
-#   nix flake update nfu
-#   nix run github:rodrgz/nfu -- update --dry-run"#,
+2. In flake.nix, add the input:
+
+   inputs.nfu = {{
+     url = "github:rodrgz/nfu";
+     inputs.nixpkgs.follows = {primary};
+   }};
+
+   and the overlay, to {overlays}:
+
+   (inputs.nfu.lib.mkOverlay {{
+     inherit inputs;
+     lockFile = ./nfu.lock; # relative to the file with this line
+     target = {target};
+   }})
+
+3. Check the packages against your current pins, review, and build:
+
+   git add nfu.toml nfu.lock
+   nix flake lock
+   nfu update --locked
+   git diff HEAD
+   nfu build
+
+To install nfu permanently, import inputs.nfu.{modules}.default and set
+programs.nfu.enable = true."#,
         primary = serde_json::Value::String(primary_input.to_owned()),
-        target = serde_json::Value::String(detected_target.to_owned()),
+        target = serde_json::Value::String(detected.name.clone()),
     )
 }
 

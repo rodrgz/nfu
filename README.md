@@ -13,9 +13,9 @@ Overrides:
 ```
 
 You choose which packages to check and [which sources to try][fallbacks].
-The example above uses the optional NixOS release archive. By default, `nfu`
-tries the new revision, a previously validated revision from local history,
-and a second input if configured.
+`nfu init` sets up the new revision, earlier releases of the same channel, a
+previously validated revision from local history, and a second input if your
+flake has one.
 
 **[Try a fallback with GNU Hello][tutorial]** · [Set up NixOS](#getting-started)
 · [Reference][reference]
@@ -68,16 +68,6 @@ In `nfu.toml`, check the detected input names. Under `[packages]`, replace
 `include = []` with a list such as `include = ["chromium"]`. Listing a
 package enables checks for it without installing it on your system.
 
-To try earlier releases even before your first successful build, replace the
-existing `order` under `[fallback]` with this line.
-
-```toml
-order = ["primary", "cache:https://cache.nixos.org", "last_known_good"]
-```
-
-This policy checks up to ten earlier releases of the same official channel
-before trying local history. It skips any secondary input.
-
 ### 2. Add the overlay
 
 Add the following input to `flake.nix` alongside your existing inputs.
@@ -93,13 +83,13 @@ Bind the inputs with `@inputs` and add the overlay to your host. Keep your
 existing modules, system settings, and other outputs.
 
 ```nix
-outputs = { nixpkgs, nfu, ... }@inputs: {
+outputs = { nixpkgs, ... }@inputs: {
   nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
     modules = [
       ./configuration.nix
       {
         nixpkgs.overlays = [
-          (nfu.lib.mkOverlay {
+          (inputs.nfu.lib.mkOverlay {
             inherit inputs;
             lockFile = ./nfu.lock;
             target = "myhost";
