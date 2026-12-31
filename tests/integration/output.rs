@@ -621,10 +621,35 @@ fn update_verbose_reports_decisions_and_timings() {
             }
         }
         assert_eq!(phases, ["inputs", "fallback"], "{stderr}");
-        assert!(stderr.contains("resolved via nixpkgs-stable"), "{stderr}");
+        for detail in ["worktree: ", "order: ", "resolved via nixpkgs-stable"] {
+            assert!(stderr.contains(detail), "{stderr}");
+        }
         observed.push(phases);
     }
     assert_eq!(observed[0], observed[1]);
+}
+
+#[test]
+fn update_without_verbose_only_shows_progress() {
+    let h = TestHarness::new("quiet-update");
+    h.set_next_flake_lock("rev-verbose", "sha256-verbose=", "other-verbose");
+    h.set_state("rule-rev-verbose:primary", "cache-miss");
+    let out = h.run_nfu(&["update"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    success(out);
+    for line in stderr.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            [
+                "[nfu] Resolving flake inputs",
+                "[nfu] Discovering managed packages",
+                "[nfu] Querying binary cache",
+                "[nfu] Probing fallback",
+            ]
+            .iter()
+            .any(|progress| line.starts_with(progress)),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

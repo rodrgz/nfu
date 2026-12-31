@@ -13,6 +13,7 @@ impl RunObserverPort for QuietObserver {
 
 pub(super) struct IndicatifObserver {
     spinner: Option<ProgressBar>,
+    verbose: bool,
 }
 
 impl IndicatifObserver {
@@ -28,7 +29,7 @@ impl IndicatifObserver {
         } else {
             None
         };
-        Self { spinner }
+        Self { spinner, verbose }
     }
 
     fn clear(&self) {
@@ -48,7 +49,8 @@ impl RunObserverPort for IndicatifObserver {
                     anstream::eprintln!("[nfu] {message}");
                 }
             }
-            RunEvent::Verbose(message) => anstream::eprintln!("[nfu] {message}"),
+            RunEvent::Verbose(message) if self.verbose => anstream::eprintln!("[nfu] {message}"),
+            RunEvent::Verbose(_) => {}
             RunEvent::Clear => self.clear(),
         }
     }

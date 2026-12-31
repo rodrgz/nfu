@@ -62,8 +62,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 ),
             }
         };
-        let wt =
-            self.prepare_working_tree_worktree(base_head, &config.lock_file, &locks, opts.verbose)?;
+        let wt = self.prepare_working_tree_worktree(base_head, &config.lock_file, &locks)?;
+        self.verbose(format!("worktree: {}", wt.path().display()));
         let run_name = opts.target.as_deref().unwrap_or("all");
 
         let fingerprint = if opts.dry_run || saved.is_some() {
@@ -106,16 +106,12 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             ));
             None
         });
-        if opts.verbose
-            && let Some(note) = &note
-        {
+        if let Some(note) = &note {
             self.verbose(note);
         }
         let mut candidate = match reused {
             Some(mut candidate) => {
-                if opts.verbose {
-                    self.verbose("Reusing the saved preview.");
-                }
+                self.verbose("Reusing the saved preview.");
                 candidate.report.preview_reused = true;
                 candidate
             }
@@ -224,16 +220,14 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             self.report_progress("Resolving flake inputs in the isolated worktree...");
             let start = Instant::now();
             let update = self.nix.flake_update(wt.path(), &opts.inputs);
-            if opts.verbose {
-                self.verbose(format!(
-                    "Input resolution took {:.3}s.",
-                    start.elapsed().as_secs_f64()
-                ));
-            }
+            self.verbose(format!(
+                "Input resolution took {:.3}s.",
+                start.elapsed().as_secs_f64()
+            ));
             update.map_err(|err| {
                 self.map_nix_failure("update", run_name, "nix flake update failed", &err)
             })?;
-        } else if opts.verbose {
+        } else {
             self.verbose("Using the existing flake pins.");
         }
 
@@ -318,7 +312,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             flake_lock: &run.parsed_flake,
             base_head: run.base_head,
             base_locks: run.base_locks,
-            verbose: run.opts.verbose,
         };
         // The source and settings digests are filled in once they are known.
         let cache_key = UpdateCacheFingerprint {
@@ -342,11 +335,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
             if cached.fingerprint == current {
                 if cached.active_overrides.is_empty() && cached.planned_local_builds.is_empty() {
-                    if run.opts.verbose {
-                        self.verbose(
+                    self.verbose(
                             "Inputs and tracked source unchanged with no active overrides; reusing previous update result.",
                         );
-                    }
                     return Ok(CheckedTarget {
                         name: target.name.clone(),
                         selected: old_overrides,
@@ -370,12 +361,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                         &cached.planned_local_builds,
                     )
                     .map_err(|diag| self.map_eval_diag("update", &target.name, &diag))?;
-                if run.opts.verbose {
-                    self.verbose(format!(
-                        "Targeted fallback re-probe took {:.3}s.",
-                        start.elapsed().as_secs_f64()
-                    ));
-                }
+                self.verbose(format!(
+                    "Targeted fallback re-probe took {:.3}s.",
+                    start.elapsed().as_secs_f64()
+                ));
 
                 return self.finish_target(
                     wt,
@@ -391,12 +380,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         let start = Instant::now();
         let evaluated = self.evaluate_candidate(wt, &candidate);
-        if run.opts.verbose {
-            self.verbose(format!(
-                "Fallback resolution took {:.3}s.",
-                start.elapsed().as_secs_f64()
-            ));
-        }
+        self.verbose(format!(
+            "Fallback resolution took {:.3}s.",
+            start.elapsed().as_secs_f64()
+        ));
         let eval = evaluated.map_err(|diag| self.map_eval_diag("update", &target.name, &diag))?;
         self.finish_target(wt, run, target, eval, None, cache_key, digests)
     }
@@ -470,7 +457,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 })?;
             verify_combined_binaries(self.nix, wt.path(), target, &eval)
                 .map_err(|diag| self.map_eval_diag("update", &target.name, &diag))?;
-        } else if run.opts.verbose {
+        } else {
             self.verbose("Active overrides unchanged; skipping full target dry-run.");
         }
 

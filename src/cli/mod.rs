@@ -216,7 +216,6 @@ fn dispatch_command(
                 inputs,
                 locked,
                 dry_run,
-                verbose: verbose && !json,
             };
             let report = deps.update(&opts).map_err(|error| failed(error, json))?;
             if json {

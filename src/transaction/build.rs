@@ -60,9 +60,10 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let overrides = nfu_lock.effective_overrides(&target.name);
         let base_head = repo.snapshot_head(&snapshot);
         let worktree = self
-            .prepare_working_tree_worktree(base_head, lock_file, &locks, verbose)
+            .prepare_working_tree_worktree(base_head, lock_file, &locks)
             .map_err(build_config_error)?;
         let cwd = worktree.path();
+        self.verbose(format!("worktree: {}", cwd.display()));
         // The tracked files as copied, before anything can write to them.
         let source_digest = worktree.tracked_tree_fingerprint(lock_file)?;
         let name = target.name.as_str();

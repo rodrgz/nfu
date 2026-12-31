@@ -61,7 +61,6 @@ pub(crate) struct EvaluationContext<'a> {
     pub(crate) worktree_lock: NfuLock,
     pub(crate) write_lock: &'a dyn Fn(&NfuLock) -> Result<(), EvalDiag>,
     pub(crate) discover_baseline: &'a dyn Fn() -> Result<DiscoveredPackages, EvalDiag>,
-    pub(crate) verbose: bool,
 }
 
 /// What the batch dry run says about the packages that evaluate on primary.
@@ -161,10 +160,8 @@ pub(crate) fn evaluate_candidate_in_worktree(
 
     verify_combined_lock_and_versions(context, &mut packages, &selections.overrides)?;
 
-    if context.verbose && steps.iter().any(|s| matches!(s, FallbackStep::Cache(_))) {
-        context
-            .observer
-            .emit(RunEvent::Verbose(&context.releases.metrics()));
+    if steps.iter().any(|s| matches!(s, FallbackStep::Cache(_))) {
+        context.observer.verbose(&context.releases.metrics());
     }
     Ok(CandidateEvalResult {
         policy,
@@ -195,14 +192,12 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
         .chain(cached_planned_local_builds.iter().map(String::as_str))
         .collect();
 
-    if context.verbose {
-        let skipped = packages.len().saturating_sub(probe_targets.len());
-        context.observer.emit(RunEvent::Verbose(&format!(
+    let skipped = packages.len().saturating_sub(probe_targets.len());
+    context.observer.verbose(&format!(
             "[{}] fast-path: re-probing {} active/pending package(s) (skipping {skipped} unchanged primary package(s))",
             context.target.name,
             probe_targets.len()
-        )));
-    }
+        ));
 
     let mut selections = PackageSelections::default();
     for pkg in &packages {
@@ -250,13 +245,8 @@ pub(crate) fn reprobe_cached_overrides_in_worktree(
         )?;
     }
 
-    if context.verbose
-        && selections.fallback_probed
-        && steps.iter().any(|s| matches!(s, FallbackStep::Cache(_)))
-    {
-        context
-            .observer
-            .emit(RunEvent::Verbose(&context.releases.metrics()));
+    if selections.fallback_probed && steps.iter().any(|s| matches!(s, FallbackStep::Cache(_))) {
+        context.observer.verbose(&context.releases.metrics());
     }
 
     Ok(TargetedReprobeResult {
@@ -322,19 +312,17 @@ fn log_policy_overview(
         "Discovering managed packages for '{}'...",
         context.target.name
     )));
-    if context.verbose {
-        context.observer.emit(RunEvent::Verbose(&format!(
-            "[{}] order: {}",
-            context.target.name,
-            steps
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" → ")
-        )));
-        for note in &policy.diagnostics {
-            context.observer.emit(RunEvent::Verbose(note));
-        }
+    context.observer.verbose(&format!(
+        "[{}] order: {}",
+        context.target.name,
+        steps
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" → ")
+    ));
+    for note in &policy.diagnostics {
+        context.observer.verbose(note);
     }
 }
 
@@ -469,12 +457,10 @@ fn run_batch_primary_dry_run(
                             FailureKind::Failure,
                         )
                     })?;
-                if context.verbose {
-                    context.observer.emit(RunEvent::Verbose(&format!(
-                        "batch dry-run failed ({}); isolating per-package probes...",
-                        e.summary
-                    )));
-                }
+                context.observer.verbose(&format!(
+                    "batch dry-run failed ({}); isolating per-package probes...",
+                    e.summary
+                ));
                 (DryRunPlan::default(), true)
             }
         }
@@ -483,13 +469,13 @@ fn run_batch_primary_dry_run(
     let non_trivial_batch = context
         .nix
         .filter_non_trivial_drvs(&batch_plan.will_be_built);
-    if context.verbose && !batch_failed_eval && !batch_installables.is_empty() {
-        context.observer.emit(RunEvent::Verbose(&format!(
+    if !batch_failed_eval && !batch_installables.is_empty() {
+        context.observer.verbose(&format!(
             "batch dry-run: {} total drv(s), {} non-trivial drv(s), {} path(s) to fetch",
             batch_plan.will_be_built.len(),
             non_trivial_batch.len(),
             batch_plan.will_be_fetched.len()
-        )));
+        ));
     }
 
     if batch_failed_eval {
@@ -515,16 +501,14 @@ fn run_batch_primary_dry_run(
         return Ok(PrimaryProbe::Every);
     }
     let primary_probe = PrimaryProbe::Affected(affected_drvs);
-    if context.verbose {
-        let isolated = packages
-            .iter()
-            .filter(|pkg| pkg.eval_ok && primary_probe.is_needed_for(pkg))
-            .count();
-        context.observer.emit(RunEvent::Verbose(&format!(
-            "batch dry-run isolated {isolated} of {} package(s) needing individual probe",
-            packages.len()
-        )));
-    }
+    let isolated = packages
+        .iter()
+        .filter(|pkg| pkg.eval_ok && primary_probe.is_needed_for(pkg))
+        .count();
+    context.observer.verbose(&format!(
+        "batch dry-run isolated {isolated} of {} package(s) needing individual probe",
+        packages.len()
+    ));
 
     Ok(primary_probe)
 }
@@ -556,12 +540,10 @@ impl PackageResolver<'_> {
             .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;
 
         if !self.primary_probe.is_needed_for(pkg) {
-            if context.verbose {
-                context.observer.emit(RunEvent::Verbose(&format!(
-                    "[{}] {} available on primary (batch)",
-                    context.target.name, pkg.attr
-                )));
-            }
+            context.observer.verbose(&format!(
+                "[{}] {} available on primary (batch)",
+                context.target.name, pkg.attr
+            ));
             selections.verified_primary.insert(pkg.attr.clone());
             return Ok(());
         }
@@ -667,10 +649,10 @@ impl PackageResolver<'_> {
         let context = self.context;
         selections.fallback_probed = true;
         let (mut details, mut shown) = (vec![primary_detail.0], vec![primary_detail.1]);
-        if context.verbose && !self.steps.contains(&FallbackStep::Secondary) {
+        if !self.steps.contains(&FallbackStep::Secondary) {
             context
                 .observer
-                .emit(RunEvent::Verbose("secondary disabled by effective policy"));
+                .verbose("secondary disabled by effective policy");
         }
 
         let mut cache = ProbeCache::default();
@@ -684,9 +666,7 @@ impl PackageResolver<'_> {
                 let (source, label) =
                     match candidate_for_step(context, self.policy, pkg, step, index)? {
                         Candidate::Skip(message) => {
-                            if context.verbose {
-                                context.observer.emit(RunEvent::Verbose(&message));
-                            }
+                            context.observer.verbose(&message);
                             if matches!(step, FallbackStep::Secondary) {
                                 selections.notes.push(format!("{}: {message}", pkg.attr));
                             }
@@ -714,12 +694,9 @@ impl PackageResolver<'_> {
                 )?;
                 match outcome {
                     outcome @ (ProbeOutcome::Passed | ProbeOutcome::PlannedLocalBuild) => {
-                        if context.verbose {
-                            context.observer.emit(RunEvent::Verbose(&format!(
-                                "  -> '{}' resolved via {label}",
-                                pkg.attr
-                            )));
-                        }
+                        context
+                            .observer
+                            .verbose(&format!("  -> '{}' resolved via {label}", pkg.attr));
                         selections.record(&pkg.attr, &outcome, probe_entry);
                         return Ok(());
                     }
@@ -727,12 +704,9 @@ impl PackageResolver<'_> {
                         detail, cause, log, ..
                     } => {
                         let failed = explain(&detail, cause.as_deref());
-                        if context.verbose {
-                            context.observer.emit(RunEvent::Verbose(&format!(
-                                "  -> '{}' failed on {label}: {failed}",
-                                pkg.attr
-                            )));
-                        }
+                        context
+                            .observer
+                            .verbose(&format!("  -> '{}' failed on {label}: {failed}", pkg.attr));
                         if matches!(step, FallbackStep::Secondary) {
                             selections.notes.push(format!("{}: {failed}", pkg.attr));
                         }
@@ -994,11 +968,11 @@ fn candidate_for_step(
             let channel = context
                 .releases
                 .describe(context.candidate_flake_lock, &policy.inputs.primary);
-            if context.verbose && index == 0 {
-                context.observer.emit(RunEvent::Verbose(&format!(
+            if index == 0 {
+                context.observer.verbose(&format!(
                     "[{}] {channel} {} {step}, limit {limit}",
                     pkg.attr, policy.inputs.primary
-                )));
+                ));
             }
             let Some(locked) = context.releases.source(
                 context.candidate_flake_lock,

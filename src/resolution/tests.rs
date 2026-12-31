@@ -562,7 +562,6 @@ fn evaluate_with_releases(
             Ok(())
         },
         discover_baseline: &|| unreachable!(),
-        verbose: false,
     })
 }
 
@@ -1238,7 +1237,6 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
             Ok(())
         },
         discover_baseline: &|| unreachable!(),
-        verbose: false,
     })
     .err()
     .expect("missing secondary with no remaining step must fail");
@@ -1274,7 +1272,6 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
         discover_baseline: &|| unreachable!(),
-        verbose: false,
     })
     .expect("should fall through to LKG");
     assert!(matches!(
@@ -1299,7 +1296,6 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
         discover_baseline: &|| unreachable!(),
-        verbose: false,
     })
     .expect("primary passing should ignore missing secondary");
     assert!(res.selected_overrides.is_empty());
@@ -1605,7 +1601,6 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
                 worktree_lock: NfuLock::empty(),
                 write_lock: &|_| Ok(()),
                 discover_baseline: &|| unreachable!(),
-                verbose: false,
             },
             &policy,
             &packages,
@@ -1647,7 +1642,6 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
                 Ok(())
             },
             discover_baseline: &|| unreachable!(),
-            verbose: false,
         },
         &policy,
         &packages,
@@ -1833,7 +1827,6 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
             worktree_lock: NfuLock::empty(),
             write_lock: &|_| Ok(()),
             discover_baseline: &|| unreachable!(),
-            verbose: false,
         },
         &lkg_policy,
         &packages,
@@ -2337,7 +2330,6 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
                     unresolved: Vec::new(),
                 })
             },
-            verbose: false,
         })
     };
     let eval_incomplete = evaluate_partial(&nix_incomplete).unwrap();
@@ -2400,7 +2392,6 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
         discover_baseline: &|| panic!("baseline discovery must not run when complete"),
-        verbose: false,
     })
     .unwrap();
     assert!(eval_complete.selected_overrides.is_empty());
@@ -2471,7 +2462,6 @@ fn cache_step_explains_skipped_remote_query_and_redacts_urls() {
                 Ok(())
             },
             discover_baseline: &|| unreachable!(),
-            verbose: true,
         })
         .err()
         .expect("local build requirement must reject release pin without remote query");
@@ -2589,7 +2579,6 @@ fn cache_step_handles_complete_missing_and_inconclusive_remote_cache_outcomes() 
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
         discover_baseline: &|| unreachable!(),
-        verbose: true,
     })
     .unwrap();
     assert_eq!(nix_miss.remote_calls.get(), 1);
@@ -2698,7 +2687,6 @@ fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_
             worktree_lock: NfuLock::empty(),
             write_lock: &|_| Ok(()),
             discover_baseline: &|| unreachable!(),
-            verbose: true,
         },
         &policy,
         &packages,
@@ -2766,7 +2754,6 @@ fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_
                 worktree_lock: NfuLock::empty(),
                 write_lock: &|_| Ok(()),
                 discover_baseline: &|| unreachable!(),
-                verbose: false,
             },
             &policy,
             &packages,

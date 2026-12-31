@@ -7,5 +7,10 @@ pub(crate) enum RunEvent<'a> {
 
 /// Port implemented by terminal/presentation observers.
 pub(crate) trait RunObserverPort {
+    /// Whether `Verbose` events are shown is the observer's decision.
     fn emit(&self, event: RunEvent<'_>);
+
+    fn verbose(&self, message: &str) {
+        self.emit(RunEvent::Verbose(message));
+    }
 }

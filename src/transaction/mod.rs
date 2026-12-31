@@ -188,7 +188,6 @@ pub(crate) struct UpdateOptions {
     pub(crate) inputs: Vec<String>,
     pub(crate) locked: bool,
     pub(crate) dry_run: bool,
-    pub(crate) verbose: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -369,7 +368,6 @@ struct Candidate<'a> {
     flake_lock: &'a FlakeLock,
     base_head: &'a str,
     base_locks: &'a CheckoutLocks,
-    verbose: bool,
 }
 
 pub(super) struct CheckoutLocks {
@@ -436,12 +434,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         base_head: &str,
         lock_file: &str,
         locks: &CheckoutLocks,
-        verbose: bool,
     ) -> Result<G::Worktree> {
         let wt = self.repo.create_worktree(base_head)?;
-        if verbose {
-            self.verbose(format!("worktree: {}", wt.path().display()));
-        }
         self.repo.copy_tracked_files(&wt)?;
         self.refuse_submodule_flake(wt.path())?;
         workspace::check_worktree_file_paths(&wt, lock_file)?;
@@ -609,7 +603,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     candidate.base_head,
                     &candidate.config.lock_file,
                     candidate.base_locks,
-                    false,
                 )
                 .map_err(|err| {
                     let kind = err.kind();
@@ -649,7 +642,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             worktree_lock,
             write_lock: &write_lock,
             discover_baseline: &discover_baseline,
-            verbose: candidate.verbose,
         })
     }
 
@@ -658,7 +650,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     }
 
     fn verbose(&self, message: impl AsRef<str>) {
-        self.observer.emit(RunEvent::Verbose(message.as_ref()));
+        self.observer.verbose(message.as_ref());
     }
 
     fn clear(&self) {

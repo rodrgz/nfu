@@ -761,7 +761,6 @@ fn update_with_candidate(repo: &MemoryWorkspace, candidate: &str) -> Result<supe
         inputs: Vec::new(),
         locked: false,
         dry_run: false,
-        verbose: false,
     })
 }
 
@@ -872,7 +871,6 @@ fn build_seeds_last_known_good_and_update_preserves_approval() {
             inputs: Vec::new(),
             locked: false,
             dry_run: false,
-            verbose: false,
         })
         .unwrap();
 
@@ -940,7 +938,6 @@ fn interrupted_preview_and_update_preserve_the_failure_log() {
                     inputs: Vec::new(),
                     locked: false,
                     dry_run,
-                    verbose: false,
                 })
                 .unwrap_err();
             assert!(matches!(err, TransactionError::Interrupted));
