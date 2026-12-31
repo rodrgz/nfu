@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::lockfile::FlakeLock;
@@ -185,6 +186,18 @@ fn settings_fingerprint(cwd: &Path) -> Result<String, NixFailure> {
     Ok(hash.finalize().to_hex().to_string())
 }
 
+/// Runs `nix` and reads the JSON that it answers.
+fn nix_json<T: DeserializeOwned>(
+    cwd: &Path,
+    args: &[&str],
+    network_mode: NetworkCheckMode,
+) -> Result<T, NixFailure> {
+    let command = || format_command("nix", args);
+    let output = run_process(cwd, "nix", args, false)?;
+    let (stdout, _) = check_command_output(command, &output, None, network_mode)?;
+    serde_json::from_str(&stdout).map_err(|error| NixFailure::unreadable(command(), stdout, error))
+}
+
 fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<Value, NixFailure> {
     let mut args = Vec::with_capacity(if apply.is_some() { 6 } else { 4 });
     args.extend(["eval", "--json", "--no-update-lock-file", installable]);
@@ -192,43 +205,25 @@ fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<Value
         args.push("--apply");
         args.push(expression);
     }
-    let output = run_process(cwd, "nix", &args, false)?;
-    let (stdout, _) = check_command_output(
-        || format_command("nix", &args),
-        &output,
-        None,
-        NetworkCheckMode::AlsoWarnOnSuccess,
-    )?;
-    serde_json::from_str(&stdout)
-        .map_err(|error| NixFailure::unreadable(format_command("nix", &args), stdout, error))
+    nix_json(cwd, &args, NetworkCheckMode::AlsoWarnOnSuccess)
 }
 
 impl FlakeInspectorPort for NixCliAdapter {
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure> {
         let args = ["flake", "show", "--json", "--no-update-lock-file", "."];
-        let output = run_process(cwd, "nix", &args, false)?;
-        let (stdout, _) = check_command_output(
-            || format_command("nix", &args),
-            &output,
-            None,
-            NetworkCheckMode::AlsoWarnOnSuccess,
-        )?;
-        serde_json::from_str(&stdout)
-            .map_err(|error| NixFailure::unreadable(format_command("nix", &args), stdout, error))
+        nix_json(cwd, &args, NetworkCheckMode::AlsoWarnOnSuccess)
     }
 
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure> {
-        let installable = format!(".#{attr}");
-        let value = eval_json(cwd, &installable, Some("builtins.attrNames"))?;
-        serde_json::from_value(value).map_err(|error| {
-            NixFailure::unreadable(
-                format!(
-                    "nix eval --json --no-update-lock-file {installable} --apply builtins.attrNames"
-                ),
-                "",
-                error,
-            )
-        })
+        let args = [
+            "eval",
+            "--json",
+            "--no-update-lock-file",
+            &format!(".#{attr}"),
+            "--apply",
+            "builtins.attrNames",
+        ];
+        nix_json(cwd, &args, NetworkCheckMode::AlsoWarnOnSuccess)
     }
 
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure> {
@@ -280,15 +275,7 @@ impl FlakeInspectorPort for NixCliAdapter {
             "--apply",
             "flake: flake.inputs.self.submodules or false",
         ];
-        let output = run_process(cwd, "nix", &args, false)?;
-        let (stdout, _) = check_command_output(
-            || format_command("nix", &args),
-            &output,
-            None,
-            NetworkCheckMode::OnFailureOnly,
-        )?;
-        serde_json::from_str(&stdout)
-            .map_err(|error| NixFailure::unreadable(format_command("nix", &args), stdout, error))
+        nix_json(cwd, &args, NetworkCheckMode::OnFailureOnly)
     }
 
     fn settings_fingerprint(&self, cwd: &Path) -> Result<String, NixFailure> {
