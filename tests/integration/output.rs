@@ -653,6 +653,23 @@ fn update_without_verbose_only_shows_progress() {
 }
 
 #[test]
+fn build_reports_progress_on_stderr_and_json_silences_it() {
+    let h = TestHarness::new("build-progress");
+    for args in [&["build"][..], &["build", "--verbose"]] {
+        let out = h.run_nfu(args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let stdout = success(out);
+        assert!(stderr.contains("[nfu] Building 'host'"), "{stderr}");
+        assert!(!stdout.contains("[nfu]"), "{stdout}");
+    }
+
+    let out = h.run_nfu(&["build", "--json", "--verbose"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    json_success(out);
+    assert!(!stderr.contains("[nfu]"), "{stderr}");
+}
+
+#[test]
 fn build_streams_configured_runner_and_keeps_json_clean() {
     let h = TestHarness::new("build-nom");
     rewrite_config(&h, |cfg| {

@@ -82,9 +82,6 @@ pub(super) enum Commands {
         /// Package discovery mode (explicit starts with an empty include list)
         #[arg(long, value_enum)]
         mode: Option<PackageModeArg>,
-        /// Validate the current configuration as the initial history baseline
-        #[arg(long)]
-        validate_baseline: bool,
         /// Overwrite existing nfu.toml and nfu.lock
         #[arg(long)]
         force: bool,

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::history::{ApprovedBuildRecord, BuildIdentity, PackageHistoryEntry, PackageSource};
 use crate::lockfile::{FlakeLock, OverrideEntry, OverrideSource};
-use crate::policy::{ManagedPackage, RepoConfig, TargetConfig};
+use crate::policy::{ManagedPackage, TargetConfig};
 use crate::resolution::{
     LockedPackages, resolve_effective_policy, validate_locked_packages, verify_primary_input_locked,
 };
@@ -22,17 +22,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let _lock = self.repo.acquire_run_lock()?;
         let config = self.load_config().map_err(build_config_error)?;
         let target = config.select_target(opts.target.as_deref())?;
-        self.build_locked(&config, target, opts.out_link.as_deref(), opts.verbose)
-    }
-
-    /// Validate the pair with the caller's run lock held.
-    pub(super) fn build_locked(
-        &mut self,
-        config: &RepoConfig,
-        target: &TargetConfig,
-        out_link: Option<&Path>,
-        verbose: bool,
-    ) -> Result<BuildReport> {
+        let verbose = opts.verbose;
         let repo = self.repo;
         let lock_file = &config.lock_file;
         let snapshot = repo.capture_snapshot(lock_file).map_err(invalid_pair)?;
@@ -77,7 +67,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 &error,
             )
         })?;
-        let policy = resolve_effective_policy(self.nix, cwd, config, target).map_err(|error| {
+        let policy = resolve_effective_policy(self.nix, cwd, &config, target).map_err(|error| {
             self.map_nix_failure("build", name, "failed to read target policy", &error)
         })?;
         verify_primary_input_locked(target, &policy, &flake_lock).map_err(invalid_pair)?;
@@ -139,7 +129,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             let message = format!("failed to prepare history append: {error}");
             self.record_failure("build", name, error.kind(), &message, &message)
         })?;
-        let out_links = if let Some(requested) = out_link {
+        let out_links = if let Some(requested) = &opts.out_link {
             let path = repo.root().join(requested);
             self.nix
                 .publish_output_links(repo.root(), &path, &outputs)

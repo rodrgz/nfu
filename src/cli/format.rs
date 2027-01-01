@@ -267,9 +267,6 @@ pub(super) fn format_init_human(r: &InitReport) -> String {
     if let Some(warning) = &r.discovery_warning {
         let _ = writeln!(out, "Warning: {warning}");
     }
-    if r.baseline_validated {
-        let _ = writeln!(out, "  baseline validated: {GREEN}yes{GREEN:#}");
-    }
     out.push('\n');
     out.push_str(&r.snippet);
     out.push('\n');

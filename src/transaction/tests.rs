@@ -1151,9 +1151,7 @@ fn init_recovers_config_when_the_lock_write_fails() {
             attr: Some("packages.x86_64-linux.default".into()),
             pkgs_attr: None,
             mode: None,
-            validate_baseline: false,
             force: true,
-            verbose: false,
         })
         .unwrap_err();
         let message = error.to_string();

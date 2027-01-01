@@ -3,8 +3,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 use super::harness::{
-    FIXTURE_OUT_PATH, TestHarness, failure, history_path, json_failure, json_success, nix_calls,
-    reject_non_regular_files, success, target_realizations,
+    FIXTURE_OUT_PATH, TestHarness, failure, json_success, nix_calls, reject_non_regular_files,
+    success, target_realizations,
 };
 
 #[test]
@@ -121,7 +121,6 @@ fn init_discovers_opaque_home_configurations_and_honors_umask() {
     assert_eq!(report["target"], "user@host");
     assert_eq!(report["type"], "home-manager");
     assert_eq!(report["attr"], "homeConfigurations.\"user@host\"");
-    assert_eq!(report["baselineValidated"], false);
     assert!(report["discoveryWarning"].is_null());
 
     for (mask, mode) in [("022", 0o644), ("077", 0o600)] {
@@ -292,68 +291,5 @@ fn init_accepts_explicit_flake_attr_and_package_root() {
     assert_eq!(
         cfg["targets"]["app"]["pkgs_attr"].as_str(),
         Some("packages.x86_64-linux")
-    );
-
-    let history_before = fs::read(history_path(&h)).unwrap();
-    let missing = json_failure(
-        h.run_nfu(&[
-            "init",
-            "--attr",
-            "packages.x86_64-linux.default-missing",
-            "--force",
-            "--validate-baseline",
-            "--json",
-        ]),
-        1,
-    );
-    assert!(missing.contains("default-missing"), "{missing}");
-    assert!(
-        missing.contains("baseline validation failed after writing"),
-        "{missing}"
-    );
-    let generated = fs::read_to_string(h.repo_dir.join("nfu.toml")).unwrap();
-    assert!(generated.contains("packages.x86_64-linux.default-missing"));
-    assert!(h.repo_dir.join("nfu.lock").is_file());
-    assert_eq!(fs::read(history_path(&h)).unwrap(), history_before);
-}
-
-#[test]
-fn baseline_validation_shows_the_progress_of_build() {
-    let h = TestHarness::new("init-progress");
-    let init = |attr: &str, extra: &[&str]| {
-        h.run_nfu(&[&["init", "--force", "--attr", attr], extra].concat())
-    };
-    let attr = "packages.x86_64-linux.default";
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-
-    for extra in [
-        &["--validate-baseline"][..],
-        &["--validate-baseline", "--verbose"],
-    ] {
-        let out = init(attr, extra);
-        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
-        assert!(out.status.success(), "{stderr}");
-        assert!(stderr.contains("[nfu] Building 'default'"), "{stderr}");
-        assert!(stdout.contains("baseline"), "{stdout}");
-        assert!(!stdout.contains("[nfu]"), "{stdout}");
-    }
-
-    let out = init(attr, &["--validate-baseline", "--json", "--verbose"]);
-    json_success(out.clone());
-    assert!(
-        !text(&out.stderr).contains("[nfu]"),
-        "{}",
-        text(&out.stderr)
-    );
-
-    let stderr = text(&init(attr, &["--verbose"]).stderr);
-    assert!(!stderr.contains("[nfu]"), "{stderr}");
-
-    let missing = "packages.x86_64-linux.default-missing";
-    let stderr = failure(init(missing, &["--validate-baseline"]), 1);
-    assert!(stderr.contains("[nfu] "), "{stderr}");
-    assert!(
-        stderr.contains("baseline validation failed after writing"),
-        "{stderr}"
     );
 }

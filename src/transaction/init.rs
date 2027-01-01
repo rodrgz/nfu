@@ -9,7 +9,7 @@ use super::workspace::{self, GitWorkspacePort};
 use super::{InitOptions, InitReport, Result, TransactionDeps, TransactionError};
 
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
-    pub(crate) fn init(&mut self, opts: &InitOptions) -> Result<InitReport> {
+    pub(crate) fn init(&self, opts: &InitOptions) -> Result<InitReport> {
         let repo = self.repo;
         let _run_lock = repo.acquire_run_lock()?;
         let toml_path = repo.root().join("nfu.toml");
@@ -72,15 +72,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             ));
         }
 
-        let baseline_validated = if opts.validate_baseline
-            && repo.has_commits()?
-            && repo.file_exists(&repo.root().join("flake.lock"))
-        {
-            self.validate_initial_baseline(&detected.name, opts.verbose)?
-        } else {
-            false
-        };
-
         let snippet = if detected.kind == TargetType::FlakeAttr {
             "Next steps:\n\n   git add nfu.toml nfu.lock\n   nfu update\n   git diff HEAD\n   nfu build"
                 .to_owned()
@@ -96,7 +87,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             detected_attr: detected.attr,
             primary_input,
             secondary_input,
-            baseline_validated,
             snippet,
         })
     }
@@ -125,20 +115,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             })
             .cloned();
         Ok((primary, secondary))
-    }
-
-    fn validate_initial_baseline(&mut self, detected_target: &str, verbose: bool) -> Result<bool> {
-        let cfg = self.load_config()?;
-        let target_cfg = cfg.select_target(Some(detected_target))?;
-        self.build_locked(&cfg, target_cfg, None, verbose)
-            .map_err(|err| match err {
-                TransactionError::Interrupted => err,
-                _ => err.reworded(format!(
-                    "baseline validation failed after writing nfu.toml and nfu.lock: {}",
-                    err.message()
-                )),
-            })?;
-        Ok(true)
     }
 }
 

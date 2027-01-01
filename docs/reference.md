@@ -41,7 +41,6 @@ initialization unless you use `--force`.
 | `--mode MODE` | Select [managed packages](#managed-packages) with `auto` or `explicit`. Hosts and homes default to `auto`. Standalone targets require `explicit`. |
 | `--attr ATTR` | Configure a [standalone flake output](#standalone-flakes) as the target. |
 | `--pkgs-attr ATTR` | Specify the package set for a standalone target. Requires `--attr`. |
-| `--validate-baseline` | Run an initial build after writing the files. `init` skips the build if the repository lacks a commit or `flake.lock`. |
 | `--force` | **Replace both `nfu.toml` and `nfu.lock`, discarding all overrides.** |
 
 Review the generated configuration before committing it.
@@ -178,7 +177,7 @@ nfu status --json | jq -e '.lockPairStatus == "validated"'
 
 | Command | Fields on success |
 | --- | --- |
-| `init` | `target`, `type`, `attr`, `primaryInput`, `secondaryInput`, `createdLock`, `baselineValidated`, `discoveryWarning` |
+| `init` | `target`, `type`, `attr`, `primaryInput`, `secondaryInput`, `createdLock`, `discoveryWarning` |
 | `update` | `action`, `phase` (`preview` or `prepared`), `inputDiffs`, `flakeLockChanged`, `nfuLockChanged`, `previewReused`, `notes`, `targets` |
 | `update` under `targets.NAME` | `transitions`, `activeOverrides`, `plannedLocalBuilds`, `notes` |
 | `build` | `action`, `phase` (`validated`), `target`, `outPaths`, `outLinks` |

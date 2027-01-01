@@ -177,9 +177,7 @@ pub(crate) struct InitOptions {
     pub(crate) attr: Option<String>,
     pub(crate) pkgs_attr: Option<String>,
     pub(crate) mode: Option<PackageMode>,
-    pub(crate) validate_baseline: bool,
     pub(crate) force: bool,
-    pub(crate) verbose: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -350,7 +348,6 @@ pub(crate) struct InitReport {
     pub(crate) detected_attr: String,
     pub(crate) primary_input: String,
     pub(crate) secondary_input: Option<String>,
-    pub(crate) baseline_validated: bool,
     #[serde(skip)]
     pub(crate) snippet: String,
 }
