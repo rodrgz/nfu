@@ -19,7 +19,7 @@ use crate::history::{HistoryError, HistoryLedgerPort};
 use crate::lockfile::{
     FlakeLock, LockfileError, NFU_LOCK_FILE, NfuLock, OverrideEntry, OverrideTransition,
 };
-use crate::policy::{PackageMode, PolicyError, RepoConfig, TargetConfig, TargetType};
+use crate::policy::{PackageMode, PolicyError, PolicySource, RepoConfig, TargetConfig, TargetType};
 use crate::resolution::{
     CandidateEvalResult, EvalDiag, EvaluationContext, NixFailure, NixFailureKind, NixToolchainPort,
     ReleaseArchivePort, TargetedReprobeResult, discover_packages, evaluate_candidate_in_worktree,
@@ -705,10 +705,15 @@ fn baseline_discovery_error(err: &NixFailure) -> EvalDiag {
 fn append_empty_packages_warning(eval: &CandidateEvalResult, notes: &mut Vec<String>) {
     if eval.policy.fallback.enable && eval.packages.is_empty() {
         match eval.policy.packages.mode {
-            PackageMode::Explicit => notes.push(
-                "Warning: packages.mode = \"explicit\" has an empty include list; no packages are managed for fallback. Add package names to [packages].include in nfu.toml (or switch to mode = \"auto\")."
-                    .to_string(),
-            ),
+            PackageMode::Explicit => {
+                let include = match eval.policy.source {
+                    PolicySource::Module => "programs.nfu.packages.include",
+                    PolicySource::Toml => "[packages].include in nfu.toml",
+                };
+                notes.push(format!(
+                    "Warning: packages.mode = \"explicit\" has an empty include list; no packages are managed for fallback. Add package names to {include} (or switch to mode = \"auto\")."
+                ));
+            }
             PackageMode::Auto => notes.push(
                 "Warning: automatic package discovery found 0 Home Manager user applications for this target (requires standalone Home Manager or `home-manager.useGlobalPkgs = true`). On NixOS or nix-darwin without Home Manager, set `packages.mode = \"explicit\"` and list packages in `packages.include`."
                     .to_string(),

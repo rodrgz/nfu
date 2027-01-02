@@ -845,6 +845,18 @@ pub(super) const FIXTURE_OUT_PATH: &str = "/nix/store/55555555555555555555555555
 pub(super) const SYSTEM_INSTALLABLE: &str =
     ".#nixosConfigurations.host.config.system.build.toplevel";
 
+/// What an enabled module exports when only `enable` is set.
+pub(super) fn module_spec() -> serde_json::Value {
+    serde_json::json!({
+        "version": 1,
+        "target": null,
+        "buildCommand": null,
+        "inputs": {"primary": "nixpkgs", "secondary": null},
+        "fallback": {"enable": true, "order": null},
+        "packages": {"mode": "explicit", "include": [], "exclude": [], "policy": {}}
+    })
+}
+
 pub(super) fn success(out: Output) -> String {
     assert!(
         out.status.success(),

@@ -233,7 +233,9 @@ Symbolic links are invalid.
 ### Settings
 
 Defaults apply to omitted keys. [`nfu init`](#nfu-init) writes explicit
-values for some settings.
+values for some settings. `build_command`, `inputs`, `fallback`, and
+`packages` apply only to targets that don't enable the
+[Nix module](#nix-module).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -410,21 +412,38 @@ Configure the [module](#install-with-a-nix-module) under `programs.nfu`.
 | `enable` | `false` | Install the CLI and expose the module's policy to it. |
 | `package` | Package from the `nfu` input | CLI package to install. |
 | `applyOverlay` | `false` | Add the overlay to `nixpkgs.overlays` on NixOS or nix-darwin. |
-| `lockFile`, `target` | None | Required overlay arguments when `applyOverlay` is enabled. |
+| `lockFile`, `target` | None | Required overlay arguments when `applyOverlay` is enabled. `lockFile` is a Nix path such as `./nfu.lock` or an absolute path string, and `target` is the name of this configuration's target in `nfu.toml`. |
 
 Policy options use camel case, including `buildCommand`, `fallback.order`,
 and `packages.policy.NAME.allowLocalBuild`. Define `version` and targets
 in `nfu.toml`.
 
-Explicit module values override [TOML settings](#settings), including empty
-lists and `null` where allowed. Lists and the `packages.policy` table are
-replaced as a whole. Setting `fallback.enable = false` in either location
-disables fallbacks.
+Each target takes its policy from exactly one place. The two are never
+merged.
+
+- If the target's configuration enables the module
+  (`programs.nfu.enable = true`), `inputs`, `fallback`, `packages`, and
+  `buildCommand` come from `programs.nfu` alone, including the module's
+  defaults. `nfu` uses none of these [TOML settings](#settings) for that
+  target, not even `fallback.enable = false`.
+- Otherwise, and for every `flake-attr` target, they come from `nfu.toml`.
+
+`nfu update -v` and `nfu build -v` say which one they used. A policy option
+left at its default means the same in both places.
+
+On NixOS and nix-darwin, `nfu` reads only the system's `programs.nfu`.
+Policy options set in a Home Manager configuration inside the system are
+never read, and Home Manager warns about them.
+
+The module and the CLI must come from the same version of `nfu`. If they
+don't, run `nix flake update nfu`.
 
 ### Install with a Nix module
 
 Add the [flake input](../README.md#2-add-the-overlay), import the module
-for your system, and set `programs.nfu.enable = true`.
+for your system, and set `programs.nfu.enable = true`. The policy then comes
+from the [module options](#nix-module), so move the policy settings of
+`nfu.toml` there. Keep `version` and the targets in `nfu.toml`.
 
 | System | Module | Overlay |
 | --- | --- | --- |

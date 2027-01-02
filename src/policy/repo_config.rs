@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::effective_policy::EffectivePolicy;
 use super::target::{TargetConfig, TargetType};
 use super::{CacheUrl, FallbackOrder, FallbackStep, PolicyError, Result};
 
@@ -76,7 +75,7 @@ pub(crate) struct PackagePolicyOverride {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct PackagesConfig {
     pub(crate) mode: PackageMode,
     pub(crate) include: Vec<String>,
@@ -86,7 +85,6 @@ pub(crate) struct PackagesConfig {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RepoConfig {
-    pub(super) explicit: Vec<&'static str>,
     pub(crate) build_command: Option<Vec<String>>,
     pub(crate) inputs: InputsConfig,
     pub(crate) fallback: FallbackConfig,
@@ -150,58 +148,9 @@ struct RawTomlInputs {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RawFallback {
+struct RawTomlFallback {
     order: Option<Vec<String>>,
     enable: Option<bool>,
-}
-
-impl RawFallback {
-    pub(super) fn apply_to(
-        self,
-        target: &mut FallbackConfig,
-        source: &str,
-        explicit: &mut Vec<&'static str>,
-    ) -> Result<()> {
-        if let Some(order) = self.order {
-            target.order = Some(FallbackOrder::parse(&order, source)?);
-            explicit.push("order");
-        }
-        if let Some(enable) = self.enable {
-            target.enable = enable;
-            explicit.push("enable");
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawPackages {
-    mode: Option<PackageMode>,
-    include: Option<Vec<String>>,
-    exclude: Option<Vec<String>>,
-    policy: Option<BTreeMap<String, PackagePolicyOverride>>,
-}
-
-impl RawPackages {
-    pub(super) fn apply_to(self, target: &mut PackagesConfig, explicit: &mut Vec<&'static str>) {
-        if let Some(mode) = self.mode {
-            explicit.push("packages.mode");
-            target.mode = mode;
-        }
-        if let Some(include) = self.include {
-            explicit.push("packages.include");
-            target.include = include;
-        }
-        if let Some(exclude) = self.exclude {
-            explicit.push("packages.exclude");
-            target.exclude = exclude;
-        }
-        if let Some(policy) = self.policy {
-            explicit.push("packages.policy");
-            target.policy = policy;
-        }
-    }
 }
 
 /// `setting` names the value in the error.
@@ -247,9 +196,9 @@ struct RawRepoConfig {
     #[serde(default)]
     inputs: RawTomlInputs,
     #[serde(default)]
-    fallback: RawFallback,
+    fallback: RawTomlFallback,
     #[serde(default)]
-    packages: RawPackages,
+    packages: PackagesConfig,
     targets: Option<BTreeMap<String, RawTomlTarget>>,
 }
 
@@ -263,10 +212,6 @@ impl RepoConfig {
             )));
         }
 
-        let mut explicit = Vec::new();
-        if parsed.build_command.is_some() {
-            explicit.push("build_command");
-        }
         let build_command = match parsed.build_command {
             None => None,
             Some(command) => command.into_argv("nfu.toml: build_command")?,
@@ -274,21 +219,19 @@ impl RepoConfig {
 
         let mut inputs = InputsConfig::default();
         if let Some(primary) = parsed.inputs.primary {
-            explicit.push("inputs.primary");
             inputs.primary = parse_primary(primary, "nfu.toml: inputs.primary")?;
         }
         if let Some(secondary) = parsed.inputs.secondary {
-            explicit.push("inputs.secondary");
             inputs.secondary = parse_secondary(secondary)?;
         }
 
         let mut fallback = FallbackConfig::default();
-        parsed
-            .fallback
-            .apply_to(&mut fallback, "nfu.toml: fallback", &mut explicit)?;
-
-        let mut packages = PackagesConfig::default();
-        parsed.packages.apply_to(&mut packages, &mut explicit);
+        if let Some(order) = parsed.fallback.order {
+            fallback.order = Some(FallbackOrder::parse(&order, "nfu.toml: fallback")?);
+        }
+        if let Some(enable) = parsed.fallback.enable {
+            fallback.enable = enable;
+        }
 
         let raw_targets = parsed.targets.ok_or_else(|| {
             PolicyError::Invalid("nfu.toml: missing [targets.<name>] section".to_string())
@@ -328,11 +271,10 @@ impl RepoConfig {
         }
 
         Ok(Self {
-            explicit,
             build_command,
             inputs,
             fallback,
-            packages,
+            packages: parsed.packages,
             targets,
         })
     }
@@ -360,16 +302,6 @@ impl RepoConfig {
                     }
                 }
             }
-        }
-    }
-
-    pub(crate) fn fallback_policy(&self) -> EffectivePolicy {
-        EffectivePolicy {
-            diagnostics: self.diagnostics(&[], &self.inputs, &self.fallback),
-            build_command: self.build_command.clone(),
-            inputs: self.inputs.clone(),
-            fallback: self.fallback.clone(),
-            packages: self.packages.clone(),
         }
     }
 }

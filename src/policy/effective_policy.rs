@@ -1,16 +1,40 @@
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::repo_config::{
-    FallbackConfig, InputsConfig, PackagesConfig, RawBuildCommand, RawPackages, RepoConfig,
+    FallbackConfig, InputsConfig, PackageMode, PackagePolicyOverride, PackagesConfig,
+    RawBuildCommand, RepoConfig, parse_primary, parse_secondary,
 };
-use super::{FallbackOrder, FallbackStep, PolicyError, Result};
+use super::{CacheUrl, FallbackOrder, FallbackStep, PolicyError, Result};
 
-/// Merged policy for a single target.
+/// The one place that the policy of a target is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PolicySource {
+    /// `programs.nfu`, when the target enables the module.
+    Module,
+    /// `nfu.toml`, for every other target.
+    Toml,
+}
+
+impl fmt::Display for PolicySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Module => "programs.nfu",
+            Self::Toml => "nfu.toml",
+        })
+    }
+}
+
+/// The policy of a single target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EffectivePolicy {
-    pub(crate) diagnostics: Vec<String>,
+    pub(crate) source: PolicySource,
     pub(crate) build_command: Option<Vec<String>>,
     pub(crate) inputs: InputsConfig,
     pub(crate) fallback: FallbackConfig,
@@ -55,124 +79,152 @@ pub(crate) struct ManagedPackage {
     pub(crate) version: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// A policy as Nix exports it, with the names of the module options. Every field
+/// is required: a missing one means another format, not a default.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawNixInputs {
-    primary: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
-    secondary: Option<Option<String>>,
+struct NixPolicy {
+    #[serde(deserialize_with = "Option::deserialize")]
+    build_command: Option<RawBuildCommand>,
+    inputs: NixInputs,
+    fallback: NixFallback,
+    packages: NixPackages,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawNixFallback {
-    #[serde(default, deserialize_with = "deserialize_present_option")]
-    order: Option<Option<Vec<String>>>,
-    enable: Option<bool>,
+struct NixInputs {
+    primary: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    secondary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NixFallback {
+    enable: bool,
+    #[serde(deserialize_with = "deserialize_order")]
+    order: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NixPackages {
+    mode: PackageMode,
+    include: Vec<String>,
+    exclude: Vec<String>,
+    policy: BTreeMap<String, NixPackagePolicy>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawNixSpec {
-    #[serde(rename = "version")]
-    _version: u64,
-    #[serde(rename = "enable")]
-    _enable: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
-    build_command: Option<Option<RawBuildCommand>>,
-    #[serde(default)]
-    inputs: RawNixInputs,
-    #[serde(default)]
-    fallback: RawNixFallback,
-    #[serde(default)]
-    packages: RawPackages,
+struct NixPackagePolicy {
+    #[serde(deserialize_with = "Option::deserialize")]
+    allow_local_build: Option<bool>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    check_attr: Option<String>,
 }
 
-impl EffectivePolicy {
-    pub(crate) fn from_nix_spec(spec: &Value, base: &RepoConfig) -> Result<Self> {
-        if !spec.is_object() {
-            return Err(PolicyError::Invalid(
-                "programs.nfu._internal.spec must be a JSON object".to_string(),
-            ));
-        }
-        let version = spec.get("version").and_then(Value::as_u64);
-        if version != Some(1) {
-            return Err(PolicyError::Invalid(format!(
-                "unsupported programs.nfu._internal.spec version {} (expected 1)",
-                spec.get("version")
-                    .map_or_else(|| "missing".to_string(), ToString::to_string)
-            )));
-        }
-        let parsed = RawNixSpec::deserialize(spec).map_err(|err| {
-            PolicyError::Invalid(format!("invalid programs.nfu._internal.spec: {err}"))
-        })?;
+/// The error of serde would quote the value, and with it any secret of a cache
+/// URL.
+fn deserialize_order<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Option::deserialize(deserializer)
+        .map_err(|_| D::Error::custom("fallback.order must be a list of strings or null"))
+}
 
-        let mut explicit = Vec::new();
-        if parsed.build_command.is_some() {
-            explicit.push("build_command");
-        }
-        let build_command = match parsed.build_command {
-            Some(Some(command)) => command.into_argv("programs.nfu.buildCommand")?,
-            Some(None) => None,
-            None => base.build_command.clone(),
+impl NixPolicy {
+    fn into_policy(self, source: PolicySource) -> Result<EffectivePolicy> {
+        let build_command = match self.build_command {
+            Some(command) => command.into_argv(&format!("{source}.buildCommand"))?,
+            None => None,
         };
-
-        let mut inputs = base.inputs.clone();
-        if let Some(primary) = parsed.inputs.primary {
-            explicit.push("inputs.primary");
-            inputs.primary =
-                super::repo_config::parse_primary(primary, "programs.nfu.inputs.primary")?;
-        }
-        if let Some(secondary) = parsed.inputs.secondary {
-            explicit.push("inputs.secondary");
-            inputs.secondary = secondary
-                .map(super::repo_config::parse_secondary)
+        let inputs = InputsConfig {
+            primary: parse_primary(self.inputs.primary, &format!("{source}.inputs.primary"))?,
+            secondary: self
+                .inputs
+                .secondary
+                .map(parse_secondary)
                 .transpose()?
-                .flatten();
-        }
-
-        let mut fallback = base.fallback.clone();
-        match parsed.fallback.order {
-            Some(Some(order)) => {
-                fallback.order = Some(FallbackOrder::parse(&order, "programs.nfu.fallback")?);
-                explicit.push("order");
-            }
-            Some(None) => {
-                fallback.order = None;
-                explicit.push("order");
-            }
-            None => {}
-        }
-        if let Some(enable) = parsed.fallback.enable {
-            fallback.enable = enable;
-            explicit.push("enable");
-        }
-        let enable_conflict =
-            base.explicit.contains(&"enable") && base.fallback.enable != fallback.enable;
-        fallback.enable &= base.fallback.enable;
-
-        let mut packages = base.packages.clone();
-        parsed.packages.apply_to(&mut packages, &mut explicit);
-        let mut diagnostics = base.diagnostics(&explicit, &inputs, &fallback);
-        if enable_conflict {
-            diagnostics.push("conflicting fallback.enable; applying the explicit opt-out".into());
-        }
-        if explicit.contains(&"order")
-            && base.fallback.order.is_some()
-            && base.fallback.order != fallback.order
-        {
-            diagnostics.push(
-                "conflicting fallback.order lists; applying the complete programs.nfu list".into(),
-            );
-        }
-
-        Ok(Self {
-            diagnostics,
+                .flatten(),
+        };
+        let fallback = FallbackConfig {
+            enable: self.fallback.enable,
+            order: self
+                .fallback
+                .order
+                .map(|order| FallbackOrder::parse(&order, &format!("{source}.fallback")))
+                .transpose()?,
+        };
+        let policy = self.packages.policy.into_iter().map(|(attr, entry)| {
+            let entry = PackagePolicyOverride {
+                allow_local_build: entry.allow_local_build,
+                check_attr: entry.check_attr,
+            };
+            (attr, entry)
+        });
+        let packages = PackagesConfig {
+            mode: self.packages.mode,
+            include: self.packages.include,
+            exclude: self.packages.exclude,
+            policy: policy.collect(),
+        };
+        Ok(EffectivePolicy {
+            source,
             build_command,
             inputs,
             fallback,
             packages,
         })
+    }
+}
+
+/// A spec that this nfu can't read comes from another version of the module.
+fn spec_mismatch(problem: impl fmt::Display) -> PolicyError {
+    // A serde message can quote a value, such as a cache URL with a password.
+    let problem = CacheUrl::nixos_org().redact_in(&problem.to_string());
+    PolicyError::Invalid(format!(
+        "programs.nfu._internal.spec does not match this version of nfu ({problem}); the flake's nfu input and the nfu CLI are from different versions, so run `nix flake update nfu`"
+    ))
+}
+
+impl EffectivePolicy {
+    /// Reads what the enabled module of the target named `target` exports.
+    pub(crate) fn from_nix_spec(spec: &Value, target: &str) -> Result<Self> {
+        let Some(spec) = spec.as_object() else {
+            return Err(spec_mismatch("it is not a JSON object"));
+        };
+        let mut fields = spec.clone();
+        let version = fields.remove("version");
+        if version.as_ref().and_then(Value::as_u64) != Some(1) {
+            return Err(spec_mismatch(format!(
+                "unsupported version {} (expected 1)",
+                version.map_or_else(|| "missing".to_string(), |version| version.to_string())
+            )));
+        }
+        // Absent or null unless the module applies the overlay itself.
+        let overlay_target = fields.remove("target").unwrap_or_default();
+        let overlay_target =
+            Option::<String>::deserialize(overlay_target).map_err(spec_mismatch)?;
+        let policy = NixPolicy::deserialize(Value::Object(fields)).map_err(spec_mismatch)?;
+        if let Some(other) = overlay_target.filter(|other| other != target) {
+            return Err(PolicyError::Invalid(format!(
+                "programs.nfu.target is \"{other}\", but nfu is reading the target \"{target}\", so the overlay would not apply its overrides; set programs.nfu.target = \"{target}\", or rename the target in nfu.toml to \"{other}\""
+            )));
+        }
+        policy.into_policy(PolicySource::Module)
+    }
+
+    /// For verbose output. The fallback order is printed on its own.
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "policy from {}: inputs.primary={}, inputs.secondary={}, fallback.enable={}",
+            self.source,
+            self.inputs.primary,
+            self.inputs.secondary.as_deref().unwrap_or("none"),
+            self.fallback.enable
+        )
     }
 
     /// What to try after primary.
@@ -190,48 +242,15 @@ impl EffectivePolicy {
 }
 
 impl RepoConfig {
-    pub(super) fn diagnostics(
-        &self,
-        module: &[&str],
-        inputs: &InputsConfig,
-        fallback: &FallbackConfig,
-    ) -> Vec<String> {
-        let origin = |name: &str| {
-            if module.contains(&name) {
-                "programs.nfu"
-            } else if self.explicit.contains(&name) {
-                "nfu.toml"
-            } else {
-                "default"
-            }
-        };
-        let mut messages = vec![format!(
-            "inputs.primary={} ({}), inputs.secondary={} ({})",
-            inputs.primary,
-            origin("inputs.primary"),
-            inputs.secondary.as_deref().unwrap_or("none"),
-            origin("inputs.secondary")
-        )];
-        for key in [
-            "build_command",
-            "packages.mode",
-            "packages.include",
-            "packages.exclude",
-            "packages.policy",
-        ] {
-            messages.push(format!("{key} from {}", origin(key)));
+    /// The policy of a target whose module is missing or disabled.
+    pub(crate) fn toml_policy(&self) -> EffectivePolicy {
+        EffectivePolicy {
+            source: PolicySource::Toml,
+            build_command: self.build_command.clone(),
+            inputs: self.inputs.clone(),
+            fallback: self.fallback.clone(),
+            packages: self.packages.clone(),
         }
-        let enable_source = if !self.fallback.enable && self.explicit.contains(&"enable") {
-            "nfu.toml"
-        } else {
-            origin("enable")
-        };
-        messages.push(format!(
-            "fallback.enable={} ({enable_source})",
-            fallback.enable
-        ));
-        messages.push(format!("fallback.order from {}", origin("order")));
-        messages
     }
 }
 
@@ -304,20 +323,10 @@ pub(crate) fn parse_managed_packages(value: &Value) -> Result<Vec<ManagedPackage
         .collect())
 }
 
-fn deserialize_present_option<'de, T, D>(
-    deserializer: D,
-) -> std::result::Result<Option<Option<T>>, D::Error>
-where
-    T: serde::Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{CacheUrl, FallbackStep::*, PackageMode, TargetType};
+    use crate::policy::{CacheUrl, FallbackStep::*};
 
     fn nixos_org_cache() -> FallbackStep {
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap())
@@ -362,6 +371,34 @@ attr = "nixosConfigurations.host"
         }
     }
 
+    /// What the module exports when only `enable` is set.
+    fn spec() -> Value {
+        serde_json::json!({
+            "version": 1,
+            "target": null,
+            "buildCommand": null,
+            "inputs": {"primary": "nixpkgs", "secondary": null},
+            "fallback": {"enable": true, "order": null},
+            "packages": {"mode": "explicit", "include": [], "exclude": [], "policy": {}}
+        })
+    }
+
+    /// `spec` with `value` at `pointer`, which may name a new key.
+    fn spec_with(pointer: &str, value: Value) -> Value {
+        let mut spec = spec();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        spec.pointer_mut(parent).unwrap()[key] = value;
+        spec
+    }
+
+    fn module_policy(spec: &Value) -> Result<EffectivePolicy> {
+        EffectivePolicy::from_nix_spec(spec, "host")
+    }
+
+    fn module_error(spec: &Value) -> String {
+        module_policy(spec).expect_err("invalid spec").to_string()
+    }
+
     #[test]
     fn ordered_policy_preserves_distinct_urls_and_redacts_secrets() {
         let url = "https://user:password@example.org:1234/cache?token=secret";
@@ -369,7 +406,7 @@ attr = "nixosConfigurations.host"
             "order = ['primary','cache:{url}','build','cache:http://[::1]:8000','last_known_good']"
         ))
         .unwrap();
-        let steps = cfg.fallback_policy().fallback_steps();
+        let steps = cfg.toml_policy().fallback_steps();
         assert_eq!(
             steps,
             vec![
@@ -380,119 +417,182 @@ attr = "nixosConfigurations.host"
             ]
         );
         assert_eq!(steps[0].to_string(), "cache:https://example.org:1234");
-        let spec = serde_json::json!({"version":1,"fallback":{"order":["primary"]}});
-        let policy = EffectivePolicy::from_nix_spec(&spec, &cfg).unwrap();
-        assert!(policy.fallback_steps().is_empty());
-        assert!(
-            policy
-                .diagnostics
-                .iter()
-                .any(|msg| msg.contains("conflict") && msg.contains("programs.nfu"))
-        );
-        assert!(!policy.diagnostics.join(" ").contains("secret"));
+        assert!(!cfg.toml_policy().describe().contains("secret"));
+
+        let cache = format!("cache:{url}");
+        for (pointer, value) in [
+            // Not a list, not a structure, and a duplicate.
+            ("/fallback/order", Value::from(cache.as_str())),
+            ("/fallback", Value::from(cache.as_str())),
+            (
+                "/fallback/order",
+                serde_json::json!(["primary", cache, cache]),
+            ),
+        ] {
+            let err = module_error(&spec_with(pointer, value));
+            for secret in ["password", "secret"] {
+                assert!(!err.contains(secret), "{pointer} leaked {secret}: {err}");
+            }
+        }
     }
 
     #[test]
-    fn module_spec_requires_version_1_and_merges_explicit_fields_only() {
-        let cfg = config("order = ['primary', 'last_known_good']").unwrap();
-
-        // Missing version or version != 1 (such as 2) must be rejected.
-        for bad in [
-            serde_json::json!({}),
-            serde_json::json!({"version": 2}),
-            serde_json::json!({"version": "1"}),
-        ] {
-            let err = EffectivePolicy::from_nix_spec(&bad, &cfg)
-                .expect_err("unsupported spec version must fail");
-            assert!(err.to_string().contains("version"), "{err}");
-        }
-
-        // Minimal v1 spec omits packages/inputs/fallback -> inherits TOML values.
-        let omitted = EffectivePolicy::from_nix_spec(&serde_json::json!({"version": 1}), &cfg)
-            .expect("v1 spec with omitted fields");
-        assert_eq!(omitted.inputs.primary, "rolling");
-        assert_eq!(omitted.inputs.secondary.as_deref(), Some("stable"));
-        assert_eq!(omitted.build_command, cfg.build_command);
-        assert_eq!(omitted.packages.include, ["qutebrowser"]);
-        assert_eq!(omitted.fallback_steps(), [LastKnownGood]);
-
-        // Explicit defaults in v1 (such as `include = []`, `secondary = null`, `buildCommand = null`) override TOML.
-        let explicit = serde_json::json!({
-            "version": 1,
-            "inputs": {"primary": "nixpkgs", "secondary": null},
-            "buildCommand": null,
-            "fallback": {"order": ["primary", "cache:https://cache.example.org"]},
-            "packages": {"include": []}
-        });
-        let policy = EffectivePolicy::from_nix_spec(&explicit, &cfg).unwrap();
+    fn module_spec_is_the_whole_policy() {
+        // The defaults of the module, whatever nfu.toml says.
+        let policy = module_policy(&spec()).unwrap();
+        assert_eq!(policy.source, PolicySource::Module);
+        assert_eq!(policy.build_command, None);
         assert_eq!(policy.inputs.primary, "nixpkgs");
         assert_eq!(policy.inputs.secondary, None);
-        assert_eq!(policy.build_command, None);
-        assert_eq!(
-            policy.fallback_steps(),
-            [Cache(CacheUrl::parse("https://cache.example.org").unwrap())]
-        );
+        assert!(policy.fallback.enable);
+        assert_eq!(policy.fallback.order, None);
+        assert_eq!(policy.packages.mode, PackageMode::Explicit);
         assert!(policy.packages.include.is_empty());
-        assert_eq!(
-            policy.packages.policy["qutebrowser"].allow_local_build,
-            Some(true)
-        );
-        assert!(
-            policy
-                .diagnostics
-                .iter()
-                .any(|m| m.contains("conflicting fallback.order"))
-        );
-    }
+        assert!(policy.packages.policy.is_empty());
+        assert_eq!(policy.fallback_steps(), [nixos_org_cache(), LastKnownGood]);
+        assert!(policy.describe().starts_with("policy from programs.nfu: "));
 
-    #[test]
-    fn module_defaults_respect_toml_fallback_opt_outs() {
-        let mut base = RepoConfig::parse_toml(
-            r#"
-[fallback]
-enable = false
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-"#,
-        )
-        .unwrap();
-        let spec = serde_json::json!({
+        let policy = module_policy(&serde_json::json!({
             "version": 1,
-            "inputs": { "secondary": "nixpkgs-stable" },
-            "fallback": { "enable": true }
-        });
-        let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
+            "buildCommand": "nom",
+            "inputs": {"primary": "rolling", "secondary": "stable"},
+            "fallback": {"enable": false, "order": ["primary", "build", "last_known_good"]},
+            "packages": {
+                "mode": "auto",
+                "include": ["hello"],
+                "exclude": ["fish"],
+                "policy": {"hello": {"allowLocalBuild": true, "checkAttr": null}}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            policy.build_command,
+            Some(
+                [
+                    "nom",
+                    "build",
+                    "--no-link",
+                    "--no-update-lock-file",
+                    "{target}"
+                ]
+                .map(String::from)
+                .to_vec()
+            )
+        );
+        assert_eq!(policy.inputs.secondary.as_deref(), Some("stable"));
         assert!(!policy.fallback.enable);
-        assert!(
-            policy
-                .diagnostics
-                .iter()
-                .any(|line| line.contains("conflicting fallback.enable"))
+        assert_eq!(
+            policy.fallback.order,
+            Some(FallbackOrder::of(vec![Build, LastKnownGood]))
         );
         assert!(policy.fallback_steps().is_empty());
-
-        base.fallback.enable = true;
-        let disabled = serde_json::json!({"version":1, "fallback":{"enable":false}});
-        let policy = EffectivePolicy::from_nix_spec(&disabled, &base).unwrap();
-        assert!(
-            policy
-                .diagnostics
-                .iter()
-                .any(|line| line.contains("conflicting fallback.enable"))
-        );
-        let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
-        assert!(policy.fallback.enable);
+        assert_eq!(policy.packages.mode, PackageMode::Auto);
+        assert_eq!(policy.packages.include, ["hello"]);
+        assert_eq!(policy.packages.exclude, ["fish"]);
         assert_eq!(
-            policy.fallback_steps(),
-            [nixos_org_cache(), LastKnownGood, Secondary]
+            policy.packages.policy["hello"].allow_local_build,
+            Some(true)
         );
     }
 
     #[test]
-    fn rejects_blank_attributes_and_unknown_module_settings() {
+    fn toml_policy_is_the_whole_of_nfu_toml() {
+        let policy = config("enable = false").unwrap().toml_policy();
+        assert_eq!(policy.source, PolicySource::Toml);
+        assert_eq!(policy.inputs.primary, "rolling");
+        assert_eq!(policy.packages.include, ["qutebrowser"]);
+        assert!(policy.fallback_steps().is_empty());
+        assert!(policy.describe().starts_with("policy from nfu.toml: "));
+    }
+
+    #[test]
+    fn module_spec_of_another_version_suggests_an_update() {
+        let mut others = vec![
+            serde_json::json!([]),
+            serde_json::json!({}),
+            // What the module exported when only explicit values went into it.
+            serde_json::json!({
+                "version": 1, "enable": true, "inputs": {}, "fallback": {}, "packages": {}
+            }),
+            spec_with("/version", 2.into()),
+            spec_with("/version", "1".into()),
+            spec_with("/enable", true.into()),
+            spec_with("/inputs/primay", "test".into()),
+            spec_with("/fallback/preferBinaryCache", false.into()),
+            spec_with("/fallback/allowSecondary", false.into()),
+            spec_with("/fallback/preferSecondaryOverLastKnownGood", true.into()),
+            spec_with("/fallback/allowLastKnownGood", false.into()),
+            spec_with("/fallback/remoteCacheCheck", true.into()),
+            spec_with(
+                "/fallback/remoteCaches",
+                serde_json::json!(["https://cache.nixos.org"]),
+            ),
+            spec_with("/packages/policy", serde_json::json!({"hello": {}})),
+        ];
+        for pointer in [
+            "/buildCommand",
+            "/inputs",
+            "/inputs/primary",
+            "/inputs/secondary",
+            "/fallback/enable",
+            "/fallback/order",
+            "/packages/mode",
+            "/packages/include",
+            "/packages/exclude",
+            "/packages/policy",
+        ] {
+            let mut missing = spec();
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            missing
+                .pointer_mut(parent)
+                .and_then(Value::as_object_mut)
+                .unwrap()
+                .remove(key);
+            others.push(missing);
+        }
+        for other in others {
+            let err = module_error(&other);
+            assert!(err.contains("nix flake update nfu"), "{other}: {err}");
+        }
+    }
+
+    #[test]
+    fn module_overlay_target_must_be_the_target_that_is_read() {
+        let mut without = spec();
+        without.as_object_mut().unwrap().remove("target");
+        module_policy(&without).unwrap();
+        module_policy(&spec_with("/target", "host".into())).unwrap();
+
+        let err = module_error(&spec_with("/target", "laptop".into()));
+        for part in [
+            r#""laptop""#,
+            r#""host""#,
+            r#"programs.nfu.target = "host""#,
+        ] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+    }
+
+    #[test]
+    fn module_spec_rejects_blank_inputs() {
+        for (pointer, problem) in [
+            (
+                "/inputs/primary",
+                "programs.nfu.inputs.primary cannot be empty",
+            ),
+            (
+                "/inputs/secondary",
+                "inputs.secondary cannot contain only whitespace",
+            ),
+        ] {
+            let err = module_error(&spec_with(pointer, " ".into()));
+            assert!(err.contains(problem), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_blank_attributes_in_nfu_toml() {
         let host = "[targets.host]\ntype = \"nixos\"\nattr = \"nixosConfigurations.host\"";
-        let base = RepoConfig::parse_toml(host).unwrap();
         for invalid in [
             host.replace("nixosConfigurations.host", " "),
             format!("{host}\npkgs_attr = \"\""),
@@ -500,21 +600,11 @@ attr = "nixosConfigurations.host"
         ] {
             assert!(RepoConfig::parse_toml(&invalid).is_err());
         }
-        let enabled = serde_json::json!({"version":1,"enable":true});
-        EffectivePolicy::from_nix_spec(&enabled, &base).unwrap();
-        for spec in [
-            serde_json::json!({"version": 1, "buildComand": "nom"}),
-            serde_json::json!({"version": 1, "inputs": {"primay": "test"}}),
-            serde_json::json!({"version": 1, "inputs": {"secondary": " "}}),
-        ] {
-            assert!(EffectivePolicy::from_nix_spec(&spec, &base).is_err());
-        }
     }
 
     #[test]
     fn locked_input_flags_fail_during_policy_parsing() {
         let raw = "[targets.host]\ntype = \"nixos\"\nattr = \"nixosConfigurations.host\"";
-        let base = RepoConfig::parse_toml(raw).unwrap();
         for flag in [
             "--update-input",
             "--override-input",
@@ -533,62 +623,10 @@ attr = "nixosConfigurations.host"
                         .to_string()
                         .contains(flag)
                 );
-                let spec = serde_json::json!({"version": 1, "buildCommand": ["nom", arg]});
-                assert!(
-                    EffectivePolicy::from_nix_spec(&spec, &base)
-                        .unwrap_err()
-                        .to_string()
-                        .contains(flag)
-                );
+                let spec = spec_with("/buildCommand", serde_json::json!(["nom", arg]));
+                assert!(module_error(&spec).contains(flag));
             }
         }
-    }
-
-    #[test]
-    fn nix_spec_overrides_null_secondary_and_build_command() {
-        let base = RepoConfig::parse_toml(
-            r#"
-[inputs]
-secondary = "release"
-[fallback]
-order = ["primary", "secondary"]
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-"#,
-        )
-        .expect("valid base config");
-        let spec = serde_json::json!({
-            "version": 1,
-            "buildCommand": "nom",
-            "inputs": { "primary": "nixpkgs", "secondary": null },
-            "fallback": {
-                "enable": false,
-                "order": ["primary", "build", "last_known_good"]
-            },
-            "packages": { "mode": "auto", "exclude": ["fish"] }
-        });
-        let policy = EffectivePolicy::from_nix_spec(&spec, &base).expect("valid spec");
-        assert_eq!(policy.inputs.secondary, None);
-        assert_eq!(
-            policy.build_command,
-            Some(vec![
-                "nom".to_string(),
-                "build".to_string(),
-                "--no-link".to_string(),
-                "--no-update-lock-file".to_string(),
-                "{target}".to_string(),
-            ])
-        );
-        assert!(!policy.fallback.enable);
-        assert_eq!(
-            policy.fallback.order,
-            Some(FallbackOrder::of(vec![Build, LastKnownGood]))
-        );
-        assert!(policy.fallback_steps().is_empty());
-        assert_eq!(policy.packages.mode, PackageMode::Auto);
-        assert_eq!(policy.packages.exclude, vec!["fish".to_string()]);
-        assert_eq!(base.targets["host"].target_type, TargetType::Nixos);
     }
 
     #[test]
@@ -607,24 +645,9 @@ attr = "nixosConfigurations.host"
             assert!(msg.contains(key_name), "expected {key_name} in {msg}");
         }
 
-        let base = config("").unwrap();
-        for legacy_nix_key in [
-            serde_json::json!({"version": 1, "fallback": {"preferBinaryCache": false}}),
-            serde_json::json!({"version": 1, "fallback": {"preferSecondaryOverLastKnownGood": true}}),
-            serde_json::json!({"version": 1, "fallback": {"allowSecondary": false}}),
-            serde_json::json!({"version": 1, "fallback": {"allowLastKnownGood": false}}),
-            serde_json::json!({"version": 1, "fallback": {"remoteCacheCheck": true}}),
-            serde_json::json!({"version": 1, "fallback": {"remoteCaches": ["https://cache.nixos.org"]}}),
-        ] {
-            assert!(
-                EffectivePolicy::from_nix_spec(&legacy_nix_key, &base).is_err(),
-                "legacy nix key must fail: {legacy_nix_key}"
-            );
-        }
-
         // Omitted order with secondary configured -> [Cache, LastKnownGood, Secondary]
         assert_eq!(
-            base.fallback_policy().fallback_steps(),
+            config("").unwrap().toml_policy().fallback_steps(),
             vec![nixos_org_cache(), LastKnownGood, Secondary]
         );
 
@@ -641,31 +664,13 @@ attr = "nixosConfigurations.host"
         )
         .unwrap();
         assert_eq!(
-            no_secondary.fallback_policy().fallback_steps(),
-            vec![nixos_org_cache(), LastKnownGood]
-        );
-
-        // Nix module overrides secondary = null and order = null -> clears inherited order/secondary
-        let with_order = config("order = ['primary', 'secondary']").unwrap();
-        let cleared = EffectivePolicy::from_nix_spec(
-            &serde_json::json!({
-                "version": 1,
-                "inputs": { "secondary": null },
-                "fallback": { "order": null }
-            }),
-            &with_order,
-        )
-        .unwrap();
-        assert_eq!(cleared.inputs.secondary, None);
-        assert_eq!(cleared.fallback.order, None);
-        assert_eq!(
-            cleared.fallback_steps(),
+            no_secondary.toml_policy().fallback_steps(),
             vec![nixos_org_cache(), LastKnownGood]
         );
 
         // fallback.enable = false -> nothing after primary
         let disabled = config("enable = false").unwrap();
-        assert!(disabled.fallback_policy().fallback_steps().is_empty());
+        assert!(disabled.toml_policy().fallback_steps().is_empty());
     }
 
     #[test]
@@ -715,27 +720,9 @@ attr = "nixosConfigurations.host"
             "enable = false\norder = ['primary', 'cache:https://user:secret@cache.example.org?token=tok']",
         )
         .unwrap();
-        let policy = cfg.fallback_policy();
+        let policy = cfg.toml_policy();
         assert!(!policy.fallback.enable);
         assert!(policy.fallback_steps().is_empty());
         assert!(policy.has_sensitive_cache_urls());
-    }
-
-    #[test]
-    fn nix_spec_rejects_empty_primary_input() {
-        let base = RepoConfig::parse_toml(
-            r#"
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-"#,
-        )
-        .expect("valid base config");
-        let spec = serde_json::json!({
-            "version": 1,
-            "inputs": { "primary": "  " }
-        });
-        let err = EffectivePolicy::from_nix_spec(&spec, &base).expect_err("empty primary");
-        assert!(err.to_string().contains("inputs.primary cannot be empty"));
     }
 }

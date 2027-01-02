@@ -16,7 +16,7 @@ run_groups() {
   # Every case in run_case() belongs to one group.
   local groups=(
     "update_allows_ifd_by_default a_lock_from_another_version_is_replaced_by_the_printed_command build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
-    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back an_input_with_uncommitted_changes_fails_the_update"
+    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back an_input_with_uncommitted_changes_fails_the_update module_policy_replaces_nfu_toml"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
     "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
     # Slow: it waits for Nix to retry downloads.
@@ -469,6 +469,98 @@ assert "default.nix" in ref and "<nixpkgs>" in ref and "import ./default.nix" in
 PY
 
   echo "standalone_example_workflow ok"
+}
+
+module_policy_replaces_nfu_toml() {
+  local dir="$TMP_ROOT/module-policy"
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs = {
+    nixpkgs.url = "path:$NIXPKGS_PATH";
+    nfu = {
+      url = "path:$REPO_SOURCE";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = { nixpkgs, nfu, ... }:
+    let
+      pkgs = import nixpkgs { system = "$SYSTEM"; };
+      # The parts of NixOS that the nfu module and the CLI use.
+      base = { lib, ... }: {
+        options = {
+          environment.systemPackages = lib.mkOption { type = lib.types.listOf lib.types.package; };
+          nixpkgs.overlays = lib.mkOption { type = lib.types.listOf lib.types.unspecified; };
+          assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; };
+          system.build.toplevel = lib.mkOption { type = lib.types.package; };
+        };
+        config._module.args.pkgs = pkgs;
+        config.system.build.toplevel = pkgs.writeText "nfu-module-host" "host";
+      };
+    in {
+      nixosConfigurations.host = nixpkgs.lib.evalModules {
+        modules = [ base nfu.nixosModules.default ./host.nix ];
+      } // { inherit pkgs; };
+    };
+}
+EOF
+  cat > "$dir/host.nix" <<EOF
+{
+  programs.nfu = {
+    enable = true;
+    packages.policy.hello = { };
+  };
+}
+EOF
+  # Nothing of this policy works, so a run that used any of it would fail.
+  cat > "$dir/nfu.toml" <<EOF
+version = 1
+
+[inputs]
+primary = "missing-input"
+
+[targets.host]
+type = "nixos"
+attr = "nixosConfigurations.host"
+checks = false
+
+[packages]
+include = ["doesNotExist"]
+EOF
+  printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
+  git -C "$dir" add flake.nix host.nix nfu.toml nfu.lock
+  git -C "$dir" commit -q -m "chore: initial module fixture"
+
+  (cd "$dir" && "$NFU_BIN" update -v >update.log 2>&1) || { cat "$dir/update.log" >&2; return 1; }
+  grep -q 'policy from programs.nfu' "$dir/update.log"
+  grep -q 'programs.nfu.packages.include' "$dir/update.log"
+  (cd "$dir" && "$NFU_BIN" build >build.log 2>&1) || { cat "$dir/build.log" >&2; return 1; }
+
+  cat > "$dir/host.nix" <<EOF
+{
+  programs.nfu = {
+    enable = true;
+    applyOverlay = true;
+    lockFile = ./nfu.lock;
+    target = "laptop";
+  };
+}
+EOF
+  if (cd "$dir" && "$NFU_BIN" update >mismatch.log 2>&1); then
+    echo "update accepted the overlay of another target" >&2
+    return 1
+  fi
+  grep -qF 'set programs.nfu.target = "host"' "$dir/mismatch.log" || { cat "$dir/mismatch.log" >&2; return 1; }
+
+  printf '{ programs.nfu.enable = false; }\n' > "$dir/host.nix"
+  if (cd "$dir" && "$NFU_BIN" update >disabled.log 2>&1); then
+    echo "update ignored nfu.toml although the module is disabled" >&2
+    return 1
+  fi
+  grep -q 'missing-input' "$dir/disabled.log" || { cat "$dir/disabled.log" >&2; return 1; }
+
+  echo "module_policy_replaces_nfu_toml ok"
 }
 
 workflow_reference_documents_commands() {
@@ -2226,6 +2318,9 @@ run_case() {
       ;;
     standalone_example_workflow)
       standalone_example_workflow
+      ;;
+    module_policy_replaces_nfu_toml)
+      module_policy_replaces_nfu_toml
       ;;
     workflow_reference_documents_commands)
       workflow_reference_documents_commands

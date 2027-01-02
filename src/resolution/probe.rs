@@ -213,7 +213,7 @@ pub(crate) fn resolve_effective_policy(
     target: &TargetConfig,
 ) -> std::result::Result<EffectivePolicy, NixFailure> {
     if let Some(spec_json) = nix.try_eval_module_spec(wt_path, target)? {
-        EffectivePolicy::from_nix_spec(&spec_json, config).map_err(|e| {
+        EffectivePolicy::from_nix_spec(&spec_json, &target.name).map_err(|e| {
             let msg = e.to_string();
             NixFailure {
                 kind: NixFailureKind::EvalOrBuildFailure,
@@ -225,7 +225,7 @@ pub(crate) fn resolve_effective_policy(
             }
         })
     } else {
-        Ok(config.fallback_policy())
+        Ok(config.toml_policy())
     }
 }
 

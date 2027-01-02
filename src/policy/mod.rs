@@ -17,7 +17,7 @@ mod repo_config;
 mod target;
 
 pub(crate) use effective_policy::{
-    DiscoveredPackages, EffectivePolicy, ManagedPackage, parse_discovered_packages,
+    DiscoveredPackages, EffectivePolicy, ManagedPackage, PolicySource, parse_discovered_packages,
     parse_managed_packages,
 };
 pub(crate) use order::{CacheUrl, FallbackOrder, FallbackStep};

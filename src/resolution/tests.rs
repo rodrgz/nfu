@@ -594,7 +594,7 @@ fn combined_check_runs_only_with_overrides_and_lists_them_when_the_cause_is_unkn
     let config = config();
     let target = config.select_target(None).unwrap();
     let mut eval = CandidateEvalResult {
-        policy: config.fallback_policy(),
+        policy: config.toml_policy(),
         packages: ["p", "q", "r"]
             .map(|attr| named_package(attr, false))
             .to_vec(),
@@ -1435,14 +1435,30 @@ attr = "nixosConfigurations.host"
     .unwrap();
     let target = base.select_target(None).unwrap();
 
-    // 1. v1 module spec omitting `packages` inherits TOML `packages.include` and routes via EffectivePolicy.
     let nix = TestNix {
         echo_include: true,
         broken_attr: Some("attrMissingForReview".into()),
         ..Default::default()
     };
-    let policy =
-        EffectivePolicy::from_nix_spec(&serde_json::json!({ "version": 1 }), &base).unwrap();
+    let module = |include: &[&str]| {
+        let spec = serde_json::json!({
+            "version": 1,
+            "buildCommand": null,
+            "inputs": {"primary": "nixpkgs", "secondary": null},
+            "fallback": {"enable": true, "order": null},
+            "packages": {"mode": "explicit", "include": include, "exclude": [], "policy": {}}
+        });
+        EffectivePolicy::from_nix_spec(&spec, "host").unwrap()
+    };
+
+    // An enabled module replaces TOML `packages.include`, even with an empty list.
+    let pkgs = discover_packages(&nix, Path::new("/wt"), target, &module(&[]))
+        .unwrap()
+        .packages;
+    assert!(pkgs.is_empty());
+
+    // Its own list is the one that discovery gets.
+    let policy = module(&["attrMissingForReview"]);
     let pkgs = discover_packages(&nix, Path::new("/wt"), target, &policy)
         .unwrap()
         .packages;
@@ -1450,17 +1466,6 @@ attr = "nixosConfigurations.host"
     assert_eq!(pkgs.len(), 1);
     assert_eq!(pkgs[0].attr, "attrMissingForReview");
     assert!(!pkgs[0].eval_ok);
-
-    // 2. Explicit `packages.include = []` in v1 module spec clears inherited TOML `include`.
-    let cleared_policy = EffectivePolicy::from_nix_spec(
-        &serde_json::json!({ "version": 1, "packages": { "include": [] } }),
-        &base,
-    )
-    .unwrap();
-    let cleared_pkgs = discover_packages(&nix, Path::new("/wt"), target, &cleared_policy)
-        .unwrap()
-        .packages;
-    assert!(cleared_pkgs.is_empty());
 }
 
 #[test]
@@ -1499,7 +1504,7 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
         LastKnownGood,
     ]));
     let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.fallback_policy();
+    let policy = cfg.toml_policy();
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
     let packages = vec![
         named_package("hello", false),
@@ -1763,7 +1768,7 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
         LastKnownGood,
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
     ]));
-    let lkg_policy = lkg_first_cfg.fallback_policy();
+    let lkg_policy = lkg_first_cfg.toml_policy();
     let nix_lkg = TestNix {
         dry_runs: RefCell::new(VecDeque::from([cache_miss(), Ok(DryRunPlan::default())])),
         revisions: RefCell::new(VecDeque::from(["known-good".into(), "known-good".into()])),
@@ -1805,7 +1810,7 @@ fn missing_or_mismatched_provenance_markers_fail_update_and_build() {
         crate::policy::FallbackStep::Secondary,
     ]));
     let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.fallback_policy();
+    let policy = cfg.toml_policy();
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
 
     // 1. Input override with mismatched passthru.nfuInput is rejected in update.
@@ -1919,7 +1924,7 @@ fn update_probes_both_base_attr_and_check_attr_matching_build() {
 fn realize_locked_binary_fetches_substitutes_before_realizing_trivial_drvs() {
     let cfg = config();
     let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.fallback_policy();
+    let policy = cfg.toml_policy();
     let flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let roots = tempfile::tempdir().unwrap();
 
@@ -1990,7 +1995,7 @@ fn realize_locked_binary_fetches_substitutes_before_realizing_trivial_drvs() {
 fn locked_validation_tells_a_missing_binary_from_a_dry_run_that_decided_nothing() {
     let cfg = config();
     let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.fallback_policy();
+    let policy = cfg.toml_policy();
     let flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let roots = tempfile::tempdir().unwrap();
     for (dry_run, expected) in [
@@ -2400,7 +2405,7 @@ fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_
         LastKnownGood,
     ]));
     let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.fallback_policy();
+    let policy = cfg.toml_policy();
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let packages = vec![package(false)];
     let cached = BTreeMap::from([(

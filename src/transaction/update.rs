@@ -329,6 +329,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             return self.finish_target(run, pins, target, eval, None);
         };
 
+        self.verbose(format!("[{}] {}", target.name, saved.policy.describe()));
         if saved.active_overrides.is_empty() && saved.planned_local_builds.is_empty() {
             self.verbose(
                 "Inputs and tracked source unchanged with no active overrides; reusing previous update result.",

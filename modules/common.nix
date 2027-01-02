@@ -2,7 +2,6 @@ nfuPackages:
 {
   lib,
   config,
-  options,
   pkgs,
   ...
 }:
@@ -13,11 +12,6 @@ let
     types
     ;
   cfg = config.programs.nfu;
-  opts = options.programs.nfu;
-  # Option defaults have priority 1500. Keep explicit definitions even
-  # when their value equals the default (including null and empty lists).
-  explicit = opt: opt.highestPrio < 1500;
-  specified = group: lib.mapAttrs (_: opt: opt.value) (lib.filterAttrs (_: explicit) group);
 
   packagePolicySubmodule = types.submodule {
     options = {
@@ -42,7 +36,13 @@ let
 in
 {
   options.programs.nfu = {
-    enable = mkEnableOption "nfu (Nix Flake Updater) integration and declarative update policy";
+    enable = mkEnableOption "nfu (Nix Flake Updater) integration and declarative update policy" // {
+      description = ''
+        Whether to enable nfu (Nix Flake Updater) and its declarative update
+        policy. When enabled, the options of this module are the whole policy of
+        this configuration: nfu takes no policy setting from nfu.toml.
+      '';
+    };
 
     package = mkOption {
       type = types.package;
@@ -83,7 +83,7 @@ in
         description = ''
           Ordered package attempts starting with primary. Subsequent entries
           may be cache:<url>, last_known_good, secondary or build.
-          Leave null to inherit the TOML order or default to
+          Leave null for the default order of nfu,
           ["primary", "cache:https://cache.nixos.org", "last_known_good"],
           followed by "secondary" when inputs.secondary is configured.
         '';
@@ -147,12 +147,15 @@ in
       if cfg.enable then
         {
           version = 1;
-          enable = cfg.enable;
-          inputs = specified opts.inputs;
-          fallback = specified opts.fallback;
-          packages = specified opts.packages;
+          inherit (cfg)
+            buildCommand
+            inputs
+            fallback
+            packages
+            ;
+          # Only NixOS and nix-darwin have these two options.
+          target = if cfg.applyOverlay or false then cfg.target else null;
         }
-        // lib.optionalAttrs (explicit opts.buildCommand) { inherit (cfg) buildCommand; }
       else
         null;
   };

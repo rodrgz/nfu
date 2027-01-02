@@ -18,7 +18,7 @@ following modules from importing `git`, `nix`, or `cli`.
 | --- | --- |
 | [`transaction`](../src/transaction) | Coordinate commands and define workspace and diagnostics interfaces. |
 | [`resolution`](../src/resolution) | Select and verify package sources through the Nix interfaces. |
-| [`policy`](../src/policy) | Merge `nfu.toml` with settings from the [Nix modules](../modules). |
+| [`policy`](../src/policy) | Take each target's policy from its [Nix module](../modules) or else from `nfu.toml`. |
 | [`lockfile`](../src/lockfile) | Parse, compare, and write both lockfiles. |
 | [`history`](../src/history) | Store and query build receipts. |
 | [`shared`](../src/shared) | Supervise processes, handle signals, lock runs, and write files atomically. |

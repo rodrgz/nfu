@@ -65,6 +65,11 @@ In the new `nfu.toml`, replace `include = []` with `include = ["chromium"]`.
 `nfu` checks the listed packages without installing them. Home Manager
 users can also enable [automatic discovery][packages].
 
+If the host enables the [`nfu` module][install]
+(`programs.nfu.enable = true`), set the packages and the rest of the policy
+in `programs.nfu` instead. `nfu` then ignores those settings of `nfu.toml`
+for the host.
+
 ### 2. Add the overlay
 
 Add the `nfu` input to `flake.nix`.

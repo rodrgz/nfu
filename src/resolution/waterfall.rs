@@ -285,9 +285,9 @@ fn log_policy_overview(
             .collect::<Vec<_>>()
             .join(" → ")
     ));
-    for note in &policy.diagnostics {
-        context.observer.verbose(note);
-    }
+    context
+        .observer
+        .verbose(&format!("[{}] {}", context.target.name, policy.describe()));
 }
 
 fn discover_with_baseline_fallback(

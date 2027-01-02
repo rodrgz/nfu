@@ -26,13 +26,19 @@ in
     lockFile = lib.mkOption {
       type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
       default = null;
-      description = "Path to nfu.lock for applyOverlay, relative to the flake or as a Nix path.";
+      description = ''
+        Path to nfu.lock for applyOverlay, as a Nix path such as ./nfu.lock or as
+        an absolute path string. A relative string is not resolved.
+      '';
     };
 
     target = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Target whose nfu.lock overrides applyOverlay applies.";
+      description = ''
+        Target whose nfu.lock overrides applyOverlay applies. With applyOverlay,
+        it must be the name of the nfu target of this configuration.
+      '';
     };
   };
 

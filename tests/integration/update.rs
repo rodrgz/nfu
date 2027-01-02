@@ -4,8 +4,8 @@ use std::process::Command;
 
 use super::harness::{
     SYSTEM_INSTALLABLE, TestHarness, archive_fixture, failure, history_path, history_records,
-    json_failure, json_success, make_flake_lock, nix_calls, removal_reason, rewrite_config,
-    run_failure, stable_override_bytes, success, verify_concurrent_base_changes,
+    json_failure, json_success, make_flake_lock, module_spec, nix_calls, removal_reason,
+    rewrite_config, run_failure, stable_override_bytes, success, verify_concurrent_base_changes,
     write_stable_override,
 };
 
@@ -960,10 +960,10 @@ fn update_rewrites_a_lock_in_which_only_the_primary_is_out_of_date() {
 #[test]
 fn update_records_the_primary_that_a_module_sets() {
     let h = TestHarness::new("module-primary");
-    h.answer_nix_calls_with(
-        "_internal.spec",
-        r#"{"version":1,"inputs":{"primary":"other"}}"#,
-    );
+    let mut spec = module_spec();
+    spec["inputs"] = serde_json::json!({"primary": "other", "secondary": "nixpkgs-stable"});
+    spec["packages"]["include"] = serde_json::json!(["qutebrowser"]);
+    h.answer_nix_calls_with("_internal.spec", &spec.to_string());
     h.set_next_flake_lock("rev-module", "sha256-module=", "other-module");
     h.set_state("rule-rev-module:primary", "cache-miss");
     success(h.run_nfu(&["update"]));
@@ -978,6 +978,73 @@ fn update_records_the_primary_that_a_module_sets() {
     success(h.run_nfu(&["rollback", "--input", "other"]));
     assert!(h.read_flake_lock().contains("\"rev\": \"other-init\""));
     assert!(!h.read_nfu_lock().contains("qutebrowser"));
+}
+
+#[test]
+fn an_enabled_module_is_the_only_policy_source() {
+    let h = TestHarness::new("module-only");
+    rewrite_config(&h, |cfg| {
+        cfg.replace("[fallback]\nenable = true", "[fallback]\nenable = false")
+    });
+    let mut spec = module_spec();
+    spec["inputs"]["secondary"] = "nixpkgs-stable".into();
+    spec["fallback"]["order"] = serde_json::json!(["primary", "secondary"]);
+    spec["packages"]["include"] = serde_json::json!(["qutebrowser"]);
+    h.answer_nix_calls_with("_internal.spec", &spec.to_string());
+    h.set_next_flake_lock("rev-module", "sha256-module=", "other-module");
+    h.set_state("rule-rev-module:primary", "cache-miss");
+
+    // The opt-out of nfu.toml does not reach the module.
+    let out = h.run_nfu(&["update", "-v"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    success(out);
+    assert!(stderr.contains("policy from programs.nfu"), "{stderr}");
+    assert!(h.read_nfu_lock().contains("nixpkgs-stable"));
+
+    let out = h.run_nfu(&["build", "-v"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    success(out);
+    assert!(stderr.contains("policy from programs.nfu"), "{stderr}");
+}
+
+#[test]
+fn a_disabled_module_leaves_the_policy_to_nfu_toml() {
+    let h = TestHarness::new("module-disabled");
+    h.answer_nix_calls_with("_internal.spec", "null");
+    let out = h.run_nfu(&["update", "-v"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    success(out);
+    assert!(stderr.contains("policy from nfu.toml"), "{stderr}");
+}
+
+#[test]
+fn an_empty_include_list_of_the_module_is_reported_as_such() {
+    let h = TestHarness::new("module-empty");
+    h.answer_nix_calls_with("_internal.spec", &module_spec().to_string());
+    let stdout = success(h.run_nfu(&["update"]));
+    assert!(stdout.contains("programs.nfu.packages.include"), "{stdout}");
+}
+
+#[test]
+fn a_module_spec_that_cannot_be_used_stops_the_run() {
+    let mut other_target = module_spec();
+    other_target["target"] = "laptop".into();
+    let other_version = serde_json::json!({
+        "version": 1, "enable": true, "inputs": {}, "fallback": {}, "packages": {}
+    });
+    for (spec, problem) in [
+        (other_target, r#"set programs.nfu.target = "host""#),
+        (other_version, "nix flake update nfu"),
+    ] {
+        let h = TestHarness::new("module-unusable");
+        h.answer_nix_calls_with("_internal.spec", &spec.to_string());
+        let locks = (h.read_flake_lock(), h.read_nfu_lock());
+        for command in ["update", "build"] {
+            let stderr = failure(h.run_nfu(&[command]), 1);
+            assert!(stderr.contains(problem), "{command}: {stderr}");
+        }
+        assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+    }
 }
 
 #[test]

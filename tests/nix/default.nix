@@ -373,61 +373,72 @@ let
       ];
     };
 
-  evalDisabledHomeModule = lib.evalModules {
-    modules = [
-      (
-        { lib, ... }:
-        {
-          options.home.packages = lib.mkOption {
-            type = lib.types.listOf lib.types.package;
-            default = [ ];
-          };
-          config._module.args.pkgs = pkgs;
-        }
-      )
-      self.homeManagerModules.default
-      {
-        programs.nfu.enable = false;
-      }
-    ];
-  };
+  evalHomeModuleWith =
+    specialArgs: module:
+    lib.evalModules {
+      inherit specialArgs;
+      modules = [
+        (
+          { lib, ... }:
+          {
+            options = {
+              home.packages = lib.mkOption {
+                type = lib.types.listOf lib.types.package;
+                default = [ ];
+              };
+              warnings = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+              };
+            };
+            config._module.args.pkgs = pkgs;
+          }
+        )
+        self.homeManagerModules.default
+        module
+      ];
+    };
+
+  evalDisabledHomeModule = evalHomeModuleWith { } { programs.nfu.enable = false; };
 
   moduleOverlayApplied = (builtins.head evalNixosModule.config.nixpkgs.overlays) basePrev basePrev;
 
   darwinOverlayApplied = (builtins.head evalDarwinModule.config.nixpkgs.overlays) basePrev basePrev;
 
   # Evaluate a minimal Home Manager module importing nfu.homeManagerModules.default.
-  evalHomeModule = lib.evalModules {
-    modules = [
-      (
-        { lib, ... }:
-        {
-          options.home.packages = lib.mkOption {
-            type = lib.types.listOf lib.types.package;
-            default = [ ];
-          };
-          config._module.args.pkgs = pkgs;
-        }
-      )
-      self.homeManagerModules.default
-      {
-        programs.nfu = {
-          enable = true;
-          inputs.secondary = null;
-          fallback.order = [
-            "primary"
-            "cache:https://cache.nixos.org"
-          ];
-          buildCommand = null;
-          packages = {
-            mode = "explicit";
-            include = [ "hello" ];
-            exclude = [ ];
-          };
-        };
-      }
-    ];
+  evalHomeModule = evalHomeModuleWith { } {
+    programs.nfu = {
+      enable = true;
+      inputs.secondary = null;
+      fallback.order = [
+        "primary"
+        "cache:https://cache.nixos.org"
+      ];
+      buildCommand = null;
+      packages = {
+        mode = "explicit";
+        include = [ "hello" ];
+        exclude = [ ];
+        policy.hello = { };
+      };
+    };
   };
+
+  homeWarnings =
+    specialArgs: nfu: (evalHomeModuleWith specialArgs { programs.nfu = nfu; }).config.warnings;
+
+  # One definition of each policy option, most of them equal to the default.
+  homePolicySettings = [
+    { buildCommand = null; }
+    { inputs.primary = "nixpkgs"; }
+    { inputs.secondary = null; }
+    { fallback.enable = true; }
+    { fallback.order = null; }
+    { packages.mode = "explicit"; }
+    { packages.include = [ ]; }
+    { packages.exclude = [ ]; }
+    { packages.policy = { }; }
+  ];
 
   cudaDiscovered = discoveryLib.discoverFromTarget {
     target =
@@ -1031,33 +1042,61 @@ in
   nfu-modules-and-discovery = mkCheck "nfu-modules-and-discovery" [
     {
       condition =
-        evalNixosModule.config.programs.nfu._internal.spec.inputs.primary == "nixpkgs"
-        && evalNixosModule.config.programs.nfu._internal.spec.version == 1
-        && !(evalNixosModule.config.programs.nfu._internal ? discover)
-        && !(evalNixosModule.config.programs.nfu._internal.spec.fallback ? enable)
-        &&
-          evalNixosModule.config.programs.nfu._internal.spec.buildCommand == [
+        evalNixosModule.config.programs.nfu._internal.spec == {
+          version = 1;
+          target = "host";
+          buildCommand = [
             "nix"
             "build"
             "--no-link"
             "--no-update-lock-file"
             "-L"
             "{target}"
-          ]
-        && evalNixosModule.config.programs.nfu._internal.spec.packages.include == [ "hello" ]
+          ];
+          inputs = {
+            primary = "nixpkgs";
+            secondary = "nixpkgs-stable";
+          };
+          fallback = {
+            enable = true;
+            order = null;
+          };
+          packages = {
+            mode = "explicit";
+            include = [ "hello" ];
+            exclude = [ ];
+            policy = { };
+          };
+        }
+        && !(evalNixosModule.config.programs.nfu._internal ? discover)
         && evalNixosModule.config.programs.nfu.target == "host"
         && evalNixosModule.config.programs.nfu.applyOverlay == true
         && moduleOverlayApplied.qutebrowser.name == "qutebrowser-stable"
         && builtins.elem nfuPackage evalNixosModule.config.environment.systemPackages;
-      message = "nixosModules.default must export _internal.spec (including buildCommand) and install nfu package";
+      message = "nixosModules.default must export the whole policy in _internal.spec and install nfu";
     }
     {
       condition =
         darwinOverlayApplied.qutebrowser.name == "qutebrowser-stable"
-        && evalDarwinModule.config.programs.nfu._internal.spec.fallback == { }
-        && !(evalDarwinModule.config.programs.nfu._internal.spec.packages ? exclude)
+        &&
+          evalDarwinModule.config.programs.nfu._internal.spec
+          == evalNixosModule.config.programs.nfu._internal.spec
         && builtins.elem nfuPackage evalDarwinModule.config.environment.systemPackages;
       message = "darwinModules.default must apply the selected target overlay and install nfu";
+    }
+    {
+      condition =
+        lib.all
+          (
+            module:
+            (evalSystemModuleWith module { programs.nfu.applyOverlay = lib.mkForce false; })
+            .config.programs.nfu._internal.spec.target == null
+          )
+          [
+            self.nixosModules.default
+            self.darwinModules.default
+          ];
+      message = "without applyOverlay, _internal.spec must not name a target";
     }
     {
       condition =
@@ -1102,22 +1141,59 @@ in
     }
     {
       condition =
-        evalHomeModule.config.programs.nfu._internal.spec.enable == true
-        && evalHomeModule.config.programs.nfu._internal.spec.version == 1
-        && !(evalHomeModule.config.programs.nfu._internal ? discover)
-        && evalHomeModule.config.programs.nfu._internal.spec.inputs.secondary == null
-        && !(evalHomeModule.config.programs.nfu._internal.spec.inputs ? primary)
-        && evalHomeModule.config.programs.nfu._internal.spec.buildCommand == null
-        && evalHomeModule.config.programs.nfu._internal.spec.packages.exclude == [ ]
-        &&
-          evalHomeModule.config.programs.nfu._internal.spec.fallback == {
+        evalHomeModule.config.programs.nfu._internal.spec == {
+          version = 1;
+          target = null;
+          buildCommand = null;
+          inputs = {
+            primary = "nixpkgs";
+            secondary = null;
+          };
+          fallback = {
+            enable = true;
             order = [
               "primary"
               "cache:https://cache.nixos.org"
             ];
-          }
+          };
+          packages = {
+            mode = "explicit";
+            include = [ "hello" ];
+            exclude = [ ];
+            policy.hello = {
+              allowLocalBuild = null;
+              checkAttr = null;
+            };
+          };
+        }
+        && !(evalHomeModule.config.programs.nfu._internal ? discover)
         && builtins.elem nfuPackage evalHomeModule.config.home.packages;
-      message = "homeManagerModules.default must export _internal.spec and install nfu in home.packages";
+      message = "homeManagerModules.default must export the whole policy in _internal.spec and install nfu";
+    }
+    {
+      condition = lib.all (
+        setting:
+        builtins.length (homeWarnings { osConfig = { }; } ({ enable = true; } // setting)) == 1
+        && builtins.length (homeWarnings { osConfig = { }; } setting) == 1
+      ) homePolicySettings;
+      message = "Home Manager inside a system must warn about every policy option set there";
+    }
+    {
+      condition =
+        homeWarnings { osConfig = { }; } { enable = true; } == [ ]
+        &&
+          lib.all
+            (
+              specialArgs:
+              lib.all (
+                setting: homeWarnings specialArgs ({ enable = true; } // setting) == [ ]
+              ) homePolicySettings
+            )
+            [
+              { }
+              { osConfig = null; }
+            ];
+      message = "Home Manager must not warn without policy settings or outside a system";
     }
     {
       condition =

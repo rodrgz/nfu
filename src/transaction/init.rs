@@ -224,7 +224,8 @@ fn render_init_snippet(
    nfu build
 
 To install nfu permanently, import inputs.nfu.{modules}.default and set
-programs.nfu.enable = true."#,
+programs.nfu.enable = true. The policy then comes only from programs.nfu, so
+move the inputs, fallback and packages settings of nfu.toml there."#,
         primary = serde_json::Value::String(primary_input.to_owned()),
         target = serde_json::Value::String(detected.name.clone()),
     )
