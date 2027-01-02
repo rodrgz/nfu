@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::history::{
@@ -20,45 +20,31 @@ use super::build::build_history_record;
 use super::promote::write_lock_pair;
 use super::workspace::{DiagnosticStorePort, GitError, GitWorkspacePort, WorktreeHandle};
 use super::{
-    BuildOptions, InitOptions, Result, RollbackMode, RollbackOptions, RollbackOutcomeMode,
-    RollbackReport, RunPhase, TransactionDeps, TransactionError, UpdateOptions,
-    validate_update_inputs,
+    BuildOptions, Result, RollbackMode, RollbackOptions, RollbackOutcomeMode, RollbackReport,
+    RunPhase, TransactionDeps, TransactionError, UpdateOptions, validate_update_inputs,
 };
 
 const TEST_DRV: &str = "/nix/store/11111111111111111111111111111111-firefox.drv";
 
-const CONFIG_TOML: &str = r#"
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-secondary = "nixpkgs-stable"
-
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-checks = true
-
-[fallback]
-enable = true
-
-[packages]
-mode = "explicit"
-include = ["firefox"]
-"#;
+/// The `nfu` output of the memory workspaces, unless a test gives its own.
+fn default_output() -> serde_json::Value {
+    serde_json::json!({"targets": {"host": {
+        "attr": "nixosConfigurations.host",
+        "checks": true,
+        "inputs": {"primary": "nixpkgs", "secondary": "nixpkgs-stable"},
+        "packages": {"include": ["firefox"]}
+    }}})
+}
 
 #[derive(Default)]
 struct MemoryWorkspace {
     files: RefCell<BTreeMap<String, String>>,
     writes: RefCell<Vec<String>>,
     flake_writes: Cell<usize>,
-    toml_writes: Cell<usize>,
     fail_nfu_write: bool,
     fail_flake_restore: bool,
     fail_flake_remove: bool,
     concurrent_flake_on_nfu_write: Option<String>,
-    fail_toml_restore: bool,
-    concurrent_toml_on_nfu_write: Option<String>,
     snapshot_intact: bool,
     head: String,
     dirty_files: Vec<PathBuf>,
@@ -121,6 +107,10 @@ impl GitWorkspacePort for MemoryWorkspace {
         self.files.borrow().contains_key(path.to_str().unwrap())
     }
 
+    fn entry_exists(&self, path: &Path) -> bool {
+        self.file_exists(path)
+    }
+
     fn check_file_path(&self, _: &Path) -> GitResult<()> {
         Ok(())
     }
@@ -136,22 +126,8 @@ impl GitWorkspacePort for MemoryWorkspace {
                     .borrow_mut()
                     .insert("/base/flake.lock".to_string(), external.clone());
             }
-            if path.ends_with("nfu.lock")
-                && let Some(external) = &self.concurrent_toml_on_nfu_write
-            {
-                self.files
-                    .borrow_mut()
-                    .insert("/base/nfu.toml".into(), external.clone());
-            }
             if self.fail_nfu_write && path.ends_with("nfu.lock") {
                 return Err(workspace_error("failed to write nfu.lock"));
-            }
-            if path.ends_with("nfu.toml") {
-                let count = self.toml_writes.get();
-                self.toml_writes.set(count + 1);
-                if self.fail_toml_restore && count >= 1 {
-                    return Err(workspace_error("failed to write original nfu.toml"));
-                }
             }
             if path.ends_with("flake.lock") {
                 let count = self.flake_writes.get();
@@ -312,6 +288,10 @@ impl HistoryReadPort for MemoryHistory {
             .cloned())
     }
 
+    fn targets(&self) -> std::result::Result<BTreeSet<String>, HistoryError> {
+        Ok(self.records.iter().map(|r| r.target.clone()).collect())
+    }
+
     fn validation(
         &self,
         target: &str,
@@ -366,6 +346,7 @@ type NixResult<T> = std::result::Result<T, NixFailure>;
 #[derive(Default)]
 struct MockNix<'a> {
     files: Option<&'a RefCell<BTreeMap<String, String>>>,
+    output: Option<serde_json::Value>,
     updated_flake_lock: Option<String>,
     flake_update_error: Option<NixFailureKind>,
     dry_runs: RefCell<VecDeque<NixResult<DryRunPlan>>>,
@@ -400,6 +381,10 @@ fn cache_miss() -> NixResult<DryRunPlan> {
 }
 
 impl FlakeInspectorPort for MockNix<'_> {
+    fn flake_nfu_output(&self, _: &Path) -> NixResult<Option<serde_json::Value>> {
+        Ok(Some(self.output.clone().unwrap_or_else(default_output)))
+    }
+
     fn flake_show_json(&self, _: &Path) -> NixResult<serde_json::Value> {
         Ok(serde_json::Value::Null)
     }
@@ -670,7 +655,6 @@ fn rollback_workspace(fail_nfu_write: bool, fail_flake_restore: bool) -> MemoryW
     let base_nfu = NfuLock::empty().to_pretty_string().unwrap();
     MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
-            ("/base/nfu.toml".to_string(), CONFIG_TOML.to_string()),
             ("/base/flake.lock".to_string(), FLAKE_LOCK.to_string()),
             ("/base/nfu.lock".to_string(), "{}".to_string()),
         ])),
@@ -699,7 +683,6 @@ fn run_workspace(head: &str, flake_lock: &str) -> MemoryWorkspace {
     let empty_nfu = NfuLock::empty().to_pretty_string().unwrap();
     MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
-            ("/base/nfu.toml".to_string(), CONFIG_TOML.to_string()),
             ("/base/flake.lock".to_string(), flake_lock.to_string()),
             ("/base/nfu.lock".to_string(), empty_nfu.clone()),
         ])),
@@ -1056,8 +1039,7 @@ fn build_history_record_requires_resolvable_input_override() {
     use crate::resolution::tests::FLAKE_LOCK_WITH_SECONDARY;
 
     let flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
-    let config = config();
-    let target = config.select_target(None).unwrap();
+    let target = &config();
     let identity =
         BuildIdentity::new(FLAKE_LOCK_WITH_SECONDARY, &BTreeMap::new(), "0".repeat(64)).unwrap();
     let packages = vec![ManagedPackage {
@@ -1116,67 +1098,6 @@ fn build_history_record_requires_resolvable_input_override() {
     )
     .expect_err("unresolvable input override must error");
     assert!(err.to_string().contains("absent"), "{err}");
-}
-
-#[test]
-fn init_recovers_config_when_the_lock_write_fails() {
-    for (had_config, fail_restore, external) in [
-        (true, false, None),
-        (false, false, None),
-        (true, true, None),
-        (true, false, Some("external config")),
-    ] {
-        let mut repo = run_workspace("base1111", &base_flake());
-        if !had_config {
-            repo.files.borrow_mut().remove("/base/nfu.toml");
-        }
-        let mut original = repo.files.borrow().clone();
-        let original_config = original.remove("/base/nfu.toml");
-        repo.fail_nfu_write = true;
-        repo.fail_toml_restore = fail_restore;
-        repo.concurrent_toml_on_nfu_write = external.map(str::to_owned);
-        let mut history = MemoryHistory::default();
-        let error = deps(
-            &repo,
-            &TestNix::default(),
-            &mut history,
-            &MemoryDiagnostics::default(),
-        )
-        .init(&InitOptions {
-            target: None,
-            attr: Some("packages.x86_64-linux.default".into()),
-            pkgs_attr: None,
-            mode: None,
-            force: true,
-        })
-        .unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("failed to write nfu.lock"), "{message}");
-        let mut actual = repo.files.borrow().clone();
-        let actual_config = actual.remove("/base/nfu.toml");
-        if fail_restore {
-            assert!(
-                message.contains("failed to restore")
-                    && message.contains("failed to write original nfu.toml"),
-                "{message}"
-            );
-            assert!(
-                actual_config
-                    .unwrap()
-                    .contains("packages.x86_64-linux.default")
-            );
-        } else if let Some(external) = external {
-            assert!(
-                message.contains("nfu.toml") && message.contains("concurrently"),
-                "{message}"
-            );
-            assert_eq!(actual_config.as_deref(), Some(external));
-        } else {
-            assert_eq!(actual_config, original_config);
-        }
-        assert_eq!(actual, original);
-        assert!(history.records.is_empty());
-    }
 }
 
 #[test]
@@ -1310,34 +1231,28 @@ fn build_approval_errors_identify_published_links() {
 
 #[test]
 fn build_rejects_missing_primary_before_discovery_checks_or_target_build() {
-    for include in ["[]", "[\"firefox\"]"] {
-        let toml = format!(
-            r#"
-version = 1
-[inputs]
-primary = "missing"
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-checks = true
-[packages]
-mode = "explicit"
-include = {include}
-"#
-        );
-        let repo = MemoryWorkspace {
-            files: RefCell::new(BTreeMap::from([
-                ("/base/nfu.toml".to_string(), toml),
-                ("/base/flake.lock".to_string(), FLAKE_LOCK.to_string()),
-                (
-                    "/base/nfu.lock".to_string(),
-                    NfuLock::empty().to_pretty_string().unwrap(),
-                ),
-            ])),
-            snapshot_intact: true,
+    let workspace = || MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([
+            ("/base/flake.lock".to_string(), FLAKE_LOCK.to_string()),
+            (
+                "/base/nfu.lock".to_string(),
+                NfuLock::empty().to_pretty_string().unwrap(),
+            ),
+        ])),
+        snapshot_intact: true,
+        ..Default::default()
+    };
+    for include in [&[][..], &["firefox"]] {
+        let repo = workspace();
+        let nix = MockNix {
+            output: Some(serde_json::json!({"targets": {"host": {
+                "attr": "nixosConfigurations.host",
+                "checks": true,
+                "inputs": {"primary": "missing"},
+                "packages": {"include": include}
+            }}})),
             ..Default::default()
         };
-        let nix = MockNix::default();
         let mut history = MemoryHistory::default();
         let diagnostics = MemoryDiagnostics::default();
         let err = deps(&repo, &nix, &mut history, &diagnostics)
@@ -1355,31 +1270,15 @@ include = {include}
     }
 
     // Explicit flake-attr with include = [] still builds without inputs.primary.
-    let flake_attr_toml = r#"
-version = 1
-[inputs]
-primary = "missing"
-[targets.default]
-type = "flake-attr"
-attr = "packages.x86_64-linux.default"
-checks = false
-[packages]
-mode = "explicit"
-include = []
-"#;
-    let repo_ok = MemoryWorkspace {
-        files: RefCell::new(BTreeMap::from([
-            ("/base/nfu.toml".to_string(), flake_attr_toml.to_string()),
-            ("/base/flake.lock".to_string(), FLAKE_LOCK.to_string()),
-            (
-                "/base/nfu.lock".to_string(),
-                NfuLock::empty().to_pretty_string().unwrap(),
-            ),
-        ])),
-        snapshot_intact: true,
+    let repo_ok = workspace();
+    let nix_ok = MockNix {
+        output: Some(serde_json::json!({"targets": {"default": {
+            "attr": "packages.x86_64-linux.default",
+            "checks": false,
+            "inputs": {"primary": "missing"}
+        }}})),
         ..Default::default()
     };
-    let nix_ok = MockNix::default();
     let mut history_ok = MemoryHistory::default();
     let diagnostics_ok = MemoryDiagnostics::default();
     let report = deps(&repo_ok, &nix_ok, &mut history_ok, &diagnostics_ok)

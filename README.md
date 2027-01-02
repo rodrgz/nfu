@@ -19,7 +19,7 @@ installing `nfu`.
 [Reference][reference]
 
 > **Early development.** There are no tagged releases yet. The formats of
-> `nfu.toml` and `nfu.lock` may change.
+> the `nfu` flake output and `nfu.lock` may change.
 
 ## Everyday use
 
@@ -55,61 +55,89 @@ This example uses a NixOS host named `myhost` and an input named `nixpkgs`.
 For other setups, see [Home Manager and nix-darwin][install] or
 [standalone flakes][standalone].
 
-### 1. Choose packages to check
+`nfu` takes its configuration from `flake.nix`: the `nfu` output names the
+targets, and the [`nfu` module][install] sets the policy of each host.
+
+### 1. Print the setup
 
 ```bash
 nfu init --target myhost --mode explicit
 ```
 
-In the new `nfu.toml`, replace `include = []` with `include = ["chromium"]`.
-`nfu` checks the listed packages without installing them. Home Manager
-users can also enable [automatic discovery][packages].
+`init` creates an empty `nfu.lock` and prints what to add to `flake.nix`.
+It never edits `flake.nix`.
 
-If the host enables the [`nfu` module][install]
-(`programs.nfu.enable = true`), set the packages and the rest of the policy
-in `programs.nfu` instead. `nfu` then ignores those settings of `nfu.toml`
-for the host.
+### 2. Add the input, module and targets
 
-### 2. Add the overlay
-
-Add the `nfu` input to `flake.nix`.
-
-```nix
-inputs.nfu = {
-  url = "github:rodrgz/nfu";
-  inputs.nixpkgs.follows = "nixpkgs";
-};
-```
-
-Bind the inputs with `outputs = { nixpkgs, ... }@inputs:` and add this
-module to the host's `modules` list in `flake.nix`. Match `target` to the
-name in `nfu.toml`.
+Merge these parts into your `flake.nix`. Keep your own inputs and modules.
 
 ```nix
 {
-  nixpkgs.overlays = [
-    (inputs.nfu.lib.mkOverlay {
-      inherit inputs;
-      lockFile = ./nfu.lock;
-      target = "myhost";
-    })
-  ];
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nfu = {
+      url = "github:rodrgz/nfu";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      nfu,
+      ...
+    }@inputs:
+    {
+      nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
+        specialArgs = { inherit inputs; };
+        modules = [
+          ./configuration.nix
+          (
+            { inputs, ... }:
+            {
+              imports = [ inputs.nfu.nixosModules.default ];
+              programs.nfu = {
+                enable = true;
+                applyOverlay = true;
+                lockFile = ./nfu.lock;
+                target = "myhost";
+                packages.include = [ "chromium" ];
+              };
+            }
+          )
+        ];
+      };
+
+      nfu.targets = nfu.lib.hosts self;
+    };
 }
 ```
 
+- `packages.include` lists the packages that `nfu` checks, without
+  installing them. Home Manager users can also enable
+  [automatic discovery][packages].
+- `applyOverlay` adds the overlay that applies the overrides of `nfu.lock`.
+  With Home Manager, add
+  `(inputs.nfu.lib.mkOverlay { inherit inputs; lockFile = ./nfu.lock; target = "user@host"; })`
+  to the overlays of the `pkgs` you give `homeManagerConfiguration` instead.
+- `nfu.targets = nfu.lib.hosts self;` makes a target of each NixOS,
+  nix-darwin and Home Manager configuration of the flake, under its name.
+  See [targets][targets].
+
 ### 3. Validate the setup
 
-Stage the new files and check the packages against your current pins.
+Stage the files and check the packages against your current pins.
 
 ```bash
-git add nfu.toml nfu.lock
+git add flake.nix nfu.lock
 nix flake lock
 nfu update --locked
 git diff HEAD
 ```
 
 After reviewing the diff, run `nfu build`, then `nfu status`. When you
-see `Lock pair: validated`, commit `flake.nix`, `nfu.toml`, and both lockfiles.
+see `Lock pair: validated`, commit `flake.nix` and both lockfiles.
 
 ## Contributing
 
@@ -125,6 +153,7 @@ See the [architecture overview][architecture] and
 [install]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#install-with-a-nix-module
 [standalone]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#standalone-flakes
 [packages]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#managed-packages
+[targets]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#targets
 [commands]: https://github.com/rodrgz/nfu/blob/main/docs/reference.md#commands
 [architecture]: https://github.com/rodrgz/nfu/blob/main/docs/architecture.md
 [contributing]: https://github.com/rodrgz/nfu/blob/main/CONTRIBUTING.md

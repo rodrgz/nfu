@@ -29,7 +29,6 @@ serde_path_to_error = "0.1"
 signal-hook = "0.4"
 tempfile = "3"
 thiserror = "2"
-toml = "1"
 
 [dev-dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }

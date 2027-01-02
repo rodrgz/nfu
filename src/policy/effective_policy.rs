@@ -7,9 +7,9 @@ use serde_json::Value;
 
 use super::repo_config::{
     FallbackConfig, InputsConfig, PackageMode, PackagePolicyOverride, PackagesConfig,
-    RawBuildCommand, RepoConfig, parse_primary, parse_secondary,
+    RawBuildCommand, parse_primary, parse_secondary,
 };
-use super::{CacheUrl, FallbackOrder, FallbackStep, PolicyError, Result};
+use super::{CacheUrl, FallbackOrder, FallbackStep, PolicyError, Result, TargetConfig};
 
 /// The one place that the policy of a target is read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,15 +17,15 @@ use super::{CacheUrl, FallbackOrder, FallbackStep, PolicyError, Result};
 pub(crate) enum PolicySource {
     /// `programs.nfu`, when the target enables the module.
     Module,
-    /// `nfu.toml`, for every other target.
-    Toml,
+    /// The target's entry in `nfu.targets`, for every other target.
+    Entry,
 }
 
 impl fmt::Display for PolicySource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Module => "programs.nfu",
-            Self::Toml => "nfu.toml",
+            Self::Entry => "nfu.targets",
         })
     }
 }
@@ -210,7 +210,7 @@ impl EffectivePolicy {
         let policy = NixPolicy::deserialize(Value::Object(fields)).map_err(spec_mismatch)?;
         if let Some(other) = overlay_target.filter(|other| other != target) {
             return Err(PolicyError::Invalid(format!(
-                "programs.nfu.target is \"{other}\", but nfu is reading the target \"{target}\", so the overlay would not apply its overrides; set programs.nfu.target = \"{target}\", or rename the target in nfu.toml to \"{other}\""
+                "programs.nfu.target is \"{other}\", but nfu is reading the target \"{target}\", so the overlay would not apply its overrides; set programs.nfu.target = \"{target}\", or rename the target in nfu.targets to \"{other}\""
             )));
         }
         policy.into_policy(PolicySource::Module)
@@ -241,15 +241,15 @@ impl EffectivePolicy {
     }
 }
 
-impl RepoConfig {
+impl TargetConfig {
     /// The policy of a target whose module is missing or disabled.
-    pub(crate) fn toml_policy(&self) -> EffectivePolicy {
+    pub(crate) fn entry_policy(&self) -> EffectivePolicy {
         EffectivePolicy {
-            source: PolicySource::Toml,
-            build_command: self.build_command.clone(),
-            inputs: self.inputs.clone(),
-            fallback: self.fallback.clone(),
-            packages: self.packages.clone(),
+            source: PolicySource::Entry,
+            build_command: self.entry.build_command.clone(),
+            inputs: self.entry.inputs.clone(),
+            fallback: self.entry.fallback.clone(),
+            packages: self.entry.packages.clone(),
         }
     }
 }
@@ -326,48 +326,53 @@ pub(crate) fn parse_managed_packages(value: &Value) -> Result<Vec<ManagedPackage
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{CacheUrl, FallbackStep::*};
+    use crate::policy::{CacheUrl, FallbackStep::*, RepoConfig};
 
     fn nixos_org_cache() -> FallbackStep {
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap())
     }
 
-    fn config(fallback: &str) -> Result<RepoConfig> {
-        RepoConfig::parse_toml(&format!(
-            r#"
-build_command = "nom"
-[inputs]
-primary = "rolling"
-secondary = "stable"
-[packages]
-include = ["qutebrowser"]
-[packages.policy.qutebrowser]
-allow_local_build = true
-[fallback]
-{fallback}
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-"#
-        ))
+    fn target(entry: Value) -> Result<TargetConfig> {
+        let output = serde_json::json!({"targets": {"host": entry}});
+        Ok(RepoConfig::from_output(output)?
+            .targets
+            .remove("host")
+            .unwrap())
+    }
+
+    /// A target whose entry holds a policy, with `fallback` in it.
+    fn config(fallback: Value) -> Result<TargetConfig> {
+        target(serde_json::json!({
+            "attr": "nixosConfigurations.host",
+            "buildCommand": "nom",
+            "inputs": {"primary": "rolling", "secondary": "stable"},
+            "packages": {
+                "include": ["qutebrowser"],
+                "policy": {"qutebrowser": {"allowLocalBuild": true}}
+            },
+            "fallback": fallback,
+        }))
     }
 
     #[test]
     fn rejects_invalid_order_entries() {
         for invalid in [
-            "[]",
-            r#"["secondary"]"#,
-            r#"["primary","primary"]"#,
-            r#"["primary", "binary_cache"]"#,
-            r#"["primary", "build", "build"]"#,
-            r#"["primary","cache:https://x","cache:https://x"]"#,
-            r#"["primary","cache:foo"]"#,
-            r#"["primary","cache:https:///missing"]"#,
-            r#"["primary","cache:http://example.org:99999"]"#,
-            r#"["primary","cache:https://bad host"]"#,
-            r#"["primary","cache:file:///var/cache"]"#,
+            &[][..],
+            &["secondary"],
+            &["primary", "primary"],
+            &["primary", "binary_cache"],
+            &["primary", "build", "build"],
+            &["primary", "cache:https://x", "cache:https://x"],
+            &["primary", "cache:foo"],
+            &["primary", "cache:https:///missing"],
+            &["primary", "cache:http://example.org:99999"],
+            &["primary", "cache:https://bad host"],
+            &["primary", "cache:file:///var/cache"],
         ] {
-            assert!(config(&format!("order = {invalid}")).is_err(), "{invalid}");
+            assert!(
+                config(serde_json::json!({"order": invalid})).is_err(),
+                "{invalid:?}"
+            );
         }
     }
 
@@ -402,11 +407,15 @@ attr = "nixosConfigurations.host"
     #[test]
     fn ordered_policy_preserves_distinct_urls_and_redacts_secrets() {
         let url = "https://user:password@example.org:1234/cache?token=secret";
-        let cfg = config(&format!(
-            "order = ['primary','cache:{url}','build','cache:http://[::1]:8000','last_known_good']"
-        ))
+        let cfg = config(serde_json::json!({"order": [
+            "primary",
+            format!("cache:{url}"),
+            "build",
+            "cache:http://[::1]:8000",
+            "last_known_good"
+        ]}))
         .unwrap();
-        let steps = cfg.toml_policy().fallback_steps();
+        let steps = cfg.entry_policy().fallback_steps();
         assert_eq!(
             steps,
             vec![
@@ -417,7 +426,7 @@ attr = "nixosConfigurations.host"
             ]
         );
         assert_eq!(steps[0].to_string(), "cache:https://example.org:1234");
-        assert!(!cfg.toml_policy().describe().contains("secret"));
+        assert!(!cfg.entry_policy().describe().contains("secret"));
 
         let cache = format!("cache:{url}");
         for (pointer, value) in [
@@ -438,7 +447,7 @@ attr = "nixosConfigurations.host"
 
     #[test]
     fn module_spec_is_the_whole_policy() {
-        // The defaults of the module, whatever nfu.toml says.
+        // The defaults of the module.
         let policy = module_policy(&spec()).unwrap();
         assert_eq!(policy.source, PolicySource::Module);
         assert_eq!(policy.build_command, None);
@@ -496,13 +505,15 @@ attr = "nixosConfigurations.host"
     }
 
     #[test]
-    fn toml_policy_is_the_whole_of_nfu_toml() {
-        let policy = config("enable = false").unwrap().toml_policy();
-        assert_eq!(policy.source, PolicySource::Toml);
+    fn entry_policy_is_the_whole_of_the_entry() {
+        let policy = config(serde_json::json!({"enable": false}))
+            .unwrap()
+            .entry_policy();
+        assert_eq!(policy.source, PolicySource::Entry);
         assert_eq!(policy.inputs.primary, "rolling");
         assert_eq!(policy.packages.include, ["qutebrowser"]);
         assert!(policy.fallback_steps().is_empty());
-        assert!(policy.describe().starts_with("policy from nfu.toml: "));
+        assert!(policy.describe().starts_with("policy from nfu.targets: "));
     }
 
     #[test]
@@ -591,20 +602,7 @@ attr = "nixosConfigurations.host"
     }
 
     #[test]
-    fn rejects_blank_attributes_in_nfu_toml() {
-        let host = "[targets.host]\ntype = \"nixos\"\nattr = \"nixosConfigurations.host\"";
-        for invalid in [
-            host.replace("nixosConfigurations.host", " "),
-            format!("{host}\npkgs_attr = \"\""),
-            format!("[inputs]\nsecondary = \"  \"\n{host}"),
-        ] {
-            assert!(RepoConfig::parse_toml(&invalid).is_err());
-        }
-    }
-
-    #[test]
     fn locked_input_flags_fail_during_policy_parsing() {
-        let raw = "[targets.host]\ntype = \"nixos\"\nattr = \"nixosConfigurations.host\"";
         for flag in [
             "--update-input",
             "--override-input",
@@ -616,13 +614,11 @@ attr = "nixosConfigurations.host"
             "--commit-lock-file",
         ] {
             for arg in [flag.to_string(), format!("{flag}=value")] {
-                let toml = format!("build_command = [\"nom\", \"{arg}\"]\n{raw}");
-                assert!(
-                    RepoConfig::parse_toml(&toml)
-                        .unwrap_err()
-                        .to_string()
-                        .contains(flag)
-                );
+                let entry = serde_json::json!({
+                    "attr": "nixosConfigurations.host",
+                    "buildCommand": ["nom", arg]
+                });
+                assert!(target(entry).unwrap_err().to_string().contains(flag));
                 let spec = spec_with("/buildCommand", serde_json::json!(["nom", arg]));
                 assert!(module_error(&spec).contains(flag));
             }
@@ -631,46 +627,44 @@ attr = "nixosConfigurations.host"
 
     #[test]
     fn order_only_fallback_rejects_legacy_keys_and_computes_default_steps() {
-        for legacy_toml_key in [
-            "prefer_binary_cache = false",
-            "prefer_secondary_over_last_known_good = true",
-            "allow_secondary = false",
-            "allow_last_known_good = false",
-            "remote_cache_check = true",
-            r#"remote_caches = ["https://cache.nixos.org"]"#,
+        for legacy_key in [
+            "preferBinaryCache",
+            "preferSecondaryOverLastKnownGood",
+            "allowSecondary",
+            "allowLastKnownGood",
+            "remoteCacheCheck",
+            "remoteCaches",
         ] {
-            let err = config(legacy_toml_key).expect_err("legacy TOML key must fail");
+            let mut fallback = serde_json::json!({});
+            fallback[legacy_key] = true.into();
+            let err = config(fallback).expect_err("legacy key must fail");
             let msg = err.to_string();
-            let key_name = legacy_toml_key.split([' ', '=']).next().unwrap();
-            assert!(msg.contains(key_name), "expected {key_name} in {msg}");
+            assert!(msg.contains(legacy_key), "expected {legacy_key} in {msg}");
         }
 
         // Omitted order with secondary configured -> [Cache, LastKnownGood, Secondary]
         assert_eq!(
-            config("").unwrap().toml_policy().fallback_steps(),
+            config(serde_json::json!({}))
+                .unwrap()
+                .entry_policy()
+                .fallback_steps(),
             vec![nixos_org_cache(), LastKnownGood, Secondary]
         );
 
         // Omitted order without secondary (or secondary = "") -> [Cache, LastKnownGood]
-        let no_secondary = RepoConfig::parse_toml(
-            r#"
-[inputs]
-primary = "nixpkgs"
-secondary = ""
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-"#,
-        )
+        let no_secondary = target(serde_json::json!({
+            "attr": "nixosConfigurations.host",
+            "inputs": {"primary": "nixpkgs", "secondary": ""}
+        }))
         .unwrap();
         assert_eq!(
-            no_secondary.toml_policy().fallback_steps(),
+            no_secondary.entry_policy().fallback_steps(),
             vec![nixos_org_cache(), LastKnownGood]
         );
 
         // fallback.enable = false -> nothing after primary
-        let disabled = config("enable = false").unwrap();
-        assert!(disabled.toml_policy().fallback_steps().is_empty());
+        let disabled = config(serde_json::json!({"enable": false})).unwrap();
+        assert!(disabled.entry_policy().fallback_steps().is_empty());
     }
 
     #[test]
@@ -716,11 +710,12 @@ attr = "nixosConfigurations.host"
 
     #[test]
     fn has_sensitive_cache_urls_checks_order_even_when_fallback_disabled() {
-        let cfg = config(
-            "enable = false\norder = ['primary', 'cache:https://user:secret@cache.example.org?token=tok']",
-        )
+        let cfg = config(serde_json::json!({
+            "enable": false,
+            "order": ["primary", "cache:https://user:secret@cache.example.org?token=tok"]
+        }))
         .unwrap();
-        let policy = cfg.toml_policy();
+        let policy = cfg.entry_policy();
         assert!(!policy.fallback.enable);
         assert!(policy.fallback_steps().is_empty());
         assert!(policy.has_sensitive_cache_urls());

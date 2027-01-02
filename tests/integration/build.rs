@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::harness::{
     FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, archive_fixture, failure, history_path,
     history_records, json_failure, json_success, make_flake_lock, nix_calls, pause_at,
-    rewrite_config, stable_override_bytes, success, target_realizations, write_stable_override,
+    set_in_entry, stable_override_bytes, success, target_realizations, write_stable_override,
 };
 
 #[test]
@@ -411,14 +411,13 @@ fn build_validates_exact_committed_pair() {
     let overrides = format!("{}\n  ", stable_override_bytes("qutebrowser"));
     fs::write(h.repo_dir.join("flake.lock"), &flake).unwrap();
     fs::write(h.repo_dir.join("nfu.lock"), &overrides).unwrap();
-    rewrite_config(&h, |cfg| {
-        cfg.replace("checks = true", "checks = false")
-            .replace("secondary = \"nixpkgs-stable\"\n", "")
-            .replace(
-                "enable = true",
-                "enable = true\norder = [\"primary\", \"cache:https://cache.nixos.org\"]",
-            )
-    });
+    set_in_entry(&h, "checks", false.into());
+    set_in_entry(&h, "inputs", serde_json::json!({"primary": "nixpkgs"}));
+    set_in_entry(
+        &h,
+        "fallback/order",
+        serde_json::json!(["primary", "cache:https://cache.nixos.org"]),
+    );
     h.git(&["commit", "-am", "test: commit externally prepared pins"]);
     h.set_state("rule-rev-external:primary", "cache-miss");
     fs::write(
@@ -530,10 +529,7 @@ fn build_rejects_missing_invalid_or_stale_locks() {
 #[test]
 fn build_validates_each_discovery_issue_before_publishing_outputs() {
     let h = TestHarness::new("build-discovery-coverage");
-    rewrite_config(&h, |cfg| {
-        cfg.replace("mode = \"explicit\"", "mode = \"auto\"")
-            .replace("include = [\"qutebrowser\"]", "include = []")
-    });
+    set_in_entry(&h, "packages", serde_json::json!({"mode": "auto"}));
     write_stable_override(&h, "qutebrowser");
     json_success(h.run_nfu(&["build", "--json", "--out-link", "result"]));
     let link = h.repo_dir.join("result");
@@ -593,7 +589,7 @@ fn build_validates_each_discovery_issue_before_publishing_outputs() {
 #[test]
 fn build_enforces_binary_only_selections() {
     let h = TestHarness::new("build-binary-firefox");
-    rewrite_config(&h, |cfg| cfg.replace("qutebrowser", "firefox"));
+    set_in_entry(&h, "packages/include", serde_json::json!(["firefox"]));
     write_stable_override(&h, "firefox");
     let before = (h.read_flake_lock(), h.read_nfu_lock());
 
@@ -633,10 +629,8 @@ fn build_enforces_binary_only_selections() {
 #[test]
 fn build_realizes_explicit_package_and_check() {
     let h = TestHarness::new("build-explicit-editor");
-    rewrite_config(&h, |cfg| {
-        cfg.replace("qutebrowser", "editor")
-            + "\n[packages.policy.editor]\ncheck_attr = \"check\"\n"
-    });
+    set_in_entry(&h, "packages/include", serde_json::json!(["editor"]));
+    set_in_entry(&h, "packages/policy/editor/checkAttr", "check".into());
     h.set_state("require-history-absent-on-package-build", "1");
     json_success(h.run_nfu(&["build", "--json"]));
     let calls = nix_calls(&h);
@@ -687,7 +681,7 @@ fn build_logs_failed_steps_and_can_retry() {
         ),
     ] {
         let h = TestHarness::new(flag);
-        rewrite_config(&h, |cfg| cfg.replace("qutebrowser", "editor"));
+        set_in_entry(&h, "packages/include", serde_json::json!(["editor"]));
         let before = (h.read_flake_lock(), h.read_nfu_lock());
         h.set_state(flag, state);
         if flag == "build-rev-init:primary" {

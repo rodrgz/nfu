@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    TestHarness, archive_fixture, failure, rewrite_config, success, write_stable_override,
+    TestHarness, archive_fixture, failure, set_in_entry, success, write_stable_override,
 };
 
 struct Case {
@@ -45,7 +45,7 @@ fn real_git() -> PathBuf {
 
 fn invalid_config() -> (TestHarness, Option<PathBuf>) {
     let h = harness("invalid-config");
-    rewrite_config(&h, |config| config.replace("mode =", "modde ="));
+    set_in_entry(&h, "packages/modde", "auto".into());
     (h, None)
 }
 
@@ -64,12 +64,15 @@ fn release_archive_error() -> (TestHarness, Option<PathBuf>) {
 /// A cache URL with a password and a token, both of which stay secret.
 fn secret_cache_error() -> (TestHarness, Option<PathBuf>) {
     let h = archive_fixture();
-    rewrite_config(&h, |config| {
-        config.replace(
-            "cache:https://cache.nixos.org",
+    set_in_entry(
+        &h,
+        "fallback/order",
+        serde_json::json!([
+            "primary",
             "cache:https://alice:MARKER-SECRET@cache.example.invalid/x?token=MARKER-TOKEN",
-        )
-    });
+            "last_known_good"
+        ]),
+    );
     h.git(&["commit", "-am", "test: configure a sensitive cache URL"]);
     h.set_state("inconclusive", "1");
     (h, None)
@@ -168,15 +171,21 @@ fn blocked_discovery() -> (TestHarness, Option<PathBuf>) {
     blocked_git("blocked-discovery", "rev-parse --show-toplevel")
 }
 
+fn leftover_toml() -> (TestHarness, Option<PathBuf>) {
+    let h = harness("leftover-toml");
+    fs::write(h.repo_dir.join("nfu.toml"), "version = 1\n").unwrap();
+    (h, None)
+}
+
 fn plain() -> (TestHarness, Option<PathBuf>) {
     (harness("plain"), None)
 }
 
 const CASES: &[Case] = &[
     Case {
-        name: "init over an existing configuration",
+        name: "init next to a leftover nfu.toml",
         args: &["init"],
-        setup: plain,
+        setup: leftover_toml,
         signal: None,
         kind: "failure",
         code: 1,
@@ -542,12 +551,11 @@ fn an_unreadable_answer_of_nix_stops_the_run_without_blaming_a_package() {
         ),
     ] {
         let h = archive_fixture();
-        rewrite_config(&h, |cfg| {
-            cfg.replace(
-                "include = [\"qutebrowser\"]",
-                "include = [\"qutebrowser\", \"git\", \"hello\"]",
-            )
-        });
+        set_in_entry(
+            &h,
+            "packages/include",
+            serde_json::json!(["qutebrowser", "git", "hello"]),
+        );
         let locks = (h.read_flake_lock(), h.read_nfu_lock());
         h.answer_nix_calls_with(part, answer);
 

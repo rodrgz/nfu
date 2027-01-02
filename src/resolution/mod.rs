@@ -166,6 +166,10 @@ pub(crate) struct Evaluated {
 }
 
 pub(crate) trait FlakeInspectorPort {
+    /// The `nfu` output of the flake, or None when the flake has none. A failure
+    /// to evaluate is an error, never None. No failure shows the credentials of
+    /// a URL.
+    fn flake_nfu_output(&self, cwd: &Path) -> Result<Option<Value>, NixFailure>;
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure>;
     fn flake_attr_names(&self, cwd: &Path, attr: &str) -> Result<Vec<String>, NixFailure>;
     fn flake_update(&self, cwd: &Path, inputs: &[String]) -> Result<(), NixFailure>;

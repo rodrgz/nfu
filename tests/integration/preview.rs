@@ -1,6 +1,8 @@
 use std::fs;
 
-use super::harness::{TestHarness, json_success, nix_calls, rewrite_config, success};
+use super::harness::{
+    READ_OUTPUTS, TestHarness, json_success, nix_calls, rewrite_output, set_in_entry, success,
+};
 
 #[test]
 fn preview_preserves_checkout_and_reports_fallback() {
@@ -31,17 +33,12 @@ fn preview_preserves_checkout_and_reports_fallback() {
 #[test]
 fn preview_isolates_single_broken_package_during_batched_dry_run() {
     let h = TestHarness::new("plan-isolate-broken");
-    let config_path = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&config_path).unwrap();
-    fs::write(
-        &config_path,
-        config.replace(
-            "include = [\"qutebrowser\"]",
-            "include = [\"hello\", \"qutebrowser\"]",
-        ),
-    )
-    .unwrap();
-    h.git(&["add", "nfu.toml"]);
+    set_in_entry(
+        &h,
+        "packages/include",
+        serde_json::json!(["hello", "qutebrowser"]),
+    );
+    h.git(&["add", "flake.nix"]);
     h.git(&["commit", "-m", "chore: manage hello and qutebrowser"]);
 
     h.set_next_flake_lock("rev-ISO", "sha256-hash-ISO=", "other-ISO");
@@ -146,13 +143,7 @@ fn preview_and_update_agree_on_nfu_lock_changed_when_lock_absent_or_migrating() 
 
     fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
     h.git(&["rm", "nfu.lock"]);
-    let cfg_path = h.repo_dir.join("nfu.toml");
-    let orig_cfg = fs::read_to_string(&cfg_path).unwrap();
-    fs::write(
-        &cfg_path,
-        orig_cfg.replace("[fallback]\nenable = true", "[fallback]\nenable = false"),
-    )
-    .unwrap();
+    set_in_entry(&h, "fallback/enable", false.into());
     h.git(&[
         "commit",
         "-am",
@@ -204,7 +195,7 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
     assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), before);
     let main_preview = fs::read(&preview_path).unwrap();
     let stored: serde_json::Value = serde_json::from_slice(&main_preview).unwrap();
-    assert_eq!(stored["version"], 2);
+    assert_eq!(stored["version"], 3);
     assert_eq!(stored["report"]["phase"], "preview");
 
     let linked = h.root.join("linked");
@@ -225,7 +216,7 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
         &fs::read(h.repo_dir.join(".git/worktrees/linked/nfu/preview.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(linked_preview["version"], 2);
+    assert_eq!(linked_preview["version"], 3);
     assert_eq!(linked_preview["report"]["phase"], "preview");
     assert!(
         linked_preview["flakeLock"]
@@ -280,7 +271,7 @@ fn update_consumes_exact_preview_even_after_upstream_moves() {
                 .iter()
                 .all(|line| !line.starts_with("flake update")
                     && !line.starts_with("build ")
-                    && !line.starts_with("eval ")
+                    && (!line.starts_with("eval ") || line == READ_OUTPUTS)
                     && !line.starts_with("path-info")),
             "{reused_calls:?}"
         );
@@ -310,21 +301,17 @@ fn update_preview_explains_invalidation() {
         ("nfu.lock", "override lock"),
         ("tracked", "tracked source"),
         ("staged", "tracked source"),
-        ("config", "configuration"),
+        ("config", "tracked source"),
         ("settings", "Nix settings"),
         ("history", "history"),
         ("missing", ""),
         ("unreadable", "unreadable"),
     ] {
         let h = TestHarness::new(&format!("preview-{changed}"));
-        if changed == "config" {
-            // nfu reads checkout-local configuration even when Git excludes it from the flake.
-            h.git(&["rm", "--cached", "nfu.toml"]);
-            h.git(&["commit", "-m", "test: use checkout-local config"]);
-        }
         if changed == "target" || changed == "all" {
-            rewrite_config(&h, |cfg| {
-                cfg + "\n[targets.other]\ntype = \"nixos\"\nattr = \"nixosConfigurations.other\"\nchecks = false\n"
+            rewrite_output(&h, |output| {
+                output["targets"]["other"] =
+                    serde_json::json!({"attr": "nixosConfigurations.other"});
             });
         }
         h.set_next_flake_lock("rev-planned", "sha256-planned=", "other-planned");
@@ -350,16 +337,16 @@ fn update_preview_explains_invalidation() {
                 let old = fs::read_to_string(&lock).unwrap();
                 fs::write(lock, format!("{old}\n ")).unwrap();
             }
-            "tracked" => fs::write(
-                h.repo_dir.join("flake.nix"),
-                "{ outputs = _: {}; } # local\n",
-            )
-            .unwrap(),
+            "tracked" => {
+                let flake = h.repo_dir.join("flake.nix");
+                let original = fs::read_to_string(&flake).unwrap();
+                fs::write(flake, format!("{original}# local\n")).unwrap();
+            }
             "staged" => {
                 fs::write(h.repo_dir.join("new.nix"), "{ }").unwrap();
                 h.git(&["add", "new.nix"]);
             }
-            "config" => rewrite_config(&h, |cfg| cfg.replace("checks = true", "checks = false")),
+            "config" => set_in_entry(&h, "checks", false.into()),
             "settings" => h.set_state(
                 "effective-nix-config",
                 r#"{"substituters":{"value":["https://user:secret-cache@example.test"]}}"#,

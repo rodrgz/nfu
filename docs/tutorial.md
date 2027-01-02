@@ -22,16 +22,18 @@ nix flake init -t github:rodrgz/nfu
 ```
 
 The template targets `x86_64-linux`. If you use another supported system,
-replace `x86_64-linux` in both `flake.nix` and `nfu.toml` with the output of
-`nix eval --impure --raw --expr builtins.currentSystem`.
+replace `x86_64-linux` everywhere in `flake.nix` with the output of
+`nix eval --impure --raw --expr builtins.currentSystem`. The `nfu` output of
+that file names the target, `default`, and sets its
+[policy](reference.md#policy).
 
 ## 2. Record a successful build
 
-Build `hello` once so the [configured fallback](../examples/minimal/nfu.toml),
+Build `hello` once so the [configured fallback](../examples/minimal/flake.nix),
 `last_known_good`, has a working revision to try.
 
 ```bash
-git add flake.nix nfu.toml nfu.lock
+git add flake.nix nfu.lock
 nix flake lock
 git add flake.lock
 git commit -m "chore: start nfu demo"

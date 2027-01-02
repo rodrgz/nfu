@@ -12,6 +12,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       nfu,
       ...
@@ -37,14 +38,6 @@
                 primary = "nixpkgs";
                 secondary = "nixpkgs-stable";
               };
-              fallback = {
-                enable = true;
-                order = [
-                  "primary"
-                  "last_known_good"
-                  "secondary"
-                ];
-              };
               packages = {
                 mode = "explicit";
                 include = [
@@ -56,5 +49,8 @@
           }
         ];
       };
+
+      # The targets of nfu: one per host of this flake.
+      nfu.targets = nfu.lib.hosts self;
     };
 }

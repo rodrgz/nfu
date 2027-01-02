@@ -31,6 +31,12 @@ pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
         "{BOLD}Lock pair:{BOLD:#} {}",
         r.lock_pair_status.as_str()
     );
+    if let Some(error) = &r.configuration_error {
+        let _ = writeln!(
+            out,
+            "{YELLOW}The configuration could not be read:{YELLOW:#} {error}"
+        );
+    }
     if !r.lock_present {
         out.push_str("Override lock missing. Restore nfu.lock from Git.\n");
     }
@@ -243,25 +249,31 @@ pub(super) fn format_build_human(r: &BuildReport) -> String {
 
 pub(super) fn format_init_human(r: &InitReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "{BOLD}Initialized nfu configuration:{BOLD:#}");
-    let _ = writeln!(
-        out,
-        "  nfu.toml: created (target: {CYAN}{}{CYAN:#} [{} -> {}])",
-        r.detected_target,
-        r.detected_type.as_str(),
-        r.detected_attr
-    );
-    let _ = writeln!(
-        out,
-        "  nfu.lock: {}",
-        if r.created_lock { "created" } else { "kept" }
-    );
-    let _ = writeln!(
-        out,
-        "  inputs: primary = {}, secondary = {}",
-        r.primary_input,
-        r.secondary_input.as_deref().unwrap_or("disabled")
-    );
+    let lock = if r.created_lock { "created" } else { "kept" };
+    if let Some(targets) = &r.configured_targets {
+        let _ = writeln!(
+            out,
+            "{BOLD}flake.nix already has a valid `nfu` output{BOLD:#} (targets: {CYAN}{}{CYAN:#})",
+            targets.join(", ")
+        );
+        let _ = writeln!(out, "  nfu.lock: {lock}");
+    } else {
+        let _ = writeln!(out, "{BOLD}Initialized nfu:{BOLD:#}");
+        let _ = writeln!(out, "  nfu.lock: {lock}");
+        let _ = writeln!(
+            out,
+            "  target: {CYAN}{}{CYAN:#} [{} -> {}]",
+            r.detected_target,
+            r.detected_type.as_str(),
+            r.detected_attr
+        );
+        let _ = writeln!(
+            out,
+            "  inputs: primary = {}, secondary = {}",
+            r.primary_input,
+            r.secondary_input.as_deref().unwrap_or("disabled")
+        );
+    }
     if let Some(warning) = &r.discovery_warning {
         let _ = writeln!(out, "Warning: {warning}");
     }
@@ -449,6 +461,7 @@ mod tests {
             active_count: overrides.len(),
             active_overrides: overrides,
             last_failure_log: None,
+            configuration_error: None,
         };
         let value: serde_json::Value =
             serde_json::from_str(&to_pretty_json(&report).unwrap()).unwrap();
@@ -462,6 +475,7 @@ mod tests {
             keys,
             [
                 "activeCount",
+                "configurationError",
                 "lastFailureLog",
                 "lastSuccessfulBuild",
                 "lockPairStatus",

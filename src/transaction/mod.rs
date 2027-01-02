@@ -39,12 +39,6 @@ pub(crate) enum TransactionError {
     Workspace(#[from] workspace::GitError),
     #[error(transparent)]
     Policy(#[from] PolicyError),
-    #[error("{path}: {source}")]
-    PolicyFile {
-        path: PathBuf,
-        #[source]
-        source: PolicyError,
-    },
     #[error(transparent)]
     Lockfile(#[from] LockfileError),
     #[error("{path}: {source}")]
@@ -126,7 +120,6 @@ impl TransactionError {
             Self::Workspace(error) => error.kind(),
             Self::History(error) => error.kind(),
             Self::Policy(_)
-            | Self::PolicyFile { .. }
             | Self::Lockfile(_)
             | Self::LockfileFile { .. }
             | Self::UnreadableLock { .. }
@@ -255,6 +248,8 @@ pub(crate) enum LockPairStatus {
     Validated,
     /// Validated for this target, and the source changed later.
     SourceChanged,
+    /// Nix could not read the configuration, so nothing was compared.
+    Unknown,
 }
 
 impl LockPairStatus {
@@ -264,6 +259,7 @@ impl LockPairStatus {
             Self::Pending => "pending",
             Self::Validated => "validated",
             Self::SourceChanged => "source-changed",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -335,6 +331,8 @@ pub(crate) struct StatusReport {
     pub(crate) active_overrides: BTreeMap<String, OverrideEntry>,
     pub(crate) active_count: usize,
     pub(crate) last_failure_log: Option<String>,
+    /// Why Nix could not evaluate the `nfu` output.
+    pub(crate) configuration_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -350,6 +348,8 @@ pub(crate) struct InitReport {
     pub(crate) detected_attr: String,
     pub(crate) primary_input: String,
     pub(crate) secondary_input: Option<String>,
+    /// The targets of the `nfu` output, when the flake already has a valid one.
+    pub(crate) configured_targets: Option<Vec<String>>,
     #[serde(skip)]
     pub(crate) snippet: String,
 }
@@ -362,7 +362,6 @@ pub(crate) struct RollbackReport {
 }
 
 struct Candidate<'a> {
-    config: &'a RepoConfig,
     target: &'a TargetConfig,
     flake_lock: &'a FlakeLock,
     base_head: &'a str,
@@ -473,23 +472,45 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
     }
 
-    fn load_config(&self) -> Result<RepoConfig> {
-        self.read_config().map(|(config, _)| config)
+    /// nfu.toml held the whole configuration. Ignoring one would silently drop
+    /// its targets and its policy.
+    fn refuse_nfu_toml(&self) -> Result<()> {
+        let path = self.repo.root().join("nfu.toml");
+        if !self.repo.entry_exists(&path) {
+            return Ok(());
+        }
+        Err(TransactionError::failure(format!(
+            "'{}' is no longer read. Move what it holds, then delete the file:\n\
+             - targets go to the `nfu.targets` output of flake.nix, where `nfu.targets = nfu.lib.hosts self;` lists the hosts\n\
+             - inputs, fallback, packages and build_command go to programs.nfu, or, for a target without the module, to its entry in nfu.targets\n\
+             Names are camelCase there, as in pkgsAttr, buildCommand and allowLocalBuild. type and version have no replacement.",
+            path.display()
+        )))
     }
 
-    fn read_config(&self) -> Result<(RepoConfig, String)> {
-        let path = self.repo.root().join("nfu.toml");
-        self.repo.check_file_path(Path::new("nfu.toml"))?;
-        let raw = self.repo.read_file(&path)?.ok_or_else(|| {
-            TransactionError::failure(format!(
-                "nfu.toml missing in '{}'. Run nfu init there or change to the intended Git flake. The current Git flake takes precedence over $FLAKE.",
+    /// Reads the `nfu` output of the flake in `flake_dir`. The outer error is a
+    /// flake that Nix could not evaluate, the inner one an output that is
+    /// missing or wrong.
+    fn read_config(&self, flake_dir: &Path) -> std::result::Result<Result<RepoConfig>, NixFailure> {
+        let Some(output) = self.nix.flake_nfu_output(flake_dir)? else {
+            return Ok(Err(TransactionError::failure(format!(
+                "flake.nix in '{}' has no `nfu` output. Add `nfu.targets = nfu.lib.hosts self;` to its outputs, or run nfu init, which prints what to add. The current Git flake takes precedence over $FLAKE.",
                 self.repo.root().display()
-            ))
-        })?;
-        let config = RepoConfig::parse_toml(&raw)
-            .map_err(|source| TransactionError::PolicyFile { path, source })?;
-        workspace::check_repo_lock_paths(self.repo)?;
-        Ok((config, raw))
+            ))));
+        };
+        Ok(RepoConfig::from_output(output).map_err(TransactionError::Policy))
+    }
+
+    /// `read_config` for a run that can't go on without it.
+    fn load_config(
+        &self,
+        flake_dir: &Path,
+        action: &str,
+        target: &str,
+        prefix: &str,
+    ) -> Result<RepoConfig> {
+        self.read_config(flake_dir)
+            .map_err(|error| self.map_nix_failure(action, target, prefix, &error))?
     }
 
     fn read_required(&self, path: &Path) -> Result<String> {
@@ -595,20 +616,17 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                     let kind = err.kind();
                     EvalDiag::from_error(err, kind)
                 })?;
-            let mut base_policy = resolve_effective_policy(
-                self.nix,
-                baseline.path(),
-                candidate.config,
-                candidate.target,
-            )
-            .map_err(|err| {
-                EvalDiag::from_nix(
-                    &err,
-                    "network error reading baseline policy",
-                    "baseline policy evaluation failed",
-                    FailureKind::Failure,
-                )
-            })?;
+            let mut base_policy =
+                resolve_effective_policy(self.nix, baseline.path(), candidate.target).map_err(
+                    |err| {
+                        EvalDiag::from_nix(
+                            &err,
+                            "network error reading baseline policy",
+                            "baseline policy evaluation failed",
+                            FailureKind::Failure,
+                        )
+                    },
+                )?;
             // The baseline supplies discovered check attributes. The candidate
             // policy applies any configured check override during recovery.
             for entry in base_policy.packages.policy.values_mut() {
@@ -623,7 +641,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             history: self.history,
             observer: self.observer,
             worktree: worktree.path(),
-            config: candidate.config,
             target: candidate.target,
             candidate_flake_lock: candidate.flake_lock,
             worktree_lock,
@@ -702,13 +719,17 @@ fn baseline_discovery_error(err: &NixFailure) -> EvalDiag {
     )
 }
 
-fn append_empty_packages_warning(eval: &CandidateEvalResult, notes: &mut Vec<String>) {
+fn append_empty_packages_warning(
+    target: &str,
+    eval: &CandidateEvalResult,
+    notes: &mut Vec<String>,
+) {
     if eval.policy.fallback.enable && eval.packages.is_empty() {
         match eval.policy.packages.mode {
             PackageMode::Explicit => {
                 let include = match eval.policy.source {
-                    PolicySource::Module => "programs.nfu.packages.include",
-                    PolicySource::Toml => "[packages].include in nfu.toml",
+                    PolicySource::Module => "programs.nfu.packages.include".to_owned(),
+                    PolicySource::Entry => format!("packages.include in nfu.targets.{target}"),
                 };
                 notes.push(format!(
                     "Warning: packages.mode = \"explicit\" has an empty include list; no packages are managed for fallback. Add package names to {include} (or switch to mode = \"auto\")."

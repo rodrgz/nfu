@@ -65,9 +65,9 @@ pub(super) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Commands {
-    /// Initialize nfu.toml and nfu.lock in a flake repository
+    /// Create nfu.lock and print what to add to flake.nix
     #[command(
-        long_about = "Scaffold nfu.toml and nfu.lock in the repository root and print flake.nix integration instructions."
+        long_about = "Create an empty nfu.lock in the repository root and print what to add to flake.nix: the nfu input, the module and the nfu.targets output. Never edits flake.nix."
     )]
     Init {
         /// Select or name the target
@@ -82,7 +82,7 @@ pub(super) enum Commands {
         /// Package discovery mode (explicit starts with an empty include list)
         #[arg(long, value_enum)]
         mode: Option<PackageModeArg>,
-        /// Overwrite existing nfu.toml and nfu.lock
+        /// Replace nfu.lock with an empty one, which drops its overrides
         #[arg(long)]
         force: bool,
         /// Emit machine-readable JSON on stdout
@@ -94,7 +94,7 @@ pub(super) enum Commands {
         long_about = "Resolve flake inputs and per-package fallbacks in an isolated worktree with tracked and staged edits. Writes the candidate locks for review. Use nfu build to realize and validate the current pair."
     )]
     Update {
-        /// Recheck only this target from nfu.toml (default: every target)
+        /// Recheck only this target of nfu.targets (default: every target)
         #[arg(long, value_name = "NAME", value_parser = parse_name)]
         target: Option<String>,
         /// Update only the named input (repeatable; omit to update all)
@@ -115,7 +115,7 @@ pub(super) enum Commands {
         long_about = "Validate the existing flake and override locks in an isolated worktree with tracked and staged edits. Reports realized store paths and records success in local history."
     )]
     Build {
-        /// Target name from nfu.toml
+        /// Target name from nfu.targets
         #[arg(long, value_name = "NAME", value_parser = parse_name)]
         target: Option<String>,
         /// Link the realized outputs from this path (relative to the checkout root)
@@ -127,7 +127,7 @@ pub(super) enum Commands {
     },
     /// Show lock-pair validation, overrides, and failure diagnostics
     Status {
-        /// Target name from nfu.toml
+        /// Target name from nfu.targets
         #[arg(long, value_name = "NAME", value_parser = parse_name)]
         target: Option<String>,
         /// Emit machine-readable JSON on stdout

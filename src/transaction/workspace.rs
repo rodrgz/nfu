@@ -63,7 +63,7 @@ pub(super) fn check_repo_lock_paths(repo: &impl GitWorkspacePort) -> Result<()> 
 }
 
 pub(super) fn check_worktree_file_paths(worktree: &impl WorktreeHandle) -> Result<()> {
-    for file in ["nfu.toml", "flake.lock", NFU_LOCK_FILE] {
+    for file in ["flake.lock", NFU_LOCK_FILE] {
         worktree.check_file_path(Path::new(file))?;
     }
     Ok(())
@@ -103,7 +103,10 @@ pub(crate) trait GitWorkspacePort {
         self.write_file_bytes(path, content.as_bytes())
     }
     fn remove_file(&self, path: &Path) -> Result<()>;
+    /// Whether a regular file is at `path`.
     fn file_exists(&self, path: &Path) -> bool;
+    /// Whether anything is at `path`, a dangling symbolic link included.
+    fn entry_exists(&self, path: &Path) -> bool;
     fn check_file_path(&self, relative_path: &Path) -> Result<()>;
     fn acquire_run_lock(&self) -> Result<Self::RunLock>;
     fn head_sha(&self) -> Result<String>;

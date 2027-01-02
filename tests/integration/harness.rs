@@ -47,7 +47,11 @@ impl TestHarness {
         self.git(&["init", "-b", "main"]);
         self.git(&["config", "user.name", "Test User"]);
         self.git(&["config", "user.email", "test@example.com"]);
-        fs::write(self.repo_dir.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        fs::write(
+            self.repo_dir.join("flake.nix"),
+            flake_nix(&default_output()),
+        )
+        .unwrap();
         fs::write(
             self.repo_dir.join("flake.lock"),
             make_flake_lock("rev-init", "sha256-init=", "other-init"),
@@ -58,29 +62,7 @@ impl TestHarness {
             "{\n  \"targets\": {},\n  \"version\": 1\n}\n",
         )
         .unwrap();
-        fs::write(
-            self.repo_dir.join("nfu.toml"),
-            r#"version = 1
-
-[inputs]
-primary = "nixpkgs"
-secondary = "nixpkgs-stable"
-
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-checks = true
-
-[fallback]
-enable = true
-
-[packages]
-mode = "explicit"
-include = ["qutebrowser"]
-"#,
-        )
-        .unwrap();
-        self.git(&["add", "flake.nix", "flake.lock", "nfu.lock", "nfu.toml"]);
+        self.git(&["add", "flake.nix", "flake.lock", "nfu.lock"]);
         self.git(&["commit", "-m", "chore: initial fixture"]);
     }
 
@@ -96,9 +78,12 @@ cur_rev() {{
   grep -A6 '"nixpkgs_3"' flake.lock 2>/dev/null | sed -n 's/.*"rev": "\([^"]*\)".*/\1/p' | head -n 1 || true
 }}
 
+# The `nfu` output of the flake, which the fixture keeps in a comment.
+nfu_output() {{ sed -n '/^\/\* nfu$/,/^\*\/$/p' flake.nix 2>/dev/null | sed '1d;$d'; }}
+
 qb_override_source() {{
   if [ ! -f nfu.lock ]; then echo "primary"; return; fi
-  if [ "$(grep -c '^\[targets\.' nfu.toml 2>/dev/null)" -gt 1 ] && grep -q '^  "targets": {{$' nfu.lock; then
+  if [ "$(nfu_output | grep -c '"attr":')" -gt 1 ] && grep -q '^  "targets": {{$' nfu.lock; then
     lock_content=$(sed -n '/^    "'"${{TARGET_BLOCK:-host}}"'": {{/,/^    }}/p' nfu.lock)
   else
     lock_content=$(cat nfu.lock)
@@ -283,6 +268,31 @@ case "$sub" in
     ;;
   eval)
     all_args="$*"
+    case "$all_args" in
+      *" .#.nfu" | *" .#. --apply outputs: outputs ? nfu")
+        if [ -f "$STATE_DIR/outputs-error" ]; then
+          cat "$STATE_DIR/outputs-error" >&2
+          exit 1
+        fi
+        # As real Nix does for a flake with inputs and no lock.
+        if [ ! -f flake.lock ]; then
+          echo "error: flake 'git+file://$PWD' requires lock file changes but they're not allowed due to '--no-update-lock-file'" >&2
+          exit 1
+        fi
+        output=$(nfu_output)
+        case "$all_args" in
+          *" .#.nfu")
+            if [ -z "$output" ]; then
+              echo "error: flake 'git+file://$PWD' does not provide attribute 'nfu'" >&2
+              exit 1
+            fi
+            printf '%s\n' "$output"
+            ;;
+          *) if [ -n "$output" ]; then echo true; else echo false; fi ;;
+        esac
+        exit 0
+        ;;
+    esac
     if echo "$all_args" | grep -q 'inputs\.self\.submodules'; then
       if grep -q 'self\.submodules = true' flake.nix; then echo true; else echo false; fi
       exit 0
@@ -841,6 +851,68 @@ pub(super) fn make_flake_lock(nixpkgs_rev: &str, nar_hash: &str, other_rev: &str
     )
 }
 
+/// The call that reads the `nfu` output, as `nix_calls` records it.
+pub(super) const READ_OUTPUTS: &str = "eval --json --no-update-lock-file .#.nfu";
+
+/// The `nfu` output of the fixture: one NixOS target whose entry holds its
+/// policy.
+pub(super) fn default_output() -> serde_json::Value {
+    serde_json::json!({"targets": {"host": {
+        "attr": "nixosConfigurations.host",
+        "checks": true,
+        "inputs": {"primary": "nixpkgs", "secondary": "nixpkgs-stable"},
+        "fallback": {"enable": true},
+        "packages": {"mode": "explicit", "include": ["qutebrowser"]}
+    }}})
+}
+
+/// A flake.nix whose `nfu` output is `output`, as the fake `nix` reads it.
+pub(super) fn flake_nix(output: &serde_json::Value) -> String {
+    format!(
+        "{{ outputs = _: {{}}; }}\n/* nfu\n{}\n*/\n",
+        serde_json::to_string_pretty(output).unwrap()
+    )
+}
+
+pub(super) fn read_output(h: &TestHarness) -> serde_json::Value {
+    let flake = fs::read_to_string(h.repo_dir.join("flake.nix")).unwrap();
+    let output = flake
+        .split_once("/* nfu\n")
+        .and_then(|(_, rest)| rest.split_once("\n*/"))
+        .expect("the fixture flake has an nfu comment")
+        .0;
+    serde_json::from_str(output).unwrap()
+}
+
+/// Changes the `nfu` output of the fixture.
+pub(super) fn rewrite_output(h: &TestHarness, edit: impl FnOnce(&mut serde_json::Value)) {
+    let mut output = read_output(h);
+    edit(&mut output);
+    fs::write(h.repo_dir.join("flake.nix"), flake_nix(&output)).unwrap();
+}
+
+/// Sets `value` at `key` of the entry of the target `host`. `key` is a path
+/// such as `packages/include`.
+pub(super) fn set_in_entry(h: &TestHarness, key: &str, value: serde_json::Value) {
+    rewrite_output(h, |output| {
+        let mut here = &mut output["targets"]["host"];
+        for part in key.split('/') {
+            here = &mut here[part];
+        }
+        *here = value;
+    });
+}
+
+/// Takes every policy key out of the entry of `host`, as the module needs.
+pub(super) fn leave_policy_to_the_module(h: &TestHarness) {
+    rewrite_output(h, |output| {
+        let entry = output["targets"]["host"].as_object_mut().unwrap();
+        for key in ["inputs", "fallback", "packages", "buildCommand"] {
+            entry.remove(key);
+        }
+    });
+}
+
 pub(super) const FIXTURE_OUT_PATH: &str = "/nix/store/55555555555555555555555555555555-fixture";
 pub(super) const SYSTEM_INSTALLABLE: &str =
     ".#nixosConfigurations.host.config.system.build.toplevel";
@@ -913,7 +985,7 @@ pub(super) fn reject_non_regular_files(args: &[&str], paths: &[&str]) {
     for relative in paths {
         for kind in ["fifo", "directory", "symlink"] {
             let h = TestHarness::new("non-regular-file");
-            let original: Vec<_> = ["nfu.toml", "flake.lock", "nfu.lock"]
+            let original: Vec<_> = ["flake.lock", "nfu.lock"]
                 .into_iter()
                 .filter(|file| file != relative)
                 .map(|file| {
@@ -1006,12 +1078,6 @@ pub(super) fn target_realizations(calls: &[String], installable: &str) -> usize 
         .count()
 }
 
-pub(super) fn rewrite_config(h: &TestHarness, edit: impl FnOnce(String) -> String) {
-    let path = h.repo_dir.join("nfu.toml");
-    let updated = edit(fs::read_to_string(&path).unwrap());
-    fs::write(path, updated).unwrap();
-}
-
 pub(super) fn stable_override_bytes(attr: &str) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "version": 1,
@@ -1068,7 +1134,7 @@ pub(super) fn pause_at(h: &TestHarness, stage: &str, pause_flag: &str) -> Child 
 }
 
 pub(super) fn verify_concurrent_base_changes(stage: &str, pause_flag: &str) {
-    for changed in ["HEAD", "flake.lock", "nfu.lock", "nfu.toml"] {
+    for changed in ["HEAD", "flake.lock", "nfu.lock", "flake.nix"] {
         let h = TestHarness::new(&format!("{stage}-race-{changed}"));
         h.set_next_flake_lock("rev-prepared", "sha256-prepared=", "other-prepared");
         let child = pause_at(&h, stage, pause_flag);
@@ -1110,16 +1176,15 @@ pub(super) fn verify_concurrent_base_changes(stage: &str, pause_flag: &str) {
 
 pub(super) fn archive_fixture() -> TestHarness {
     let h = TestHarness::new("archive");
-    let config = h.repo_dir.join("nfu.toml");
-    let original = fs::read_to_string(&config).unwrap();
-    fs::write(
-        &config,
-        original.replace(
-            "[fallback]\nenable = true",
-            "[fallback]\nenable = true\norder = [\"primary\", \"cache:https://cache.nixos.org\", \"last_known_good\"]",
-        ),
-    )
-    .unwrap();
+    set_in_entry(
+        &h,
+        "fallback/order",
+        serde_json::json!([
+            "primary",
+            "cache:https://cache.nixos.org",
+            "last_known_good"
+        ]),
+    );
     h.git(&["commit", "-am", "test: opt into archived releases"]);
     let curl = h.bin_dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh

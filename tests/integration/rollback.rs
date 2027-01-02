@@ -4,7 +4,7 @@ use std::process::Output;
 
 use super::harness::{
     TestHarness, json_success, make_flake_lock, nix_calls, reject_non_regular_files,
-    rewrite_config, run_failure, stable_override_bytes, success, write_stable_override,
+    rewrite_output, run_failure, stable_override_bytes, success, write_stable_override,
 };
 
 /// Commits an empty `nfu.lock` padded far past the limit of
@@ -32,8 +32,8 @@ fn rollback_with_file_size_limit(h: &TestHarness) -> Output {
 #[test]
 fn rollback_input_restores_shared_pins_and_discards_preview_offline() {
     let h = TestHarness::new("rollback-shared");
-    rewrite_config(&h, |cfg| {
-        cfg + "\n[targets.other]\ntype = \"nixos\"\nattr = \"nixosConfigurations.other\"\n"
+    rewrite_output(&h, |output| {
+        output["targets"]["other"] = serde_json::json!({"attr": "nixosConfigurations.other"});
     });
     let pin = include_str!("../fixtures/lock-v1/valid/release-target.json");
     fs::write(h.repo_dir.join("nfu.lock"), pin).unwrap();
@@ -627,30 +627,27 @@ fn rollback_input_keeps_overrides_that_do_not_depend_on_the_input() {
 #[test]
 fn rollback_needs_neither_configuration_nor_nix() {
     let args: [&[&str]; 2] = [&["rollback"], &["rollback", "--input", "nixpkgs"]];
-    for config in [None, Some("not = [valid toml")] {
+    // Neither the flake nor a leftover nfu.toml matters.
+    for flake in ["{ this is not Nix", "{ outputs = _: {}; }\n"] {
         for args in args {
             let h = TestHarness::new("rollback-no-config");
             let old_flake = h.read_flake_lock();
             let old_nfu = h.read_nfu_lock();
             lock_release_override(&h);
             h.git(&["commit", "-am", "test: update with a release override"]);
-            let path = h.repo_dir.join("nfu.toml");
-            match config {
-                Some(raw) => fs::write(&path, raw).unwrap(),
-                None => fs::remove_file(&path).unwrap(),
-            }
-            fs::write(h.repo_dir.join("flake.nix"), "{ this is not Nix").unwrap();
+            fs::write(h.repo_dir.join("nfu.toml"), "not = [valid toml").unwrap();
+            fs::write(h.repo_dir.join("flake.nix"), flake).unwrap();
 
             success(h.run_nfu(args));
-            assert_eq!(h.read_nfu_lock(), old_nfu, "{config:?} {args:?}");
+            assert_eq!(h.read_nfu_lock(), old_nfu, "{flake:?} {args:?}");
             // `--input` leaves the other inputs as they are.
             if args.len() == 1 {
-                assert_eq!(h.read_flake_lock(), old_flake, "{config:?}");
+                assert_eq!(h.read_flake_lock(), old_flake, "{flake:?}");
             } else {
                 assert!(h.read_flake_lock().contains("rev-init"));
                 assert!(h.read_flake_lock().contains("other-new"));
             }
-            assert_eq!(nix_calls(&h), Vec::<String>::new(), "{config:?} {args:?}");
+            assert_eq!(nix_calls(&h), Vec::<String>::new(), "{flake:?} {args:?}");
         }
     }
 }

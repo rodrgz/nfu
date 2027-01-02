@@ -15,8 +15,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn rollback(&self, opts: &RollbackOptions) -> Result<RollbackReport> {
         let repo = self.repo;
         let _run_lock = repo.acquire_run_lock()?;
-        // No configuration is read: rollback has to work while nfu.toml or the
-        // flake is broken, so the lock files say what depends on what.
+        // No configuration is read: rollback has to work while the flake is
+        // broken, so the lock files say what depends on what.
         workspace::check_repo_lock_paths(repo)?;
 
         if matches!(opts.mode, RollbackMode::Input(_))

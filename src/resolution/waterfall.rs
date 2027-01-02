@@ -6,7 +6,7 @@ use crate::lockfile::{
     FlakeLock, NfuLock, OverrideEntry, OverrideReason, OverrideSource, RemovalEvidence,
 };
 use crate::policy::{
-    DiscoveredPackages, EffectivePolicy, FallbackStep, ManagedPackage, RepoConfig, TargetConfig,
+    DiscoveredPackages, EffectivePolicy, FallbackStep, ManagedPackage, TargetConfig,
 };
 use crate::shared::failure::FailureKind;
 use crate::shared::observer::{RunEvent, RunObserverPort};
@@ -55,7 +55,6 @@ pub(crate) struct EvaluationContext<'a> {
     pub(crate) history: &'a dyn HistoryReadPort,
     pub(crate) observer: &'a dyn RunObserverPort,
     pub(crate) worktree: &'a Path,
-    pub(crate) config: &'a RepoConfig,
     pub(crate) target: &'a TargetConfig,
     pub(crate) candidate_flake_lock: &'a FlakeLock,
     pub(crate) worktree_lock: NfuLock,
@@ -247,20 +246,15 @@ fn prepare_candidate_policy(
             )
         })?;
 
-    let policy = resolve_effective_policy(
-        context.nix,
-        context.worktree,
-        context.config,
-        context.target,
-    )
-    .map_err(|e| {
-        EvalDiag::from_nix(
-            &e,
-            "network error reading policy",
-            "local module error reading programs.nfu policy",
-            FailureKind::Failure,
-        )
-    })?;
+    let policy =
+        resolve_effective_policy(context.nix, context.worktree, context.target).map_err(|e| {
+            EvalDiag::from_nix(
+                &e,
+                "network error reading policy",
+                "local module error reading programs.nfu policy",
+                FailureKind::Failure,
+            )
+        })?;
 
     verify_primary_input_locked(context.target, &policy, context.candidate_flake_lock)
         .map_err(|e| EvalDiag::from_error(e, FailureKind::Failure))?;

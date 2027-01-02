@@ -364,6 +364,10 @@ impl GitWorkspacePort for GitCliAdapter {
         fs::symlink_metadata(self.resolve_path(path)).is_ok_and(|metadata| metadata.is_file())
     }
 
+    fn entry_exists(&self, path: &Path) -> bool {
+        fs::symlink_metadata(self.resolve_path(path)).is_ok()
+    }
+
     fn check_file_path(&self, relative_path: &Path) -> Result<(), GitError> {
         fs_atomic::check_file_path(&self.root, relative_path)?;
         Ok(())

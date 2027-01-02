@@ -40,7 +40,8 @@ in
       description = ''
         Whether to enable nfu (Nix Flake Updater) and its declarative update
         policy. When enabled, the options of this module are the whole policy of
-        this configuration: nfu takes no policy setting from nfu.toml.
+        this configuration, and its entry in the `nfu.targets` flake output may
+        set none.
       '';
     };
 

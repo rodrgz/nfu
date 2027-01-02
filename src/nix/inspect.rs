@@ -116,7 +116,7 @@ fn pkgs_root(target: &TargetConfig) -> Result<String, NixFailure> {
     target.pkgs_attr_root().ok_or_else(|| {
         NixFailure::validation(
             "inspect packages",
-            "flake-attr target requires pkgs_attr in nfu.toml",
+            "flake-attr target requires pkgsAttr in its nfu.targets entry",
         )
     })
 }

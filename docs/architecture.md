@@ -18,7 +18,7 @@ following modules from importing `git`, `nix`, or `cli`.
 | --- | --- |
 | [`transaction`](../src/transaction) | Coordinate commands and define workspace and diagnostics interfaces. |
 | [`resolution`](../src/resolution) | Select and verify package sources through the Nix interfaces. |
-| [`policy`](../src/policy) | Take each target's policy from its [Nix module](../modules) or else from `nfu.toml`. |
+| [`policy`](../src/policy) | Parse the [`nfu` output](reference.md#the-nfu-output), and take each target's policy from its [Nix module](../modules) or else from its entry there. |
 | [`lockfile`](../src/lockfile) | Parse, compare, and write both lockfiles. |
 | [`history`](../src/history) | Store and query build receipts. |
 | [`shared`](../src/shared) | Supervise processes, handle signals, lock runs, and write files atomically. |
@@ -30,8 +30,17 @@ Writers acquire a repository-wide lock before removing abandoned worktrees.
 and copy tracked files from disk into a detached worktree. The
 [Git adapter](../src/git/worktree.rs) skips submodules and disables hooks.
 
+The targets come from the `nfu` output of the flake, which `nfu` evaluates
+once per run with `nix eval --json --no-update-lock-file .#.nfu`. `update`
+reads it in the worktree after refreshing the inputs, because that
+evaluation must not have to change `flake.lock`. `build` reads it in the
+worktree after checking the locked inputs. `status` reads it in the
+checkout, and shows the locks and the history if Nix can't evaluate it. A
+failure to read the output never counts as a flake without targets, because
+`update` drops the overrides of targets that are gone.
+
 [`update`](../src/transaction/update.rs) resolves all selected targets against
-one input graph and rechecks `nfu.toml` before publishing the result.
+one input graph and rechecks `flake.nix` before publishing the result.
 [`rollback`](../src/transaction/rollback.rs) obtains its baseline from Git and
 reads no configuration: the `primary` input recorded in `nfu.lock` tells which
 overrides depend on an input.
@@ -70,7 +79,7 @@ editing the file.
    [preview fingerprint](reference.md#preview-an-update) matches, `update`
    can apply it immediately, even with `--locked`.
 2. `last-update.json` caches checks by target. If pins, overrides, source,
-   configuration, Nix settings, and discovery code match, only overrides
+   policy, Nix settings, and discovery code match, only overrides
    and planned local builds need another probe. `--locked` and `--dry-run`
    bypass this cache.
 

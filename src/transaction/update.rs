@@ -26,11 +26,9 @@ use super::{
 /// What a run starts from, the same for every target.
 struct UpdateRun<'a, W> {
     wt: &'a W,
-    config: &'a RepoConfig,
     base_head: &'a str,
     base_locks: &'a CheckoutLocks,
     opts: &'a UpdateOptions,
-    configuration: String,
     source: String,
     nix_settings: String,
 }
@@ -49,6 +47,14 @@ struct Pins {
     old_nfu_lock: NfuLock,
 }
 
+/// What the worktree has before its configuration is read.
+enum Start {
+    /// A saved preview whose pins are in the worktree.
+    Preview(PreparedUpdate),
+    /// Fresh pins that still have to be resolved.
+    Pins(Pins),
+}
+
 /// One target, resolved and checked.
 struct CheckedTarget {
     name: String,
@@ -64,12 +70,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn update(&self, opts: &UpdateOptions) -> Result<RunReport> {
         let repo = self.repo;
         let _run_lock = repo.acquire_run_lock()?;
-        let (config, raw_config) = self.read_config()?;
-        // Without --target, every configured target is resolved.
-        let targets: Vec<&TargetConfig> = match opts.target.as_deref() {
-            Some(name) => vec![config.select_target(Some(name))?],
-            None => config.targets.values().collect(),
-        };
+        self.refuse_nfu_toml()?;
         validate_update_inputs(&opts.inputs)?;
 
         let snapshot = repo.capture_snapshot()?;
@@ -89,15 +90,15 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         } else {
             saved.preview()?
         };
+        // Read before the worktree copies it, to notice a later edit.
+        let flake_nix = self.read_flake_nix()?;
         let wt = self.prepare_working_tree_worktree(base_head, &locks)?;
         self.verbose(format!("worktree: {}", wt.path().display()));
         let run = UpdateRun {
             wt: &wt,
-            config: &config,
             base_head,
             base_locks: &locks,
             opts,
-            configuration: digest(&raw_config),
             source: wt.tracked_tree_fingerprint()?,
             nix_settings: self.nix.settings_fingerprint(wt.path()).map_err(|err| {
                 self.map_nix_failure(
@@ -126,13 +127,36 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         if let Some(note) = &note {
             self.verbose(note);
         }
-        let mut candidate = match reused {
-            Some(mut candidate) => {
+
+        // The pins come first: without a current flake.lock, Nix does not
+        // evaluate the outputs.
+        let start = match reused {
+            Some(candidate) => {
+                self.repo
+                    .write_file(&wt.path().join("flake.lock"), &candidate.flake_lock)?;
+                wt.ensure_tracked_in_worktree("flake.lock")?;
+                Start::Preview(candidate)
+            }
+            None => Start::Pins(self.refresh_pins(&run)?),
+        };
+        let prefix = if opts.locked {
+            "could not read the `nfu` output of flake.nix with existing pins (run nfu update if the input graph changed)"
+        } else {
+            "could not read the `nfu` output of flake.nix"
+        };
+        let config = self.load_config(wt.path(), "update", run.name(), prefix)?;
+        // Without --target, every configured target is resolved.
+        let targets: Vec<&TargetConfig> = match opts.target.as_deref() {
+            Some(name) => vec![config.select_target(Some(name))?],
+            None => config.targets.values().collect(),
+        };
+        let mut candidate = match start {
+            Start::Pins(pins) => self.prepare_candidate(&run, &config, &targets, pins, &saved)?,
+            Start::Preview(mut candidate) => {
                 self.verbose("Reusing the saved preview.");
                 candidate.report.preview_reused = true;
                 candidate
             }
-            None => self.prepare_candidate(&run, &targets, &saved)?,
         };
         candidate.report.notes.extend(note);
         self.clear();
@@ -147,10 +171,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
 
         // The policy that chose these overrides must still be the one on disk.
-        let config_path = repo.root().join("nfu.toml");
-        if repo.read_file(&config_path)?.as_deref() != Some(raw_config.as_str()) {
+        if self.read_flake_nix()? != flake_nix {
             return Err(TransactionError::failure(
-                "nfu.toml changed concurrently; aborting transaction",
+                "flake.nix changed concurrently; aborting transaction",
             ));
         }
         let outcome = write_lock_pair(
@@ -177,6 +200,15 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         Ok(candidate.report)
     }
 
+    /// The bytes of flake.nix in the checkout, when it is a regular file.
+    fn read_flake_nix(&self) -> Result<Option<Vec<u8>>> {
+        let path = self.repo.root().join("flake.nix");
+        if !self.repo.file_exists(&path) {
+            return Ok(None);
+        }
+        Ok(self.repo.read_file_bytes(&path)?)
+    }
+
     fn preview_fingerprint(&self, run: &UpdateRun<'_, G::Worktree>) -> Result<PreviewFingerprint> {
         let mut inputs = run.opts.inputs.clone();
         inputs.sort();
@@ -186,7 +218,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             flake_lock: run.base_locks.flake.as_deref().map(digest),
             override_lock: run.base_locks.nfu.as_deref().map(digest),
             source: run.source.clone(),
-            configuration: run.configuration.clone(),
             target: run.opts.target.clone(),
             inputs,
             locked: run.opts.locked,
@@ -208,31 +239,29 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             flake_lock: digest(&pins.flake_lock),
             override_lock: digest(&serde_json::to_string(overrides)?),
             source_tree: run.source.clone(),
-            configuration: run.configuration.clone(),
             target: target.to_owned(),
             nix_settings: run.nix_settings.clone(),
             nfu_build: self.nix.discovery_fingerprint(),
         })
     }
 
-    /// Refreshes the inputs once, resolves every target against them and
-    /// combines the results into one pair. Any failure leaves nothing behind.
+    /// Resolves every target against the refreshed inputs and combines the
+    /// results into one pair. Any failure leaves nothing behind.
     fn prepare_candidate(
         &self,
         run: &UpdateRun<'_, G::Worktree>,
+        config: &RepoConfig,
         targets: &[&TargetConfig],
+        pins: Pins,
         saved: &SavedRuns<'_, G>,
     ) -> Result<PreparedUpdate> {
-        let root = self.repo.root();
         let old_flake = run
             .base_locks
-            .parse_flake(&root.join("flake.lock"))?
+            .parse_flake(&self.repo.root().join("flake.lock"))?
             .unwrap_or_else(FlakeLock::empty);
-        let old_nfu_lock = run.base_locks.parse_nfu(&root.join(NFU_LOCK_FILE))?;
         for target in targets {
-            old_nfu_lock.validate_paths(&target.name)?;
+            pins.old_nfu_lock.validate_paths(&target.name)?;
         }
-        let pins = self.refresh_pins(run, old_nfu_lock)?;
 
         let unchanged_pins = !run.opts.locked
             && !run.opts.dry_run
@@ -254,14 +283,14 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 }
             })?);
         }
-        self.build_prepared_update(run, &old_flake, pins, checked)
+        self.build_prepared_update(run, config, &old_flake, pins, checked)
     }
 
-    fn refresh_pins(
-        &self,
-        run: &UpdateRun<'_, G::Worktree>,
-        old_nfu_lock: NfuLock,
-    ) -> Result<Pins> {
+    /// Refreshes the inputs of the worktree, once for the run.
+    fn refresh_pins(&self, run: &UpdateRun<'_, G::Worktree>) -> Result<Pins> {
+        let old_nfu_lock = run
+            .base_locks
+            .parse_nfu(&self.repo.root().join(NFU_LOCK_FILE))?;
         if run.opts.locked {
             self.verbose("Using the existing flake pins.");
         } else {
@@ -310,7 +339,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     ) -> Result<CheckedTarget> {
         let old_overrides = pins.old_nfu_lock.effective_overrides(&target.name);
         let candidate = Candidate {
-            config: run.config,
             target,
             flake_lock: &pins.parsed,
             base_head: run.base_head,
@@ -419,7 +447,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
 
         let mut notes = eval.notes.clone();
-        append_empty_packages_warning(&eval, &mut notes);
+        append_empty_packages_warning(&target.name, &eval, &mut notes);
         let transitions = diff_transitions_with_evidence(
             &old_overrides,
             &eval.selected_overrides,
@@ -439,6 +467,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     fn build_prepared_update(
         &self,
         run: &UpdateRun<'_, G::Worktree>,
+        config: &RepoConfig,
         old_flake: &FlakeLock,
         pins: Pins,
         checked: Vec<CheckedTarget>,
@@ -465,8 +494,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let lock = pair.new_nfu_bytes.parse::<NfuLock>()?;
 
         let mut notes = Vec::new();
-        let unchecked: Vec<&str> = run
-            .config
+        let unchecked: Vec<&str> = config
             .targets
             .keys()
             .map(String::as_str)

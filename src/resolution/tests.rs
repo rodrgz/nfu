@@ -8,7 +8,7 @@ use crate::history::{
 use crate::lockfile::{
     FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideReason, OverrideSource,
 };
-use crate::policy::{EffectivePolicy, FallbackOrder, RepoConfig};
+use crate::policy::{EffectivePolicy, FallbackOrder, RepoConfig, TargetConfig};
 use crate::shared::failure::FailureKind;
 use crate::shared::observer::{RunEvent, RunObserverPort};
 
@@ -51,6 +51,10 @@ impl TestNix {
 }
 
 impl FlakeInspectorPort for TestNix {
+    fn flake_nfu_output(&self, _: &Path) -> Result<Option<Value>, NixFailure> {
+        unreachable!("resolution never reads flake.nix")
+    }
+
     fn flake_show_json(&self, _: &Path) -> Result<Value, NixFailure> {
         Ok(Value::Null)
     }
@@ -404,6 +408,10 @@ impl HistoryReadPort for TestHistory {
         Ok(None)
     }
 
+    fn targets(&self) -> Result<std::collections::BTreeSet<String>, HistoryError> {
+        unreachable!("resolution never lists targets")
+    }
+
     fn fingerprint(&self) -> Result<Option<String>, HistoryError> {
         Ok(None)
     }
@@ -492,29 +500,24 @@ impl RunObserverPort for RecordingObserver {
     }
 }
 
-pub(crate) fn config() -> RepoConfig {
-    RepoConfig::parse_toml(
-        r#"
-version = 1
+/// The one target of an `nfu` output with this entry.
+fn target_of(entry: Value) -> TargetConfig {
+    RepoConfig::from_output(serde_json::json!({"targets": {"host": entry}}))
+        .unwrap()
+        .targets
+        .remove("host")
+        .unwrap()
+}
 
-[inputs]
-primary = "nixpkgs"
-secondary = "nixpkgs-stable"
-
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-checks = true
-
-[fallback]
-enable = true
-
-[packages]
-mode = "explicit"
-include = ["firefox"]
-"#,
-    )
-    .unwrap()
+/// A NixOS target with flake checks, whose entry holds its policy.
+pub(crate) fn config() -> TargetConfig {
+    target_of(serde_json::json!({
+        "attr": "nixosConfigurations.host",
+        "checks": true,
+        "inputs": {"primary": "nixpkgs", "secondary": "nixpkgs-stable"},
+        "fallback": {"enable": true},
+        "packages": {"mode": "explicit", "include": ["firefox"]}
+    }))
 }
 
 pub(crate) const FLAKE_LOCK: &str = r#"{
@@ -556,7 +559,7 @@ fn evaluate(
 fn evaluate_with_config(
     nix: &TestNix,
     history: &TestHistory,
-    config: RepoConfig,
+    config: TargetConfig,
     writes: &mut Vec<NfuLock>,
 ) -> Result<CandidateEvalResult, EvalDiag> {
     evaluate_with_releases(nix, &TestReleaseArchive::default(), history, config, writes)
@@ -566,7 +569,7 @@ fn evaluate_with_releases(
     nix: &TestNix,
     releases: &TestReleaseArchive,
     history: &TestHistory,
-    config: RepoConfig,
+    config: TargetConfig,
     writes: &mut Vec<NfuLock>,
 ) -> Result<CandidateEvalResult, EvalDiag> {
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
@@ -577,8 +580,7 @@ fn evaluate_with_releases(
         history,
         observer: &TestObserver,
         worktree: Path::new("/worktree"),
-        config: &config,
-        target: config.select_target(None).unwrap(),
+        target: &config,
         candidate_flake_lock: &candidate_flake_lock,
         worktree_lock: NfuLock::empty(),
         write_lock: &|lock| {
@@ -591,10 +593,9 @@ fn evaluate_with_releases(
 
 #[test]
 fn combined_check_runs_only_with_overrides_and_lists_them_when_the_cause_is_unknown() {
-    let config = config();
-    let target = config.select_target(None).unwrap();
+    let target = config();
     let mut eval = CandidateEvalResult {
-        policy: config.toml_policy(),
+        policy: target.entry_policy(),
         packages: ["p", "q", "r"]
             .map(|attr| named_package(attr, false))
             .to_vec(),
@@ -605,7 +606,7 @@ fn combined_check_runs_only_with_overrides_and_lists_them_when_the_cause_is_unkn
     };
     // TestNix panics on a dry run that it has no answer for.
     let nix = TestNix::default();
-    verify_combined_binaries(&nix, Path::new("/worktree"), target, &eval).unwrap();
+    verify_combined_binaries(&nix, Path::new("/worktree"), &target, &eval).unwrap();
 
     for attr in ["q", "r"] {
         eval.selected_overrides.insert(
@@ -628,7 +629,7 @@ fn combined_check_runs_only_with_overrides_and_lists_them_when_the_cause_is_unkn
             ..Default::default()
         };
         let diag =
-            verify_combined_binaries(&nix, Path::new("/worktree"), target, &eval).unwrap_err();
+            verify_combined_binaries(&nix, Path::new("/worktree"), &target, &eval).unwrap_err();
         assert_eq!(diag.kind, FailureKind::NoAcceptableSource);
         assert!(
             diag.headline.starts_with(
@@ -665,7 +666,7 @@ fn primary_passes_without_overrides() {
 #[test]
 fn missing_primary_input_fails_before_discovery_or_probes() {
     let mut cfg = config();
-    cfg.inputs.primary = "missing-primary".to_string();
+    cfg.entry.inputs.primary = "missing-primary".to_string();
     let nix = TestNix::default();
     let history = TestHistory::default();
     let err = evaluate_with_config(&nix, &history, cfg, &mut Vec::new())
@@ -688,9 +689,9 @@ fn fallback_priority_controls_probe_order() {
         for first_fails in [false, true] {
             let mut cfg = config();
             if prefer_secondary_over_last_known_good {
-                cfg.fallback.order = Some(FallbackOrder::of(vec![Secondary, LastKnownGood]));
+                cfg.entry.fallback.order = Some(FallbackOrder::of(vec![Secondary, LastKnownGood]));
             } else {
-                cfg.fallback.order = None;
+                cfg.entry.fallback.order = None;
             }
             let nix = TestNix::default();
             nix.dry_runs
@@ -734,7 +735,7 @@ fn disabled_fallback_is_skipped() {
 
     for allow_secondary in [false, true] {
         let mut cfg = config();
-        cfg.fallback.order = Some(FallbackOrder::of(if allow_secondary {
+        cfg.entry.fallback.order = Some(FallbackOrder::of(if allow_secondary {
             vec![Secondary]
         } else {
             vec![LastKnownGood]
@@ -812,7 +813,7 @@ fn allow_local_build_applies_only_to_primary_not_fallbacks() {
     // 2. Primary eval_ok = false + allow_local_build = true across Cache, LKG, and Secondary ->
     //    NONE of the fallback steps may allow a local build on cache miss; resolution fails.
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
         Secondary,
@@ -855,7 +856,7 @@ fn primary_evaluation_failure_redacts_cache_urls() {
 
     let raw_url = "https://alice:secret@cache.example.org/nix?token=topsecret";
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![Cache(
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![Cache(
         CacheUrl::parse(raw_url).unwrap(),
     )]));
     let releases = TestReleaseArchive {
@@ -1042,7 +1043,7 @@ fn ordered_build_stops_at_its_position_and_primary_only_rejects_misses() {
     use crate::policy::FallbackStep::*;
     for (order, passed) in [(vec![], false), (vec![Build, LastKnownGood], true)] {
         let mut cfg = config();
-        cfg.fallback.order = Some(FallbackOrder::of(order));
+        cfg.entry.fallback.order = Some(FallbackOrder::of(order));
         let nix = TestNix {
             dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss(), cache_miss()])),
             ..Default::default()
@@ -1061,7 +1062,7 @@ fn ordered_build_stops_at_its_position_and_primary_only_rejects_misses() {
 #[test]
 fn disabled_resolution_goes_directly_to_system_validation() {
     let mut cfg = config();
-    cfg.fallback.enable = false;
+    cfg.entry.fallback.enable = false;
     let nix = TestNix {
         discovery_failure: Some(NixFailureKind::NetworkInconclusive),
         ..Default::default()
@@ -1087,7 +1088,7 @@ fn cache_step_resolves_from_earlier_release_and_records_release_override() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
     ]));
@@ -1126,7 +1127,7 @@ fn cache_step_exhaustion_falls_through_to_last_known_good() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
     ]));
@@ -1164,7 +1165,7 @@ fn cache_step_inconclusive_network_error_aborts_without_fallback() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
     ]));
@@ -1192,7 +1193,7 @@ fn cache_step_reuses_evaluated_pin_across_distinct_cache_steps() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         Cache(CacheUrl::parse("https://cache-a.example").unwrap()),
         Cache(CacheUrl::parse("https://cache-b.example").unwrap()),
     ]));
@@ -1229,12 +1230,11 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
     use crate::policy::FallbackStep::*;
 
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
-    let target = config().select_target(None).unwrap().clone();
 
     // 1. secondary = "absent", order = ["primary", "secondary"] -> fails without probing secondary.
     let mut cfg = config();
-    cfg.inputs.secondary = Some("absent".into());
-    cfg.fallback.order = Some(FallbackOrder::of(vec![Secondary]));
+    cfg.entry.inputs.secondary = Some("absent".into());
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![Secondary]));
     let nix = TestNix {
         dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
         ..Default::default()
@@ -1246,8 +1246,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         history: &TestHistory::default(),
         observer: &TestObserver,
         worktree: Path::new("/worktree"),
-        config: &cfg,
-        target: &target,
+        target: &cfg,
         candidate_flake_lock: &candidate_flake_lock,
         worktree_lock: NfuLock::empty(),
         write_lock: &|lock| {
@@ -1268,7 +1267,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
     );
 
     // 2. secondary = "absent", order = ["primary", "secondary", "last_known_good"] -> skips to LKG.
-    cfg.fallback.order = Some(FallbackOrder::of(vec![Secondary, LastKnownGood]));
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![Secondary, LastKnownGood]));
     let nix = TestNix {
         dry_runs: RefCell::new(VecDeque::from([
             cache_miss(),
@@ -1284,8 +1283,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         history: &history,
         observer: &TestObserver,
         worktree: Path::new("/worktree"),
-        config: &cfg,
-        target: &target,
+        target: &cfg,
         candidate_flake_lock: &candidate_flake_lock,
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
@@ -1308,8 +1306,7 @@ fn missing_secondary_input_skips_step_or_fails_without_promotion() {
         history: &TestHistory::default(),
         observer: &TestObserver,
         worktree: Path::new("/worktree"),
-        config: &cfg,
-        target: &target,
+        target: &cfg,
         candidate_flake_lock: &candidate_flake_lock,
         worktree_lock: NfuLock::empty(),
         write_lock: &|_| Ok(()),
@@ -1336,7 +1333,7 @@ fn secondary_probe_and_combined_verification_require_base_drv_path() {
 
     // 1. check_attr passes dry-run, but base {editor}.drvPath fails evaluation -> secondary rejected.
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![Secondary]));
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![Secondary]));
     let nix = TestNix {
         packages: Some(vec![editor.clone()]),
         dry_runs: RefCell::new(VecDeque::from([cache_miss(), cache_miss()])),
@@ -1418,22 +1415,11 @@ fn secondary_probe_and_combined_verification_require_base_drv_path() {
 
 #[test]
 fn discover_packages_routes_through_effective_policy_without_module_discover() {
-    let base = RepoConfig::parse_toml(
-        r#"
-[inputs]
-primary = "nixpkgs"
-[fallback]
-order = ["primary"]
-[packages]
-mode = "explicit"
-include = ["attrMissingForReview"]
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-"#,
-    )
-    .unwrap();
-    let target = base.select_target(None).unwrap();
+    let target = &target_of(serde_json::json!({
+        "attr": "nixosConfigurations.host",
+        "fallback": {"order": ["primary"]},
+        "packages": {"include": ["attrMissingForReview"]}
+    }));
 
     let nix = TestNix {
         echo_include: true,
@@ -1451,7 +1437,7 @@ attr = "nixosConfigurations.host"
         EffectivePolicy::from_nix_spec(&spec, "host").unwrap()
     };
 
-    // An enabled module replaces TOML `packages.include`, even with an empty list.
+    // The module's policy decides what is included, even with an empty list.
     let pkgs = discover_packages(&nix, Path::new("/wt"), target, &module(&[]))
         .unwrap()
         .packages;
@@ -1499,12 +1485,12 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
     use crate::policy::{CacheUrl, FallbackStep::*};
 
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
         LastKnownGood,
     ]));
-    let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.toml_policy();
+    let target = cfg.clone();
+    let policy = cfg.entry_policy();
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
     let packages = vec![
         named_package("hello", false),
@@ -1557,7 +1543,6 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
                 history,
                 observer: &TestObserver,
                 worktree: Path::new("/worktree"),
-                config: &cfg,
                 target: &target,
                 candidate_flake_lock: &candidate_flake_lock,
                 worktree_lock: NfuLock::empty(),
@@ -1595,7 +1580,6 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
             history: &TestHistory::default(),
             observer: &TestObserver,
             worktree: Path::new("/worktree"),
-            config: &cfg,
             target: &target,
             candidate_flake_lock: &candidate_flake_lock,
             worktree_lock: NfuLock::empty(),
@@ -1763,12 +1747,12 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
     assert_eq!(nix_clear.dry_run_calls.get(), 1);
 
     // 4. Live history updated when LastKnownGood precedes Cache -> picks up LKG.
-    let mut lkg_first_cfg = cfg.clone();
-    lkg_first_cfg.fallback.order = Some(FallbackOrder::of(vec![
+    let mut lkg_first_cfg = cfg;
+    lkg_first_cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         LastKnownGood,
         Cache(CacheUrl::parse("https://cache.nixos.org").unwrap()),
     ]));
-    let lkg_policy = lkg_first_cfg.toml_policy();
+    let lkg_policy = lkg_first_cfg.entry_policy();
     let nix_lkg = TestNix {
         dry_runs: RefCell::new(VecDeque::from([cache_miss(), Ok(DryRunPlan::default())])),
         revisions: RefCell::new(VecDeque::from(["known-good".into(), "known-good".into()])),
@@ -1782,7 +1766,6 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
             history: &history,
             observer: &TestObserver,
             worktree: Path::new("/worktree"),
-            config: &lkg_first_cfg,
             target: &target,
             candidate_flake_lock: &candidate_flake_lock,
             worktree_lock: NfuLock::empty(),
@@ -1806,11 +1789,11 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
 #[test]
 fn missing_or_mismatched_provenance_markers_fail_update_and_build() {
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         crate::policy::FallbackStep::Secondary,
     ]));
-    let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.toml_policy();
+    let target = cfg.clone();
+    let policy = cfg.entry_policy();
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
 
     // 1. Input override with mismatched passthru.nfuInput is rejected in update.
@@ -1880,7 +1863,7 @@ fn missing_or_mismatched_provenance_markers_fail_update_and_build() {
 #[test]
 fn update_probes_both_base_attr_and_check_attr_matching_build() {
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         crate::policy::FallbackStep::Secondary,
     ]));
     let editor = ManagedPackage {
@@ -1923,8 +1906,8 @@ fn update_probes_both_base_attr_and_check_attr_matching_build() {
 #[test]
 fn realize_locked_binary_fetches_substitutes_before_realizing_trivial_drvs() {
     let cfg = config();
-    let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.toml_policy();
+    let target = cfg.clone();
+    let policy = cfg.entry_policy();
     let flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let roots = tempfile::tempdir().unwrap();
 
@@ -1994,8 +1977,8 @@ fn realize_locked_binary_fetches_substitutes_before_realizing_trivial_drvs() {
 #[test]
 fn locked_validation_tells_a_missing_binary_from_a_dry_run_that_decided_nothing() {
     let cfg = config();
-    let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.toml_policy();
+    let target = cfg.clone();
+    let policy = cfg.entry_policy();
     let flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let roots = tempfile::tempdir().unwrap();
     for (dry_run, expected) in [
@@ -2035,17 +2018,17 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
     use crate::policy::{FallbackStep::*, PackageMode, TargetType};
 
     let mut cfg = config();
-    cfg.packages.mode = PackageMode::Auto;
-    cfg.packages.exclude = vec!["excludedPkg".to_string()];
-    cfg.fallback.order = Some(FallbackOrder::of(vec![Secondary]));
+    cfg.entry.packages.mode = PackageMode::Auto;
+    cfg.entry.packages.exclude = vec!["excludedPkg".to_string()];
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![Secondary]));
     let target = TargetConfig {
         name: "home".to_string(),
         target_type: TargetType::HomeManager,
         attr: "homeConfigurations.user".to_string(),
         pkgs_attr: None,
         checks: false,
+        entry: cfg.entry,
     };
-    cfg.targets.insert(target.name.clone(), target.clone());
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK_WITH_SECONDARY.parse().unwrap();
 
     let healthy = |incomplete: bool| {
@@ -2086,7 +2069,6 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
             history: &TestHistory::default(),
             observer: &TestObserver,
             worktree: Path::new("/worktree"),
-            config: &cfg,
             target: &target,
             candidate_flake_lock: &candidate_flake_lock,
             worktree_lock: NfuLock::empty(),
@@ -2154,7 +2136,6 @@ fn incomplete_auto_discovery_consults_baseline_and_respects_exclude() {
         history: &TestHistory::default(),
         observer: &TestObserver,
         worktree: Path::new("/worktree"),
-        config: &cfg,
         target: &target,
         candidate_flake_lock: &candidate_flake_lock,
         worktree_lock: NfuLock::empty(),
@@ -2176,10 +2157,10 @@ fn cache_step_explains_skipped_remote_query_and_redacts_urls() {
 
     for (eval_ok, allow_local_build) in [(true, false), (false, true)] {
         let mut cfg = config();
-        cfg.fallback.order = Some(FallbackOrder::of(vec![Cache(
+        cfg.entry.fallback.order = Some(FallbackOrder::of(vec![Cache(
             CacheUrl::parse(raw_url).unwrap(),
         )]));
-        let target = cfg.select_target(None).unwrap().clone();
+        let target = cfg;
         let releases = TestReleaseArchive {
             limit: Some(1),
             entries: vec![Ok(locked_rev("release-1"))],
@@ -2223,7 +2204,6 @@ fn cache_step_explains_skipped_remote_query_and_redacts_urls() {
             history: &TestHistory::default(),
             observer: &observer,
             worktree: Path::new("/worktree"),
-            config: &cfg,
             target: &target,
             candidate_flake_lock: &candidate_flake_lock,
             worktree_lock: NfuLock::empty(),
@@ -2275,11 +2255,11 @@ fn cache_step_handles_complete_missing_and_inconclusive_remote_cache_outcomes() 
     let raw_url = "https://alice:secret@cache.example.org/nix?token=topsecret#frag";
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         Cache(CacheUrl::parse(raw_url).unwrap()),
         LastKnownGood,
     ]));
-    let target = cfg.select_target(None).unwrap().clone();
+    let target = cfg.clone();
 
     // 1. Local plan needs no build + complete closure -> selects release-1.
     let releases_ok = TestReleaseArchive {
@@ -2342,7 +2322,6 @@ fn cache_step_handles_complete_missing_and_inconclusive_remote_cache_outcomes() 
         history: &history_miss,
         observer: &observer,
         worktree: Path::new("/worktree"),
-        config: &cfg,
         target: &target,
         candidate_flake_lock: &candidate_flake_lock,
         worktree_lock: NfuLock::empty(),
@@ -2400,12 +2379,12 @@ fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_
 
     let raw_url = "https://alice:secret@cache.example.org/nix?token=topsecret#frag";
     let mut cfg = config();
-    cfg.fallback.order = Some(FallbackOrder::of(vec![
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![
         Cache(CacheUrl::parse(raw_url).unwrap()),
         LastKnownGood,
     ]));
-    let target = cfg.select_target(None).unwrap().clone();
-    let policy = cfg.toml_policy();
+    let target = cfg.clone();
+    let policy = cfg.entry_policy();
     let candidate_flake_lock: FlakeLock = FLAKE_LOCK.parse().unwrap();
     let packages = vec![package(false)];
     let cached = BTreeMap::from([(
@@ -2449,7 +2428,6 @@ fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_
             history: &TestHistory::default(),
             observer: &observer,
             worktree: Path::new("/worktree"),
-            config: &cfg,
             target: &target,
             candidate_flake_lock: &candidate_flake_lock,
             worktree_lock: NfuLock::empty(),
@@ -2516,7 +2494,6 @@ fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_
                 history: &history,
                 observer: &TestObserver,
                 worktree: Path::new("/worktree"),
-                config: &cfg,
                 target: &target,
                 candidate_flake_lock: &candidate_flake_lock,
                 worktree_lock: NfuLock::empty(),
@@ -2560,17 +2537,17 @@ fn incomplete_discovery_drops_the_override_of_an_excluded_package() {
     use crate::policy::{FallbackStep::*, PackageMode, TargetType};
 
     let mut cfg = config();
-    cfg.packages.mode = PackageMode::Auto;
-    cfg.packages.exclude = vec!["excludedPkg".to_string()];
-    cfg.fallback.order = Some(FallbackOrder::of(vec![Secondary]));
+    cfg.entry.packages.mode = PackageMode::Auto;
+    cfg.entry.packages.exclude = vec!["excludedPkg".to_string()];
+    cfg.entry.fallback.order = Some(FallbackOrder::of(vec![Secondary]));
     let target = TargetConfig {
         name: "home".to_string(),
         target_type: TargetType::HomeManager,
         attr: "homeConfigurations.user".to_string(),
         pkgs_attr: None,
         checks: false,
+        entry: cfg.entry,
     };
-    cfg.targets.insert(target.name.clone(), target.clone());
     let mut lock = NfuLock::empty();
     lock.set_overrides_for_target(
         "home",
@@ -2604,7 +2581,6 @@ fn incomplete_discovery_drops_the_override_of_an_excluded_package() {
         history: &TestHistory::default(),
         observer: &TestObserver,
         worktree: Path::new("/worktree"),
-        config: &cfg,
         target: &target,
         candidate_flake_lock: &FLAKE_LOCK_WITH_SECONDARY.parse().unwrap(),
         worktree_lock: lock,

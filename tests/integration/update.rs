@@ -4,24 +4,24 @@ use std::process::Command;
 
 use super::harness::{
     SYSTEM_INSTALLABLE, TestHarness, archive_fixture, failure, history_path, history_records,
-    json_failure, json_success, make_flake_lock, module_spec, nix_calls, removal_reason,
-    rewrite_config, run_failure, stable_override_bytes, success, verify_concurrent_base_changes,
-    write_stable_override,
+    json_failure, json_success, leave_policy_to_the_module, make_flake_lock, module_spec,
+    nix_calls, read_output, removal_reason, rewrite_output, run_failure, set_in_entry,
+    stable_override_bytes, success, verify_concurrent_base_changes, write_stable_override,
 };
 
 #[test]
 fn custom_inputs_can_swap_roles_without_reusing_the_previous_primary_history() {
     let h = TestHarness::new("custom-inputs");
-    let path = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&path)
-        .unwrap()
-        .replace("primary = \"nixpkgs\"", "primary = \"rolling\"")
-        .replace("secondary = \"nixpkgs-stable\"", "secondary = \"release\"")
-        .replace(
-            "[fallback]\nenable = true",
-            "[fallback]\nenable = true\norder = [\"primary\", \"secondary\", \"last_known_good\"]",
-        );
-    fs::write(&path, &config).unwrap();
+    set_in_entry(
+        &h,
+        "inputs",
+        serde_json::json!({"primary": "rolling", "secondary": "release"}),
+    );
+    set_in_entry(
+        &h,
+        "fallback/order",
+        serde_json::json!(["primary", "secondary", "last_known_good"]),
+    );
     h.git(&["commit", "-am", "test: configure custom inputs"]);
     for rev in ["A", "B", "C"] {
         let mut lock: serde_json::Value =
@@ -40,17 +40,16 @@ fn custom_inputs_can_swap_roles_without_reusing_the_previous_primary_history() {
             h.set_state(&format!("rule-{rev}:primary"), "cache-miss");
         }
         if rev == "C" {
-            fs::write(
-                &path,
-                config
-                    .replace(r#"primary = "rolling""#, r#"primary = "release""#)
-                    .replace(r#"secondary = "release""#, r#"secondary = "rolling""#)
-                    .replace(
-                        r#"order = ["primary", "secondary", "last_known_good"]"#,
-                        r#"order = ["primary", "last_known_good", "secondary"]"#,
-                    ),
-            )
-            .unwrap();
+            set_in_entry(
+                &h,
+                "inputs",
+                serde_json::json!({"primary": "release", "secondary": "rolling"}),
+            );
+            set_in_entry(
+                &h,
+                "fallback/order",
+                serde_json::json!(["primary", "last_known_good", "secondary"]),
+            );
             h.git(&["commit", "-am", "test: swap inputs"]);
         }
         let out = h.run_nfu(&["update"]);
@@ -187,17 +186,12 @@ fn update_mirrors_uncommitted_tracked_edits_and_newly_staged_files() {
     let head_after_base = h.git(&["rev-parse", "HEAD"]).trim().to_string();
     assert_ne!(head_before, head_after_base);
 
-    // 1. Modify tracked nfu.toml (switch to auto) and packages.txt (add fclones) WITHOUT committing.
-    let toml_path = h.repo_dir.join("nfu.toml");
-    let toml = fs::read_to_string(&toml_path).unwrap();
-    fs::write(
-        &toml_path,
-        toml.replace(
-            "mode = \"explicit\"\ninclude = [\"qutebrowser\"]",
-            "mode = \"auto\"\nexclude = []",
-        ),
-    )
-    .unwrap();
+    // 1. Modify tracked flake.nix (switch to auto) and packages.txt (add fclones) WITHOUT committing.
+    set_in_entry(
+        &h,
+        "packages",
+        serde_json::json!({"mode": "auto", "exclude": []}),
+    );
     fs::write(h.repo_dir.join("packages.txt"), "qutebrowser\nfclones\n").unwrap();
 
     // 2. Stage a brand-new file (`git add staged-module.nix`) — index is dirty!
@@ -315,15 +309,12 @@ fn recovered_downloads_do_not_stop_update_or_build() {
 #[test]
 fn update_reports_pending_build_validation() {
     let h = TestHarness::new("plan-local-build-stable");
-    let config_path = h.repo_dir.join("nfu.toml");
-    let mut config = fs::read_to_string(&config_path).unwrap();
-    config = config.replace("qutebrowser", "firefox");
-    config.push_str("\n[packages.policy.firefox]\nallow_local_build = true\n");
-    fs::write(&config_path, config).unwrap();
-    h.git(&["add", "nfu.toml"]);
+    set_in_entry(&h, "packages/include", serde_json::json!(["firefox"]));
+    set_in_entry(&h, "packages/policy/firefox/allowLocalBuild", true.into());
+    h.git(&["add", "flake.nix"]);
     h.git(&["commit", "-m", "chore: allow local build for firefox"]);
 
-    // 1. Primary cache miss with allow_local_build = true plans local build on primary with notice.
+    // 1. Primary cache miss with allowLocalBuild = true plans local build on primary with notice.
     h.set_next_flake_lock("rev-LB", "sha256-hash-LB=", "other-LB");
     h.set_state("rule-rev-LB:primary", "cache-miss");
 
@@ -366,7 +357,7 @@ fn update_reports_pending_build_validation() {
     let why = removal_reason(&recovered, "firefox");
     assert!(why.to_lowercase().contains("probe"), "{why}");
 
-    // 2. Secondary cache miss rejects local build even when allow_local_build = true.
+    // 2. Secondary cache miss rejects local build even when allowLocalBuild = true.
     h.set_state("rule-rev-LB:primary", "eval-fail");
     h.set_state("rule-rev-LB:stable", "cache-miss");
     let out_sec = h.run_nfu(&["update", "--dry-run", "--json"]);
@@ -378,12 +369,11 @@ fn update_reports_pending_build_validation() {
 #[test]
 fn update_refuses_an_override_that_rebuilds_a_dependent_package() {
     let h = TestHarness::new("override-rebuilds-dependent");
-    rewrite_config(&h, |config| {
-        config.replace(
-            "include = [\"qutebrowser\"]",
-            "include = [\"hello\", \"qutebrowser\"]",
-        )
-    });
+    set_in_entry(
+        &h,
+        "packages/include",
+        serde_json::json!(["hello", "qutebrowser"]),
+    );
     h.git(&["commit", "-am", "test: manage a dependent package"]);
     h.set_next_flake_lock("rev-A", "sha256-A=", "other-A");
     h.set_state("rule-rev-A:primary", "cache-miss");
@@ -409,7 +399,7 @@ esac
         );
         assert!(
             stderr.contains(
-                "set allow_local_build for 'hello', or stop managing 'hello' or 'qutebrowser'"
+                "set allowLocalBuild for 'hello', or stop managing 'hello' or 'qutebrowser'"
             ),
             "{stderr}"
         );
@@ -417,12 +407,11 @@ esac
     }
 
     // A later `build` step lets `build` compile the primary package.
-    rewrite_config(&h, |config| {
-        config.replace(
-            "[fallback]\nenable = true",
-            "[fallback]\nenable = true\norder = [\"primary\", \"secondary\", \"build\"]",
-        )
-    });
+    set_in_entry(
+        &h,
+        "fallback/order",
+        serde_json::json!(["primary", "secondary", "build"]),
+    );
     h.git(&["commit", "-am", "test: allow builds"]);
     let report = json_success(h.run_nfu(&["update", "--json"]));
     assert_eq!(
@@ -471,11 +460,7 @@ fn successful_update_clears_stale_failure_diagnostic_and_rollback_recovers_delet
 #[test]
 fn update_locked_rejects_missing_secondary_input_without_mutating_locks() {
     let h = TestHarness::new("missing-secondary");
-    let config_path = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&config_path)
-        .unwrap()
-        .replace("secondary = \"nixpkgs-stable\"", "secondary = \"absent\"");
-    fs::write(&config_path, config).unwrap();
+    set_in_entry(&h, "inputs/secondary", "absent".into());
     h.set_state("rule-rev-init:primary", "cache-miss");
 
     let pre_flake = fs::read(h.repo_dir.join("flake.lock")).unwrap();
@@ -495,15 +480,8 @@ fn update_locked_rejects_missing_secondary_input_without_mutating_locks() {
 #[test]
 fn update_locked_validates_secondary_base_drv_path_even_with_separate_check_attr() {
     let h = TestHarness::new("secondary-drvpath");
-    let config_path = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&config_path)
-        .unwrap()
-        .replace("include = [\"qutebrowser\"]", "include = [\"editor\"]");
-    fs::write(
-        &config_path,
-        format!("{config}\n[packages.policy.editor]\ncheck_attr = \"check\"\n"),
-    )
-    .unwrap();
+    set_in_entry(&h, "packages/include", serde_json::json!(["editor"]));
+    set_in_entry(&h, "packages/policy/editor/checkAttr", "check".into());
     h.set_state("rule-check-primary", "cache-miss");
     h.set_state("fail-secondary-editor-drv", "1");
 
@@ -599,10 +577,7 @@ fn an_input_that_keeps_nix_from_writing_the_lock_fails_the_update() {
 #[test]
 fn a_package_without_identity_is_explained_by_the_target() {
     let h = TestHarness::new("unidentified-package");
-    rewrite_config(&h, |cfg| {
-        cfg.replace("mode = \"explicit\"", "mode = \"auto\"")
-            .replace("include = [\"qutebrowser\"]", "include = []")
-    });
+    set_in_entry(&h, "packages", serde_json::json!({"mode": "auto"}));
     h.set_state(
         "partial-discovery",
         r#"[{"attr":null,"checkAttr":null,"stage":"home.packages"}]"#,
@@ -655,14 +630,12 @@ fn a_package_without_identity_is_explained_by_the_target() {
 #[test]
 fn update_requires_package_coverage_before_promoting_or_saving_preview() {
     let h = TestHarness::new("update-discovery-coverage");
-    rewrite_config(&h, |cfg| {
-        cfg.replace("mode = \"explicit\"", "mode = \"auto\"")
-            .replace("include = [\"qutebrowser\"]", "include = []")
-            .replace(
-                "enable = true",
-                "enable = true\norder = [\"primary\", \"secondary\"]",
-            )
-    });
+    set_in_entry(&h, "packages", serde_json::json!({"mode": "auto"}));
+    set_in_entry(
+        &h,
+        "fallback/order",
+        serde_json::json!(["primary", "secondary"]),
+    );
     write_stable_override(&h, "qutebrowser");
     json_success(h.run_nfu(&["build", "--json"]));
     let before = (
@@ -741,9 +714,7 @@ fn update_requires_package_coverage_before_promoting_or_saving_preview() {
 
     // Changing the policy excludes the pending package from automatic discovery.
     h.clear_state("partial-discovery");
-    rewrite_config(&h, |cfg| {
-        cfg.replace("include = []", "include = []\nexclude = [\"qutebrowser\"]")
-    });
+    set_in_entry(&h, "packages/exclude", serde_json::json!(["qutebrowser"]));
     let excluded = json_success(h.run_nfu(&["update", "--locked", "--json"]));
     assert_eq!(
         removal_reason(&excluded, "qutebrowser"),
@@ -755,17 +726,13 @@ fn update_requires_package_coverage_before_promoting_or_saving_preview() {
 #[test]
 fn update_locked_reports_accurate_removed_override_reasons() {
     let h = TestHarness::new("removed-override-reasons");
-    let cfg_path = h.repo_dir.join("nfu.toml");
-    let orig_cfg = fs::read_to_string(&cfg_path).unwrap();
+    let original = read_output(&h);
+    let restore = || rewrite_output(&h, |output| output.clone_from(&original));
     let seeded_lock = stable_override_bytes("qutebrowser");
 
     // 1. fallback.enable = false -> "override removed (fallback disabled)"
     fs::write(h.repo_dir.join("nfu.lock"), &seeded_lock).unwrap();
-    fs::write(
-        &cfg_path,
-        orig_cfg.replace("[fallback]\nenable = true", "[fallback]\nenable = false"),
-    )
-    .unwrap();
+    set_in_entry(&h, "fallback/enable", false.into());
     let out_disabled = h.run_nfu(&["update", "--locked", "--json"]);
     assert!(
         out_disabled.status.success(),
@@ -788,11 +755,8 @@ fn update_locked_reports_accurate_removed_override_reasons() {
 
     // 2. Removed from packages.include -> "override removed (not in managed package list)"
     fs::write(h.repo_dir.join("nfu.lock"), &seeded_lock).unwrap();
-    fs::write(
-        &cfg_path,
-        orig_cfg.replace("include = [\"qutebrowser\"]", "include = []"),
-    )
-    .unwrap();
+    restore();
+    set_in_entry(&h, "packages/include", serde_json::json!([]));
     let out_unmanaged = h.run_nfu(&["update", "--locked", "--json"]);
     assert!(
         out_unmanaged.status.success(),
@@ -815,7 +779,7 @@ fn update_locked_reports_accurate_removed_override_reasons() {
 
     // 3. Managed package passes the primary cache probe.
     fs::write(h.repo_dir.join("nfu.lock"), &seeded_lock).unwrap();
-    fs::write(&cfg_path, &orig_cfg).unwrap();
+    restore();
     let out_recovered = h.run_nfu(&["update", "--locked", "--json"]);
     assert!(
         out_recovered.status.success(),
@@ -850,9 +814,7 @@ fn update_prepares_selected_input_without_realizing() {
         serde_json::to_string_pretty(&lock).unwrap(),
     )
     .unwrap();
-    rewrite_config(&h, |cfg| {
-        cfg.replace("primary = \"nixpkgs\"", "primary = \"dep\"")
-    });
+    set_in_entry(&h, "inputs/primary", "dep".into());
     h.git(&["commit", "-am", "test: set input aliases"]);
     h.set_state("partial-update", "1");
     h.set_state("check-update-inputs", "1");
@@ -916,11 +878,9 @@ fn update_prepares_stable_override_and_keeps_other_targets() {
         serde_json::to_string_pretty(&existing).unwrap(),
     )
     .unwrap();
-    rewrite_config(&h, |cfg| {
-        cfg.replace("qutebrowser", "firefox")
-            + "\n[targets.laptop]\ntype = \"nixos\"\nattr = \"nixosConfigurations.laptop\"\n"
-    });
-    h.git(&["add", "nfu.toml", "nfu.lock"]);
+    set_in_entry(&h, "packages/include", serde_json::json!(["firefox"]));
+    add_target(&h, "laptop");
+    h.git(&["add", "flake.nix", "nfu.lock"]);
     h.set_next_flake_lock("rev-firefox", "sha256-firefox=", "other-init");
     h.set_state("rule-rev-firefox:primary", "cache-miss");
 
@@ -960,6 +920,7 @@ fn update_rewrites_a_lock_in_which_only_the_primary_is_out_of_date() {
 #[test]
 fn update_records_the_primary_that_a_module_sets() {
     let h = TestHarness::new("module-primary");
+    leave_policy_to_the_module(&h);
     let mut spec = module_spec();
     spec["inputs"] = serde_json::json!({"primary": "other", "secondary": "nixpkgs-stable"});
     spec["packages"]["include"] = serde_json::json!(["qutebrowser"]);
@@ -974,7 +935,7 @@ fn update_records_the_primary_that_a_module_sets() {
         "nixpkgs-stable"
     );
 
-    // nfu.toml still names nixpkgs, and no override uses `other`.
+    // The default of an entry is nixpkgs, and no override uses `other`.
     success(h.run_nfu(&["rollback", "--input", "other"]));
     assert!(h.read_flake_lock().contains("\"rev\": \"other-init\""));
     assert!(!h.read_nfu_lock().contains("qutebrowser"));
@@ -983,9 +944,7 @@ fn update_records_the_primary_that_a_module_sets() {
 #[test]
 fn an_enabled_module_is_the_only_policy_source() {
     let h = TestHarness::new("module-only");
-    rewrite_config(&h, |cfg| {
-        cfg.replace("[fallback]\nenable = true", "[fallback]\nenable = false")
-    });
+    leave_policy_to_the_module(&h);
     let mut spec = module_spec();
     spec["inputs"]["secondary"] = "nixpkgs-stable".into();
     spec["fallback"]["order"] = serde_json::json!(["primary", "secondary"]);
@@ -994,7 +953,6 @@ fn an_enabled_module_is_the_only_policy_source() {
     h.set_next_flake_lock("rev-module", "sha256-module=", "other-module");
     h.set_state("rule-rev-module:primary", "cache-miss");
 
-    // The opt-out of nfu.toml does not reach the module.
     let out = h.run_nfu(&["update", "-v"]);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     success(out);
@@ -1008,18 +966,43 @@ fn an_enabled_module_is_the_only_policy_source() {
 }
 
 #[test]
-fn a_disabled_module_leaves_the_policy_to_nfu_toml() {
+fn an_entry_with_policy_is_refused_next_to_an_enabled_module() {
+    let h = TestHarness::new("two-policy-sources");
+    h.answer_nix_calls_with("_internal.spec", &module_spec().to_string());
+    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+    for command in ["update", "build"] {
+        let stderr = failure(h.run_nfu(&[command]), 1);
+        for part in [
+            "programs.nfu",
+            "nfu.targets.host",
+            "sets inputs, fallback, packages",
+        ] {
+            assert!(stderr.contains(part), "{command}: {stderr}");
+        }
+    }
+    assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks);
+
+    // A single policy key is enough.
+    leave_policy_to_the_module(&h);
+    set_in_entry(&h, "buildCommand", "nom".into());
+    let stderr = failure(h.run_nfu(&["update"]), 1);
+    assert!(stderr.contains("sets buildCommand"), "{stderr}");
+}
+
+#[test]
+fn a_disabled_module_leaves_the_policy_to_the_entry() {
     let h = TestHarness::new("module-disabled");
     h.answer_nix_calls_with("_internal.spec", "null");
     let out = h.run_nfu(&["update", "-v"]);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     success(out);
-    assert!(stderr.contains("policy from nfu.toml"), "{stderr}");
+    assert!(stderr.contains("policy from nfu.targets"), "{stderr}");
 }
 
 #[test]
 fn an_empty_include_list_of_the_module_is_reported_as_such() {
     let h = TestHarness::new("module-empty");
+    leave_policy_to_the_module(&h);
     h.answer_nix_calls_with("_internal.spec", &module_spec().to_string());
     let stdout = success(h.run_nfu(&["update"]));
     assert!(stdout.contains("programs.nfu.packages.include"), "{stdout}");
@@ -1037,6 +1020,7 @@ fn a_module_spec_that_cannot_be_used_stops_the_run() {
         (other_version, "nix flake update nfu"),
     ] {
         let h = TestHarness::new("module-unusable");
+        leave_policy_to_the_module(&h);
         h.answer_nix_calls_with("_internal.spec", &spec.to_string());
         let locks = (h.read_flake_lock(), h.read_nfu_lock());
         for command in ["update", "build"] {
@@ -1108,17 +1092,16 @@ fn update_locked_validates_arguments_and_base() {
 #[test]
 fn update_explains_missing_secondary_and_continues() {
     for (setting, expected) in [
-        ("", "not configured"),
-        ("secondary = \"missing-stable\"\n", "missing-stable"),
+        (serde_json::Value::Null, "not configured"),
+        ("missing-stable".into(), "missing-stable"),
     ] {
         let h = TestHarness::new("secondary-not-available");
-        rewrite_config(&h, |cfg| {
-            cfg.replace("secondary = \"nixpkgs-stable\"\n", setting)
-                .replace(
-                    "enable = true",
-                    "enable = true\norder = [\"primary\", \"secondary\", \"build\"]",
-                )
-        });
+        set_in_entry(&h, "inputs/secondary", setting);
+        set_in_entry(
+            &h,
+            "fallback/order",
+            serde_json::json!(["primary", "secondary", "build"]),
+        );
         h.set_state("rule-rev-init:primary", "cache-miss");
         let out = h.run_nfu(&["update", "--locked", "-v"]);
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -1135,7 +1118,7 @@ fn update_explains_missing_secondary_and_continues() {
 #[test]
 fn update_explains_secondary_cache_miss() {
     let h = TestHarness::new("secondary-cache-miss");
-    rewrite_config(&h, |cfg| cfg.replace("qutebrowser", "firefox"));
+    set_in_entry(&h, "packages/include", serde_json::json!(["firefox"]));
     h.set_next_flake_lock("rev-secondary", "sha256-secondary=", "other-secondary");
     h.set_state("rule-rev-secondary:primary", "cache-miss");
     h.set_state("rule-rev-secondary:stable", "cache-miss");
@@ -1235,10 +1218,18 @@ fn update_after_build_does_not_invalidate_nfu_lock_with_history_counts() {
     assert_eq!(status_after["lockPairStatus"], "validated");
 }
 
-fn add_second_target(h: &TestHarness) {
-    rewrite_config(h, |cfg| {
-        cfg + "\n[targets.other]\ntype = \"nixos\"\nattr = \"nixosConfigurations.other\"\n"
+/// A second NixOS target, with the policy of `host`.
+fn add_target(h: &TestHarness, name: &str) {
+    rewrite_output(h, |output| {
+        let mut entry = output["targets"]["host"].clone();
+        entry["attr"] = format!("nixosConfigurations.{name}").into();
+        entry["checks"] = false.into();
+        output["targets"][name] = entry;
     });
+}
+
+fn add_second_target(h: &TestHarness) {
+    add_target(h, "other");
     h.git(&["commit", "-am", "test: two targets"]);
 }
 
@@ -1260,7 +1251,7 @@ fn lock_targets(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// An override of a target that `nfu.toml` no longer has, and one of `other`.
+/// An override of a target that `nfu.targets` no longer has, and one of `other`.
 fn seed_two_entries(h: &TestHarness) {
     let entry: serde_json::Value =
         serde_json::from_str(&stable_override_bytes("qutebrowser")).unwrap();

@@ -208,7 +208,42 @@ fn eval_json(cwd: &Path, installable: &str, apply: Option<&str>) -> Result<Value
     nix_json(cwd, &args, NetworkCheckMode::AlsoWarnOnSuccess)
 }
 
+fn nfu_output(cwd: &Path) -> Result<Option<Value>, NixFailure> {
+    // Without the leading dot, Nix would find a package named `nfu` first.
+    let error = match eval_json(cwd, ".#.nfu", None) {
+        Ok(output) => return Ok(Some(output)),
+        Err(error) => error,
+    };
+    if error.aborts_resolution() || !contains_ascii_ci(&error.stderr, "does not provide attribute")
+    {
+        return Err(error);
+    }
+    // Nix says the same when the outputs function itself fails, and then this
+    // fails too, with the reason.
+    match eval_json(cwd, ".#.", Some("outputs: outputs ? nfu"))? {
+        Value::Bool(false) => Ok(None),
+        _ => Err(error),
+    }
+}
+
+/// A Nix error can quote a value of the output, such as a cache URL.
+fn without_url_credentials(mut failure: NixFailure) -> NixFailure {
+    let redactor = CacheUrl::nixos_org();
+    for text in [
+        &mut failure.stdout,
+        &mut failure.stderr,
+        &mut failure.summary,
+    ] {
+        *text = redactor.redact_in(text);
+    }
+    failure
+}
+
 impl FlakeInspectorPort for NixCliAdapter {
+    fn flake_nfu_output(&self, cwd: &Path) -> Result<Option<Value>, NixFailure> {
+        nfu_output(cwd).map_err(without_url_credentials)
+    }
+
     fn flake_show_json(&self, cwd: &Path) -> Result<Value, NixFailure> {
         let args = ["flake", "show", "--json", "--no-update-lock-file", "."];
         nix_json(cwd, &args, NetworkCheckMode::AlsoWarnOnSuccess)

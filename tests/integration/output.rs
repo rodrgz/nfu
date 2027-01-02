@@ -10,8 +10,12 @@ use std::time::{Duration, Instant};
 
 use super::harness::{
     FIXTURE_OUT_PATH, SYSTEM_INSTALLABLE, TestHarness, history_records, json_success, nix_calls,
-    rewrite_config, stable_override_bytes, success, target_realizations,
+    set_in_entry, stable_override_bytes, success, target_realizations,
 };
+
+fn set_build_command(h: &TestHarness, builder: &Path) {
+    set_in_entry(h, "buildCommand", serde_json::json!([builder, "{target}"]));
+}
 
 #[test]
 fn verbose_build_in_pipe_preserves_network_diagnostic_and_aborts_fallback() {
@@ -19,10 +23,11 @@ fn verbose_build_in_pipe_preserves_network_diagnostic_and_aborts_fallback() {
     h.set_next_flake_lock("rev-N", "sha256-hash-N=", "other-N");
     h.set_state("rule-rev-N:primary", "cache-miss");
     h.set_state("build-rev-N:primary", "network");
-    let config_path = h.repo_dir.join("nfu.toml");
-    let mut config = fs::read_to_string(&config_path).unwrap();
-    config.push_str("\n[packages.policy.qutebrowser]\nallow_local_build = true\n");
-    fs::write(config_path, config).unwrap();
+    set_in_entry(
+        &h,
+        "packages/policy/qutebrowser/allowLocalBuild",
+        true.into(),
+    );
 
     success(h.run_nfu(&["update"]));
     let before = h.read_flake_lock();
@@ -350,12 +355,7 @@ exec nix build "$@"
     )
     .unwrap();
     fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
-    rewrite_config(h, |config| {
-        format!(
-            "build_command = [\"{}\", \"{{target}}\"]\n{config}",
-            builder.display()
-        )
-    });
+    set_build_command(h, &builder);
 }
 
 fn drain_builder_state(h: &TestHarness) -> (u32, u32, PathBuf) {
@@ -504,16 +504,7 @@ fn verbose_build_classifies_warnings_and_errors_identically_on_pipe_and_pty() {
         fs::write(&builder, format!("#!/bin/sh\n{script}")).unwrap();
         fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let toml_path = h.repo_dir.join("nfu.toml");
-        let toml = fs::read_to_string(&toml_path).unwrap();
-        fs::write(
-            &toml_path,
-            format!(
-                "build_command = [\"{}\", \"{{target}}\"]\n{toml}",
-                builder.display()
-            ),
-        )
-        .unwrap();
+        set_build_command(&h, &builder);
         let locked_override = format!("{}\n", stable_override_bytes("qutebrowser"));
         fs::write(h.repo_dir.join("nfu.lock"), &locked_override).unwrap();
         h.git(&[
@@ -572,16 +563,7 @@ fn verbose_tee_drains_large_interleaved_build_output() {
     )
     .unwrap();
     fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
-    let toml_path = h.repo_dir.join("nfu.toml");
-    let toml = fs::read_to_string(&toml_path).unwrap();
-    fs::write(
-        &toml_path,
-        format!(
-            "build_command = [\"{}\", \"{{target}}\"]\n{toml}",
-            builder.display()
-        ),
-    )
-    .unwrap();
+    set_build_command(&h, &builder);
     let out = h.run_nfu(&["build", "-v"]);
     assert!(
         out.status.success(),
@@ -672,9 +654,11 @@ fn build_reports_progress_on_stderr_and_json_silences_it() {
 #[test]
 fn build_streams_configured_runner_and_keeps_json_clean() {
     let h = TestHarness::new("build-nom");
-    rewrite_config(&h, |cfg| {
-        "build_command = [\"nom\", \"build\", \"--no-link\", \"{target}\"]\n".to_owned() + &cfg
-    });
+    set_in_entry(
+        &h,
+        "buildCommand",
+        serde_json::json!(["nom", "build", "--no-link", "{target}"]),
+    );
     let runner = h.bin_dir.join("nom");
     fs::write(
         &runner,

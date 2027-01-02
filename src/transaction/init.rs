@@ -1,10 +1,10 @@
+use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::lockfile::{NFU_LOCK_FILE, NfuLock};
-use crate::policy::{PackageMode, TargetType};
+use crate::policy::{PackageMode, PolicyError, TargetConfig, TargetType};
 use crate::resolution::{FlakeInspectorPort, NixFailureKind};
 
-use super::promote::restore_after_failed_write;
 use super::workspace::{self, GitWorkspacePort};
 use super::{InitOptions, InitReport, Result, TransactionDeps, TransactionError};
 
@@ -12,83 +12,109 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn init(&self, opts: &InitOptions) -> Result<InitReport> {
         let repo = self.repo;
         let _run_lock = repo.acquire_run_lock()?;
-        let toml_path = repo.root().join("nfu.toml");
-        let lock_path = repo.root().join(NFU_LOCK_FILE);
-
+        self.refuse_nfu_toml()?;
         workspace::check_repo_lock_paths(repo)?;
-        repo.check_file_path(Path::new("nfu.toml"))?;
-        let existing_config_error = || {
-            TransactionError::failure(format!(
-                "'{}' already exists (pass --force to overwrite)",
-                toml_path.display()
-            ))
-        };
-        if !opts.force && repo.file_exists(&toml_path) {
-            return Err(existing_config_error());
+        if opts.target.as_deref() == Some("") {
+            return Err(TransactionError::failure("target name cannot be empty"));
         }
 
         let (primary_input, secondary_input) = self.detect_initial_inputs()?;
-        let detected = if let Some(attr) = &opts.attr {
-            DetectedTarget {
-                name: opts.target.clone().unwrap_or_else(|| "default".to_owned()),
-                kind: TargetType::FlakeAttr,
-                attr: attr.clone(),
-                warning: None,
+        let (configured, output_warning) = self.configured_targets(opts)?;
+        let (detected, configured_targets) = match configured {
+            Some((target, names)) => (
+                DetectedTarget {
+                    name: target.name,
+                    kind: target.target_type,
+                    attr: target.attr,
+                    warning: None,
+                },
+                Some(names),
+            ),
+            None => {
+                let detected = match &opts.attr {
+                    Some(attr) => DetectedTarget {
+                        name: opts.target.clone().unwrap_or_else(|| "default".to_owned()),
+                        kind: TargetType::of_attr(attr).ok_or_else(|| {
+                            PolicyError::Invalid("--attr has a quote that is not closed".into())
+                        })?,
+                        attr: attr.clone(),
+                        warning: None,
+                    },
+                    None => detect_flake_target(self.nix, repo.root(), opts.target.as_deref())?,
+                };
+                (detected, None)
             }
-        } else {
-            detect_flake_target(self.nix, repo.root(), opts.target.as_deref())?
-        };
-        let effective_mode = opts.mode.unwrap_or(match detected.kind {
-            TargetType::FlakeAttr => PackageMode::Explicit,
-            _ => PackageMode::Auto,
-        });
-
-        let toml_content = render_init_toml(
-            &primary_input,
-            secondary_input.as_deref(),
-            &detected,
-            opts.pkgs_attr.as_deref(),
-            effective_mode,
-        );
-        repo.check_file_path(Path::new(NFU_LOCK_FILE))?;
-        let lock_content = (opts.force || !repo.file_exists(&lock_path))
-            .then(|| NfuLock::empty().to_pretty_string())
-            .transpose()?;
-        let original_toml = repo.read_file_bytes(&toml_path)?;
-        if !opts.force && original_toml.is_some() {
-            return Err(existing_config_error());
-        }
-
-        repo.write_file(&toml_path, &toml_content)?;
-        if let Some(content) = &lock_content
-            && let Err(error) = repo.write_file(&lock_path, content)
-        {
-            return Err(restore_after_failed_write(
-                repo,
-                &toml_path,
-                original_toml.as_deref(),
-                toml_content.as_bytes(),
-                error,
-            ));
-        }
-
-        let snippet = if detected.kind == TargetType::FlakeAttr {
-            "Next steps:\n\n   git add nfu.toml nfu.lock\n   nfu update\n   git diff HEAD\n   nfu build"
-                .to_owned()
-        } else {
-            render_init_snippet(&primary_input, &detected, effective_mode)
         };
 
+        let lock_path = repo.root().join(NFU_LOCK_FILE);
+        let created_lock = opts.force || !repo.file_exists(&lock_path);
+        if created_lock {
+            repo.write_file(&lock_path, &NfuLock::empty().to_pretty_string()?)?;
+        }
+
+        let snippet = if configured_targets.is_some() {
+            format!("Next steps:\n\n{FINAL_STEPS}")
+        } else {
+            let mode = opts.mode.unwrap_or(if opts.attr.is_some() {
+                PackageMode::Explicit
+            } else {
+                PackageMode::Auto
+            });
+            Snippet {
+                primary: &primary_input,
+                secondary: secondary_input.as_deref(),
+                target: &detected,
+                mode,
+                pkgs_attr: opts.pkgs_attr.as_deref(),
+            }
+            .render(opts.attr.is_some())
+        };
+
+        let mut warnings = output_warning.into_iter().chain(detected.warning);
+        let discovery_warning = warnings
+            .next()
+            .map(|first| warnings.fold(first, |all, warning| format!("{all}\nWarning: {warning}")));
         Ok(InitReport {
-            discovery_warning: detected.warning,
-            created_lock: lock_content.is_some(),
+            discovery_warning,
+            created_lock,
             detected_target: detected.name,
             detected_type: detected.kind,
             detected_attr: detected.attr,
             primary_input,
             secondary_input,
+            configured_targets,
             snippet,
         })
+    }
+
+    /// The target that a valid `nfu` output of the checkout has for this run,
+    /// with the names of all its targets, or else what is wrong with the output.
+    #[allow(clippy::type_complexity)]
+    fn configured_targets(
+        &self,
+        opts: &InitOptions,
+    ) -> Result<(Option<(TargetConfig, Vec<String>)>, Option<String>)> {
+        match self.read_config(self.repo.root()) {
+            Ok(Ok(config)) => {
+                let names: Vec<String> = config.targets.keys().cloned().collect();
+                let target = config.targets.into_values().find(|target| {
+                    opts.target.as_ref().is_none_or(|name| *name == target.name)
+                        && opts.attr.as_ref().is_none_or(|attr| *attr == target.attr)
+                });
+                Ok((target.map(|target| (target, names)), None))
+            }
+            Ok(Err(TransactionError::Policy(error))) => Ok((
+                None,
+                Some(format!(
+                    "the `nfu` output of flake.nix is not valid: {error}"
+                )),
+            )),
+            Err(error) if error.kind == NixFailureKind::Interrupted => {
+                Err(TransactionError::Interrupted)
+            }
+            // No output, or a flake that does not evaluate yet.
+            Ok(Err(_)) | Err(_) => Ok((None, None)),
+        }
     }
 
     fn detect_initial_inputs(&self) -> Result<(String, Option<String>)> {
@@ -118,117 +144,204 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     }
 }
 
-fn render_init_toml(
-    primary_input: &str,
-    secondary_input: Option<&str>,
-    detected: &DetectedTarget,
-    pkgs_attr: Option<&str>,
-    effective_mode: PackageMode,
-) -> String {
-    let packages_block = match effective_mode {
-        PackageMode::Auto => {
-            "mode = \"auto\"\n# Optional host/session exclusions (e.g. WM or core shell):\nexclude = []\n"
-        }
-        PackageMode::Explicit => {
-            "mode = \"explicit\"\n# Add the package attribute names you want nfu to manage:\ninclude = []\n"
-        }
-    };
-    // Local history is empty until the first build, so without earlier releases a
-    // new repository would have nothing to fall back to.
-    let order = if secondary_input.is_some() {
-        r#"["primary", "cache:https://cache.nixos.org", "last_known_good", "secondary"]"#
-    } else {
-        r#"["primary", "cache:https://cache.nixos.org", "last_known_good"]"#
-    };
-    let pkgs_attr_line = pkgs_attr.map_or_else(String::new, |attr| {
-        format!("pkgs_attr = {}\n", toml::Value::String(attr.to_owned()))
-    });
-    format!(
-        r#"version = 1
+/// The steps that follow the configuration of flake.nix.
+const FINAL_STEPS: &str = "   git add flake.nix nfu.lock
+   nix flake lock
+   nfu update --locked
+   git diff HEAD
+   nfu build";
 
-[inputs]
-primary = {primary}
-secondary = {secondary}
-
-[targets.{target}]
-type = "{ttype}"
-attr = {attr}
-{pkgs_attr_line}checks = true
-
-[fallback]
-enable = true
-# Tried in order. "cache:" looks for an earlier nixpkgs release on that binary cache.
-order = {order}
-
-[packages]
-{packages_block}"#,
-        primary = toml::Value::String(primary_input.to_owned()),
-        secondary = toml::Value::String(secondary_input.unwrap_or_default().to_owned()),
-        target = toml::Value::String(detected.name.clone()),
-        ttype = detected.kind.as_str(),
-        attr = toml::Value::String(detected.attr.clone()),
-    )
+/// `value` as a Nix string.
+fn nix_string(value: &str) -> String {
+    let escaped = value
+        .replace('\\', r"\\")
+        .replace('"', "\\\"")
+        .replace("${", "\\${");
+    format!("\"{escaped}\"")
 }
 
-/// The steps that follow `init`, which README.md teaches too.
-fn render_init_snippet(
-    primary_input: &str,
-    detected: &DetectedTarget,
-    effective_mode: PackageMode,
-) -> String {
-    let packages = match effective_mode {
-        PackageMode::Explicit => {
-            "In nfu.toml, replace `include = []` with the packages to check, such as
-   `include = [\"chromium\"]`."
-        }
-        PackageMode::Auto => {
-            "In nfu.toml, check the inputs and the target. nfu looks for applications in
-   Home Manager. Without it, set `mode = \"explicit\"` and list packages in
-   `include`."
-        }
-    };
-    let (overlays, modules) = match detected.kind {
-        TargetType::HomeManager => (
-            "the `overlays` of the `pkgs` passed to homeManagerConfiguration",
-            "homeManagerModules",
-        ),
-        TargetType::Darwin => ("`nixpkgs.overlays`", "darwinModules"),
-        TargetType::Nixos | TargetType::FlakeAttr => ("`nixpkgs.overlays`", "nixosModules"),
-    };
-    format!(
-        r#"Next steps:
+/// `name` as an attribute name.
+fn nix_attr_name(name: &str) -> String {
+    let identifier = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '-'))
+        && !matches!(
+            name,
+            "assert" | "else" | "if" | "in" | "inherit" | "let" | "or" | "rec" | "then" | "with"
+        );
+    if identifier {
+        name.to_owned()
+    } else {
+        nix_string(name)
+    }
+}
 
-1. {packages}
+/// What to paste into flake.nix. README.md teaches the same steps.
+struct Snippet<'a> {
+    primary: &'a str,
+    secondary: Option<&'a str>,
+    target: &'a DetectedTarget,
+    mode: PackageMode,
+    pkgs_attr: Option<&'a str>,
+}
 
-2. In flake.nix, add the input:
+impl Snippet<'_> {
+    /// `entry` is set for `--attr`, whose target gets an entry in `nfu.targets`
+    /// instead of the module.
+    fn render(&self, entry: bool) -> String {
+        let steps = if entry {
+            self.entry_steps()
+        } else {
+            self.module_steps()
+        };
+        let mut out = "Next steps:\n".to_owned();
+        for (number, step) in (1..).zip(&steps) {
+            let _ = write!(out, "\n{number}. {step}\n");
+        }
+        let _ = write!(
+            out,
+            "\n{}. Check the packages against your current pins, review, and build:\n\n{FINAL_STEPS}",
+            steps.len() + 1
+        );
+        out
+    }
+
+    fn input_step(&self) -> String {
+        format!(
+            r#"In flake.nix, add the input:
 
    inputs.nfu = {{
      url = "github:rodrgz/nfu";
      inputs.nixpkgs.follows = {primary};
    }};
 
-   and the overlay, to {overlays}:
+   and bind it in the arguments of outputs, with `self` and `inputs`, as in
+   `outputs = {{ self, nixpkgs, nfu, ... }}@inputs:`."#,
+            primary = nix_string(self.primary),
+        )
+    }
 
-   (inputs.nfu.lib.mkOverlay {{
+    fn overlay(&self) -> String {
+        format!(
+            r"   (inputs.nfu.lib.mkOverlay {{
      inherit inputs;
      lockFile = ./nfu.lock; # relative to the file with this line
      target = {target};
-   }})
+   }})",
+            target = nix_string(&self.target.name),
+        )
+    }
 
-3. Check the packages against your current pins, review, and build:
+    /// The policy settings that differ from the defaults, and the packages.
+    fn settings(&self, indent: &str) -> String {
+        let mut out = String::new();
+        match self.mode {
+            PackageMode::Auto => {
+                let _ = writeln!(out, "{indent}packages.mode = \"auto\";");
+            }
+            PackageMode::Explicit => {
+                let _ = writeln!(
+                    out,
+                    "{indent}packages.include = [ ]; # the packages to check, such as \"chromium\""
+                );
+            }
+        }
+        if self.primary != "nixpkgs" {
+            let _ = writeln!(
+                out,
+                "{indent}inputs.primary = {};",
+                nix_string(self.primary)
+            );
+        }
+        if let Some(secondary) = self.secondary {
+            let _ = writeln!(out, "{indent}inputs.secondary = {};", nix_string(secondary));
+        }
+        out
+    }
 
-   git add nfu.toml nfu.lock
-   nix flake lock
-   nfu update --locked
-   git diff HEAD
-   nfu build
+    fn module_steps(&self) -> Vec<String> {
+        let kind = self.target.kind;
+        let (modules, special_args, call) = match kind {
+            TargetType::Darwin => ("darwinModules", "specialArgs", "darwinSystem"),
+            TargetType::HomeManager => (
+                "homeManagerModules",
+                "extraSpecialArgs",
+                "homeManagerConfiguration",
+            ),
+            TargetType::Nixos | TargetType::FlakeAttr => {
+                ("nixosModules", "specialArgs", "nixosSystem")
+            }
+        };
+        let mut module = String::new();
+        if kind != TargetType::HomeManager {
+            let _ = write!(
+                module,
+                "         applyOverlay = true;\n         lockFile = ./nfu.lock; # relative to the file with this line\n         target = {};\n",
+                nix_string(&self.target.name)
+            );
+        }
+        module.push_str(&self.settings("         "));
+        let overlay = if kind == TargetType::HomeManager {
+            format!(
+                "add the overlay to the `overlays` of the `pkgs` of that call:\n\n{}\n\n   ",
+                self.overlay()
+            )
+        } else {
+            String::new()
+        };
+        let module_step = format!(
+            r"Pass the inputs to the modules, in the call of {call}:
 
-To install nfu permanently, import inputs.nfu.{modules}.default and set
-programs.nfu.enable = true. The policy then comes only from programs.nfu, so
-move the inputs, fallback and packages settings of nfu.toml there."#,
-        primary = serde_json::Value::String(primary_input.to_owned()),
-        target = serde_json::Value::String(detected.name.clone()),
-    )
+   {special_args} = {{ inherit inputs; }};
+
+   {overlay}and add this module, to its `modules` or in a file of the configuration:
+
+   (
+     {{ inputs, ... }}:
+     {{
+       imports = [ inputs.nfu.{modules}.default ];
+       programs.nfu = {{
+         enable = true;
+{module}       }};
+     }}
+   )"
+        );
+        vec![
+            self.input_step(),
+            module_step,
+            "Add the targets to the outputs, next to the configurations:\n\n   nfu.targets = nfu.lib.hosts self;".to_owned(),
+        ]
+    }
+
+    fn entry_steps(&self) -> Vec<String> {
+        let mut entry = format!("     attr = {};\n", nix_string(&self.target.attr));
+        if let Some(pkgs_attr) = self.pkgs_attr {
+            let _ = writeln!(entry, "     pkgsAttr = {};", nix_string(pkgs_attr));
+        }
+        let packages = self.pkgs_attr.is_some() || self.target.kind != TargetType::FlakeAttr;
+        if packages {
+            entry.push_str(&self.settings("     "));
+        }
+        let mut target_step = format!(
+            "Add the target to the outputs:\n\n   nfu.targets.{} = {{\n{entry}   }};\n\n   If flake.nix sets nfu.targets already, add the entry to it.",
+            nix_attr_name(&self.target.name)
+        );
+        if !packages {
+            target_step.push_str(
+                " To manage packages,\n   set pkgsAttr to the package set that the target takes them from, list them\n   in packages.include, and apply nfu.lib.mkOverlay to that set.",
+            );
+            return vec![target_step];
+        }
+        vec![
+            self.input_step(),
+            format!(
+                "Apply the overlay to the package set that the target takes packages from:\n\n{}",
+                self.overlay()
+            ),
+            target_step,
+        ]
+    }
 }
 
 struct DetectedTarget {
@@ -243,9 +356,6 @@ fn detect_flake_target(
     repo_root: &Path,
     preferred: Option<&str>,
 ) -> Result<DetectedTarget> {
-    if preferred == Some("") {
-        return Err(TransactionError::failure("target name cannot be empty"));
-    }
     let reason = match nix.flake_show_json(repo_root) {
         Ok(show) => {
             let sections = [
@@ -317,7 +427,8 @@ fn detect_flake_target(
     };
     let name = preferred.unwrap_or("default").to_string();
     let attr = format_attr("nixosConfigurations", &name);
-    let warning = format!("{reason}. Assuming {attr}. Check nfu.toml before committing.");
+    let warning =
+        format!("{reason}. Assuming {attr}; replace it with the name of your configuration below.");
     Ok(DetectedTarget {
         name,
         kind: TargetType::Nixos,

@@ -34,5 +34,28 @@
         default = pkgs.hello;
         inherit (pkgs) hello;
       };
+
+      # What nfu reads: the targets and, for a target without the nfu module,
+      # its policy.
+      nfu.targets.default = {
+        attr = "packages.x86_64-linux.default";
+        pkgsAttr = "packages.x86_64-linux";
+        checks = false;
+        inputs = {
+          primary = "nixpkgs";
+          secondary = "nixpkgs-stable";
+        };
+        # Without a "cache:" step, so that the tutorial falls back to local
+        # history.
+        fallback.order = [
+          "primary"
+          "last_known_good"
+          "secondary"
+        ];
+        packages = {
+          mode = "explicit";
+          include = [ "hello" ];
+        };
+      };
     };
 }

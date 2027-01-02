@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use serde_json::json;
 
 use super::harness::{
-    TestHarness, archive_fixture, history_path, make_flake_lock, nix_calls, rewrite_config, success,
+    TestHarness, archive_fixture, history_path, make_flake_lock, nix_calls, set_in_entry, success,
 };
 
 #[test]
@@ -50,14 +50,11 @@ fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
         lock.contains(r#""source": "release""#) && lock.contains(&"c".repeat(40)),
         "{lock}"
     );
-    let path = h.repo_dir.join("nfu.toml");
-    fs::write(
-        &path,
-        fs::read_to_string(&path)
-            .unwrap()
-            .replace(r#""cache:https://cache.nixos.org", "#, ""),
-    )
-    .unwrap();
+    set_in_entry(
+        &h,
+        "fallback/order",
+        serde_json::json!(["primary", "last_known_good"]),
+    );
     h.git(&["commit", "-am", "test: only local history"]);
     h.set_next_flake_lock("rev-D", "sha256-d=", "other-D");
     h.set_state("rule-rev-D:primary", "cache-miss");
@@ -147,12 +144,16 @@ fn default_order_skips_the_cache_step_without_an_official_channel() {
 #[test]
 fn a_release_that_one_cache_misses_is_looked_up_in_the_next() {
     let h = archive_fixture();
-    rewrite_config(&h, |config| {
-        config.replace(
-            r#""cache:https://cache.nixos.org""#,
-            r#""cache:https://empty.example", "cache:https://cache.nixos.org""#,
-        )
-    });
+    set_in_entry(
+        &h,
+        "fallback/order",
+        serde_json::json!([
+            "primary",
+            "cache:https://empty.example",
+            "cache:https://cache.nixos.org",
+            "last_known_good"
+        ]),
+    );
     h.git(&["commit", "-am", "test: use two caches"]);
     success(h.run_nfu(&["update"]));
     let lock = h.read_nfu_lock();

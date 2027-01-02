@@ -4,19 +4,18 @@
 use std::fs;
 
 use super::harness::{
-    TestHarness, json_failure, json_success, nix_calls, rewrite_config, run_failure, success,
+    TestHarness, json_failure, json_success, nix_calls, run_failure, set_in_entry, success,
 };
+
+fn set_order(h: &TestHarness, order: &[&str]) {
+    set_in_entry(h, "fallback/order", serde_json::json!(order));
+}
 
 /// The primary `qutebrowser` is not cached, so `update` probes the secondary.
 /// A permitted local build follows it, to show that resolution went on.
 fn needs_a_fallback(name: &str) -> TestHarness {
     let h = TestHarness::new(name);
-    rewrite_config(&h, |cfg| {
-        cfg.replace(
-            "[fallback]\n",
-            "[fallback]\norder = [\"primary\", \"secondary\", \"build\"]\n",
-        )
-    });
+    set_order(&h, &["primary", "secondary", "build"]);
     h.set_next_flake_lock("rev-C", "sha256-hash-C=", "other-C");
     h.set_state("rule-rev-C:primary", "cache-miss");
     h
@@ -56,7 +55,7 @@ fn a_candidate_that_does_not_evaluate_fails_its_step() {
     assert_tried_the_next_step(&h);
 
     // When no step is left, the terminal and the log say what Nix said.
-    rewrite_config(&h, |cfg| cfg.replace(", \"build\"]", "]"));
+    set_order(&h, &["primary", "secondary"]);
     let stderr = run_failure(&h, &["update"], 4);
     assert!(stderr.contains("has problems"), "{stderr}");
     let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
@@ -95,12 +94,11 @@ fn a_type_error_in_the_whole_package_set_stops_the_run() {
 #[test]
 fn explicit_discovery_finds_the_package_with_a_type_error() {
     let h = TestHarness::new("discovery-type-error");
-    rewrite_config(&h, |cfg| {
-        cfg.replace(
-            "include = [\"qutebrowser\"]",
-            "include = [\"hello\", \"qutebrowser\"]",
-        )
-    });
+    set_in_entry(
+        &h,
+        "packages/include",
+        serde_json::json!(["hello", "qutebrowser"]),
+    );
     h.set_next_flake_lock("rev-T", "sha256-hash-T=", "other-T");
     h.set_state("type-error-discovery", "qutebrowser");
 
@@ -147,9 +145,7 @@ fn a_primary_that_does_not_evaluate_says_why() {
     );
 
     let h = broken_on_primary("primary-broken-alone");
-    rewrite_config(&h, |cfg| {
-        cfg.replace("\"primary\", \"secondary\", \"build\"", "\"primary\"")
-    });
+    set_order(&h, &["primary"]);
     let error = run_failure(&h, &["update", "--json"], 4);
     assert!(error.contains("has problems"), "{error}");
     let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
@@ -172,11 +168,9 @@ fn a_primary_with_a_type_error_says_why() {
 #[test]
 fn a_primary_whose_check_does_not_evaluate_says_why() {
     let h = TestHarness::new("primary-check-broken");
-    rewrite_config(&h, |cfg| {
-        cfg.replace("qutebrowser", "editor")
-            .replace("[fallback]\n", "[fallback]\norder = [\"primary\"]\n")
-            + "\n[packages.policy.editor]\ncheck_attr = \"check\"\n"
-    });
+    set_in_entry(&h, "packages/include", serde_json::json!(["editor"]));
+    set_in_entry(&h, "packages/policy/editor/checkAttr", "check".into());
+    set_order(&h, &["primary"]);
     h.set_next_flake_lock("rev-C", "sha256-hash-C=", "other-C");
     h.set_state("rule-rev-C:primary", "eval-fail");
     h.set_state("eval-fail-attr", "check");
@@ -197,9 +191,7 @@ fn a_network_error_while_asking_why_the_primary_failed_stops_the_run() {
 /// Automatic discovery fails on the primary, with `stderr` as what Nix says.
 fn auto_discovery_failing(name: &str, stderr: &str) -> TestHarness {
     let h = needs_a_fallback(name);
-    rewrite_config(&h, |cfg| {
-        cfg.replace("mode = \"explicit\"", "mode = \"auto\"")
-    });
+    set_in_entry(&h, "packages/mode", "auto".into());
     h.set_state("auto-discovery-stderr", stderr);
     h
 }

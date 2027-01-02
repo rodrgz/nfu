@@ -9,6 +9,7 @@ mod errors;
 mod fast_path;
 mod harness;
 mod init;
+mod nfu_output;
 mod output;
 mod preview;
 mod releases;

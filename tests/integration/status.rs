@@ -1,6 +1,6 @@
 use std::fs;
 
-use super::harness::{TestHarness, json_failure, json_success, rewrite_config};
+use super::harness::{TestHarness, json_failure, json_success, rewrite_output};
 
 #[test]
 fn status_tracks_exact_pair_target_and_installable() {
@@ -35,19 +35,22 @@ fn status_tracks_exact_pair_target_and_installable() {
         fs::write(&path, original).unwrap();
         assert_eq!(status()["lockPairStatus"], "validated", "{name}");
     }
-    rewrite_config(&h, |cfg| {
-        cfg.replace("nixosConfigurations.host", "nixosConfigurations.other")
-    });
+    let point_at = |attr: &str| {
+        rewrite_output(&h, |output| {
+            output["targets"]["host"]["attr"] = attr.into();
+        });
+    };
+    point_at("nixosConfigurations.other");
     let pending = status();
     assert_eq!(pending["lockPairStatus"], "pending");
     assert_eq!(pending["lastSuccessfulBuild"], *last);
     json_success(h.run_nfu(&["build", "--target", "host", "--json"]));
-    rewrite_config(&h, |cfg| {
-        cfg.replace("nixosConfigurations.other", "nixosConfigurations.host")
-    });
+    point_at("nixosConfigurations.host");
     assert_eq!(status()["lockPairStatus"], "validated");
-    rewrite_config(&h, |cfg| {
-        cfg + "\n[targets.remote]\ntype = \"nixos\"\nattr = \"nixosConfigurations.host\"\n"
+    // The edits of the output are edits of flake.nix, so the source is the
+    // same again only once they are undone.
+    rewrite_output(&h, |output| {
+        output["targets"]["remote"] = serde_json::json!({"attr": "nixosConfigurations.host"});
     });
     let remote = json_success(h.run_nfu(&["status", "--target", "remote", "--json"]));
     assert_eq!(remote["lockPairStatus"], "pending");
@@ -57,8 +60,8 @@ fn status_tracks_exact_pair_target_and_installable() {
 #[test]
 fn status_tells_a_changed_source_from_changed_overrides() {
     let h = TestHarness::new("source-changed");
-    rewrite_config(&h, |cfg| {
-        cfg + "\n[targets.other]\ntype = \"nixos\"\nattr = \"nixosConfigurations.other\"\n"
+    rewrite_output(&h, |output| {
+        output["targets"]["other"] = serde_json::json!({"attr": "nixosConfigurations.other"});
     });
     h.git(&["commit", "-am", "test: two targets"]);
     let status = || {

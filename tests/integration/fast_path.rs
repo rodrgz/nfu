@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use super::harness::{
-    TestHarness, archive_fixture, json_success, nix_calls, rewrite_config, success,
+    READ_OUTPUTS, TestHarness, archive_fixture, json_success, nix_calls, set_in_entry, success,
 };
 
 #[test]
@@ -12,7 +12,8 @@ fn update_fast_path_skips_probes_when_unchanged_without_overrides_across_build_a
     json_success(h.run_nfu(&["update", "--json"]));
     assert!(h.repo_dir.join(".git/nfu/last-update.json").is_file());
 
-    // 2nd run with unchanged flake.lock & 0 overrides -> skips eval/build/path-info.
+    // 2nd run with unchanged flake.lock & 0 overrides -> only reads the outputs,
+    // and skips every other eval/build/path-info.
     h.clear_state("nix-calls");
     let second = json_success(h.run_nfu(&["update", "--json"]));
     assert_eq!(second["flakeLockChanged"], false);
@@ -23,9 +24,11 @@ fn update_fast_path_skips_probes_when_unchanged_without_overrides_across_build_a
         "{calls:?}"
     );
     assert!(
-        calls.iter().all(|c| !c.starts_with("eval ")
-            && !c.starts_with("build ")
-            && !c.starts_with("path-info")),
+        calls
+            .iter()
+            .all(|c| (!c.starts_with("eval ") || c == READ_OUTPUTS)
+                && !c.starts_with("build ")
+                && !c.starts_with("path-info")),
         "{calls:?}"
     );
 
@@ -37,25 +40,28 @@ fn update_fast_path_skips_probes_when_unchanged_without_overrides_across_build_a
     let after_commit = json_success(h.run_nfu(&["update", "--json"]));
     assert_eq!(after_commit["flakeLockChanged"], false);
     assert_eq!(after_commit["nfuLockChanged"], false);
+    // Reading the outputs is the only evaluation.
     let calls_after_commit = nix_calls(&h);
     assert!(
-        calls_after_commit.iter().all(|c| !c.starts_with("eval ")
-            && !c.starts_with("build ")
-            && !c.starts_with("path-info")),
+        calls_after_commit
+            .iter()
+            .all(|c| (!c.starts_with("eval ") || c == READ_OUTPUTS)
+                && !c.starts_with("build ")
+                && !c.starts_with("path-info")),
         "{calls_after_commit:?}"
     );
 
     // Editing a tracked source file invalidates the fast-path and forces full evaluation.
-    fs::write(
-        h.repo_dir.join("flake.nix"),
-        "{ outputs = _: {}; } # edited\n",
-    )
-    .unwrap();
+    let flake = h.repo_dir.join("flake.nix");
+    let original = fs::read_to_string(&flake).unwrap();
+    fs::write(&flake, format!("{original}# edited\n")).unwrap();
     h.clear_state("nix-calls");
     json_success(h.run_nfu(&["update", "--json"]));
     let calls_after_edit = nix_calls(&h);
     assert!(
-        calls_after_edit.iter().any(|c| c.starts_with("eval "))
+        calls_after_edit
+            .iter()
+            .any(|c| c.starts_with("eval ") && c != READ_OUTPUTS)
             && calls_after_edit
                 .iter()
                 .any(|c| c.contains("system.build.toplevel")),
@@ -67,7 +73,9 @@ fn update_fast_path_skips_probes_when_unchanged_without_overrides_across_build_a
     json_success(h.run_nfu(&["update", "--locked", "--json"]));
     let calls_locked = nix_calls(&h);
     assert!(
-        calls_locked.iter().any(|c| c.starts_with("eval "))
+        calls_locked
+            .iter()
+            .any(|c| c.starts_with("eval ") && c != READ_OUTPUTS)
             && calls_locked
                 .iter()
                 .any(|c| c.contains("system.build.toplevel")),
@@ -84,9 +92,11 @@ fn update_fast_path_reports_what_the_full_path_reports() {
             h.set_state("rule-rev-A:primary", "cache-miss");
         }
         if scenario == "local-build" {
-            rewrite_config(&h, |config| {
-                format!("{config}\n[packages.policy.qutebrowser]\nallow_local_build = true\n")
-            });
+            set_in_entry(
+                &h,
+                "packages/policy/qutebrowser/allowLocalBuild",
+                true.into(),
+            );
             h.git(&["commit", "-am", "test: allow a local build"]);
         }
         json_success(h.run_nfu(&["update", "--json"]));
@@ -131,18 +141,20 @@ fn update_discards_cache_from_older_discovery_rules() {
     json_success(h.run_nfu(&["update", "--json"]));
     let path = h.repo_dir.join(".git/nfu/last-update.json");
     let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(stored["host"]["version"], 2);
-    stored["host"]["version"] = 1.into();
+    assert_eq!(stored["host"]["version"], 3);
+    stored["host"]["version"] = 2.into();
     fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     h.clear_state("nix-calls");
     json_success(h.run_nfu(&["update", "--json"]));
     let calls = nix_calls(&h);
     assert!(
-        calls.iter().any(|call| call.starts_with("eval ")),
+        calls
+            .iter()
+            .any(|call| call.starts_with("eval ") && call != READ_OUTPUTS),
         "{calls:?}"
     );
     let replaced: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(replaced["host"]["version"], 2);
+    assert_eq!(replaced["host"]["version"], 3);
 }
 
 #[test]
@@ -183,12 +195,11 @@ fn update_discards_a_saved_order_that_the_settings_could_not_hold() {
 #[test]
 fn update_fast_path_reprobes_only_active_overrides_and_reuses_release_cache() {
     let h = archive_fixture();
-    rewrite_config(&h, |cfg| {
-        cfg.replace(
-            "include = [\"qutebrowser\"]",
-            "include = [\"hello\", \"qutebrowser\"]",
-        )
-    });
+    set_in_entry(
+        &h,
+        "packages/include",
+        serde_json::json!(["hello", "qutebrowser"]),
+    );
     h.git(&["commit", "-am", "test: add healthy sibling package"]);
 
     // 1st run resolves qutebrowser to release (cccccccccccc) 2/10 and persists both caches.
@@ -338,7 +349,7 @@ fn update_cache_ignores_access_token_rotation_and_invalidates_on_substituter_cha
     assert!(
         calls_rotated
             .iter()
-            .all(|c| !c.starts_with("eval ") && !c.starts_with("build ")),
+            .all(|c| (!c.starts_with("eval ") || c == READ_OUTPUTS) && !c.starts_with("build ")),
         "{calls_rotated:?}"
     );
 
@@ -356,7 +367,9 @@ fn update_cache_ignores_access_token_rotation_and_invalidates_on_substituter_cha
     json_success(changed_sub);
     let calls_sub = nix_calls(&h);
     assert!(
-        calls_sub.iter().any(|c| c.starts_with("eval "))
+        calls_sub
+            .iter()
+            .any(|c| c.starts_with("eval ") && c != READ_OUTPUTS)
             && calls_sub
                 .iter()
                 .any(|c| c.contains("system.build.toplevel")),
@@ -370,14 +383,14 @@ fn sensitive_cache_url_never_persists_in_preview_or_update_cache_even_with_fallb
         let h = TestHarness::new(&format!("sensitive-cache-enable-{enable}"));
         let secret_url =
             "https://alice:MARKER-SECRET@cache.example.invalid/unused?token=MARKER-TOKEN";
-        rewrite_config(&h, |cfg| {
-            cfg.replace(
-                "[fallback]\nenable = true",
-                &format!(
-                    "[fallback]\nenable = {enable}\norder = [\"primary\", \"cache:{secret_url}\"]"
-                ),
-            )
-        });
+        set_in_entry(
+            &h,
+            "fallback",
+            serde_json::json!({
+                "enable": enable == "true",
+                "order": ["primary", format!("cache:{secret_url}")]
+            }),
+        );
         h.git(&["commit", "-am", "test: configure sensitive cache url"]);
 
         let dry = json_success(h.run_nfu(&["update", "--locked", "--dry-run", "--json"]));

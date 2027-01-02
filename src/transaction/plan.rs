@@ -9,8 +9,8 @@ use crate::policy::{EffectivePolicy, ManagedPackage, RepoConfig, TargetConfig};
 use super::workspace::GitWorkspacePort;
 use super::{Result, RunAction, RunPhase, RunReport, TransactionError};
 
-const VERSION: u32 = 2;
-const UPDATE_CACHE_VERSION: u32 = 2;
+const VERSION: u32 = 3;
+const UPDATE_CACHE_VERSION: u32 = 3;
 
 /// What `update` keeps between runs, in the state directory of nfu.
 pub(super) struct SavedRuns<'a, G> {
@@ -92,7 +92,6 @@ pub(super) struct PreviewFingerprint {
     pub(super) flake_lock: Option<String>,
     pub(super) override_lock: Option<String>,
     pub(super) source: String,
-    pub(super) configuration: String,
     /// The target asked for, or all of them.
     pub(super) target: Option<String>,
     pub(super) inputs: Vec<String>,
@@ -108,7 +107,6 @@ impl PreviewFingerprint {
             (self.flake_lock != current.flake_lock, "flake.lock"),
             (self.override_lock != current.override_lock, "override lock"),
             (self.source != current.source, "tracked source"),
-            (self.configuration != current.configuration, "configuration"),
             (self.target != current.target, "target"),
             (self.inputs != current.inputs, "input selection"),
             (self.locked != current.locked, "refresh mode"),
@@ -127,7 +125,6 @@ pub(super) struct UpdateCacheFingerprint {
     pub(super) flake_lock: String,
     pub(super) override_lock: String,
     pub(super) source_tree: String,
-    pub(super) configuration: String,
     pub(super) target: String,
     pub(super) nix_settings: String,
     pub(super) nfu_build: String,

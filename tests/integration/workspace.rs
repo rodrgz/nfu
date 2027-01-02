@@ -325,10 +325,7 @@ fn a_flake_that_reads_submodules_is_refused() {
 
 #[test]
 fn status_rejects_non_regular_configuration_and_locks() {
-    reject_non_regular_files(
-        &["status", "--json"],
-        &["nfu.toml", "flake.lock", "nfu.lock"],
-    );
+    reject_non_regular_files(&["status", "--json"], &["flake.lock", "nfu.lock"]);
 }
 
 #[test]

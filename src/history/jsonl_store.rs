@@ -1,5 +1,5 @@
 use std::cell::{Ref, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -220,6 +220,11 @@ impl HistoryReadPort for JsonlHistoryStore {
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>> {
         let index = self.load_index()?;
         Ok(index.latest_by_target.get(target).cloned())
+    }
+
+    fn targets(&self) -> Result<BTreeSet<String>> {
+        let index = self.load_index()?;
+        Ok(index.latest_by_target.keys().cloned().collect())
     }
 
     fn validation(

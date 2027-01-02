@@ -16,6 +16,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       home-manager,
       nfu,
@@ -58,5 +59,8 @@
           )
         ];
       };
+
+      # The targets of nfu: one per host and home of this flake.
+      nfu.targets = nfu.lib.hosts self;
     };
 }

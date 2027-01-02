@@ -13,8 +13,8 @@ from this list.
 
 - The output of `nfu --version`, `nix --version`, and
   `nix eval --impure --raw --expr builtins.currentSystem`.
-- The target type, relevant parts of `nfu.toml`, and any `programs.nfu`
-  settings that affect the package.
+- The target type, its entry in the `nfu` flake output, and any
+  `programs.nfu` settings that affect the package.
 - The relevant lines from `nfu status -v` or the failure log it points to.
   Copy them before another successful update or build clears the log.
 

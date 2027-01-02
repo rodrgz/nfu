@@ -20,8 +20,7 @@ use super::{
 impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn build(&mut self, opts: &BuildOptions) -> Result<BuildReport> {
         let _lock = self.repo.acquire_run_lock()?;
-        let config = self.load_config().map_err(build_config_error)?;
-        let target = config.select_target(opts.target.as_deref())?;
+        self.refuse_nfu_toml()?;
         let verbose = opts.verbose;
         let repo = self.repo;
         let snapshot = repo.capture_snapshot().map_err(invalid_pair)?;
@@ -38,14 +37,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             return Err(missing_lock(&nfu_path));
         }
         let nfu_lock = locks.parse_nfu(&nfu_path)?;
-        nfu_lock.validate_paths(&target.name).map_err(|source| {
-            invalid_pair(TransactionError::LockfileFile {
-                path: nfu_path,
-                source,
-            })
-        })?;
 
-        let overrides = nfu_lock.effective_overrides(&target.name);
         let base_head = repo.snapshot_head(&snapshot);
         let worktree = self
             .prepare_working_tree_worktree(base_head, &locks)
@@ -54,18 +46,34 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         self.verbose(format!("worktree: {}", cwd.display()));
         // The tracked files as copied, before anything can write to them.
         let source_digest = worktree.tracked_tree_fingerprint()?;
-        let name = target.name.as_str();
-        let installable = target.build_installable();
-        self.report_progress(format!("Checking locked flake inputs for '{name}'"));
+        // The target is not known before the outputs can be read.
+        let requested = opts.target.as_deref().unwrap_or("unknown");
+        self.report_progress("Checking locked flake inputs");
         self.nix.check_locked_inputs(cwd).map_err(|error| {
             self.map_nix_failure(
                 "build",
-                name,
+                requested,
                 "failed to use flake.lock (run `nfu update` to prepare the lock pair)",
                 &error,
             )
         })?;
-        let policy = resolve_effective_policy(self.nix, cwd, &config, target).map_err(|error| {
+        let config = self.load_config(
+            cwd,
+            "build",
+            requested,
+            "could not read the `nfu` output of flake.nix",
+        )?;
+        let target = config.select_target(opts.target.as_deref())?;
+        nfu_lock.validate_paths(&target.name).map_err(|source| {
+            invalid_pair(TransactionError::LockfileFile {
+                path: nfu_path,
+                source,
+            })
+        })?;
+        let overrides = nfu_lock.effective_overrides(&target.name);
+        let name = target.name.as_str();
+        let installable = target.build_installable();
+        let policy = resolve_effective_policy(self.nix, cwd, target).map_err(|error| {
             self.map_nix_failure("build", name, "failed to read target policy", &error)
         })?;
         self.verbose(format!("[{name}] {}", policy.describe()));

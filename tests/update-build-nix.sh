@@ -16,9 +16,10 @@ run_groups() {
   # Every case in run_case() belongs to one group.
   local groups=(
     "update_allows_ifd_by_default a_lock_from_another_version_is_replaced_by_the_printed_command build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
-    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back an_input_with_uncommitted_changes_fails_the_update module_policy_replaces_nfu_toml nfu_lib_hosts_attrs_resolve"
+    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back an_input_with_uncommitted_changes_fails_the_update one_policy_source_per_target nfu_lib_hosts_attrs_resolve"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
     "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
+    "init_snippets_evaluate the_output_is_read_past_a_package_named_nfu a_broken_host_does_not_stop_the_others an_unreadable_output_keeps_the_locks a_preview_is_reused_without_a_flake_lock"
     # Slow: it waits for Nix to retry downloads.
     "retried_downloads_pass_and_failed_caches_abort"
   )
@@ -97,30 +98,22 @@ update_allows_ifd_by_default() {
       drv = pkgs.writeText "nfu-ifd-$unique" "ok";
       content = builtins.readFile drv;
     in {
+      nfu = import ./nfu.nix;
       packages."$SYSTEM".default = assert content == "ok"; pkgs.writeText "nfu-ifd-out-$unique" content;
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-
-[targets.default]
-type = "flake-attr"
-attr = "packages.$SYSTEM.default"
-checks = false
-
-[fallback]
-enable = false
-
-[packages]
-mode = "explicit"
-include = []
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.default = {
+    attr = "packages.$SYSTEM.default";
+    checks = false;
+    fallback.enable = false;
+  };
+}
 EOF
   printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
-  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix nfu.nix nfu.lock
   (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: initial ifd fixture"
@@ -176,29 +169,21 @@ EOF
     let
       pkgs = import nixpkgs { system = "$SYSTEM"; };
     in {
+      nfu = import ./nfu.nix;
       packages."$SYSTEM".default = pkgs.writeText "nfu-stale-graph" dep_a.value;
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-
-[targets.default]
-type = "flake-attr"
-attr = "packages.$SYSTEM.default"
-checks = false
-
-[fallback]
-enable = false
-
-[packages]
-mode = "explicit"
-include = []
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.default = {
+    attr = "packages.$SYSTEM.default";
+    checks = false;
+    fallback.enable = false;
+  };
+}
 EOF
-  git -C "$dir" add flake.nix nfu.toml
+  git -C "$dir" add flake.nix nfu.nix
   git -C "$dir" commit -q -m "chore: initial stale-graph repo"
 
   (cd "$dir" && "$NFU_BIN" update) >/dev/null
@@ -218,6 +203,7 @@ EOF
     let
       pkgs = import nixpkgs { system = "$SYSTEM"; };
     in {
+      nfu = import ./nfu.nix;
       packages."$SYSTEM".default = pkgs.writeText "nfu-stale-graph" "\${dep_a.value}-\${extra.value}";
     };
 }
@@ -257,29 +243,21 @@ default_build_preserves_result_link() {
     let
       pkgs = import nixpkgs { system = "$SYSTEM"; };
     in {
+      nfu = import ./nfu.nix;
       packages."$SYSTEM".default = pkgs.writeText "nfu-default-out" "ok";
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-
-[targets.default]
-type = "flake-attr"
-attr = "packages.$SYSTEM.default"
-checks = false
-
-[fallback]
-enable = false
-
-[packages]
-mode = "explicit"
-include = []
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.default = {
+    attr = "packages.$SYSTEM.default";
+    checks = false;
+    fallback.enable = false;
+  };
+}
 EOF
-  git -C "$dir" add flake.nix nfu.toml
+  git -C "$dir" add flake.nix nfu.nix
   git -C "$dir" commit -q -m "chore: default build fixture"
 
   (cd "$dir" && "$NFU_BIN" update) >/dev/null
@@ -314,6 +292,7 @@ output_links_follow_nix_naming() {
     let
       pkgs = import nixpkgs { system = "$SYSTEM"; };
     in {
+      nfu = import ./nfu.nix;
       packages."$SYSTEM".default = pkgs.runCommand "nfu-multi" {
         outputs = [ "out" "dev" ];
       } ''
@@ -324,25 +303,16 @@ output_links_follow_nix_naming() {
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-
-[targets.default]
-type = "flake-attr"
-attr = "packages.$SYSTEM.default^*"
-checks = false
-
-[fallback]
-enable = false
-
-[packages]
-mode = "explicit"
-include = []
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.default = {
+    attr = "packages.$SYSTEM.default^*";
+    checks = false;
+    fallback.enable = false;
+  };
+}
 EOF
-  git -C "$dir" add flake.nix nfu.toml
+  git -C "$dir" add flake.nix nfu.nix
   git -C "$dir" commit -q -m "chore: multi-output fixture"
 
   (cd "$dir" && "$NFU_BIN" update) >/dev/null
@@ -422,21 +392,23 @@ EOF
 
   local init_json
   init_json="$(cd "$dir" && "$NFU_BIN" init --attr "packages.$SYSTEM.default" --json)"
-  python3 - "$init_json" "$dir/nfu.toml" <<'PY'
-import json, sys, tomllib
+  python3 - "$init_json" <<'PY'
+import json, sys
 report = json.loads(sys.argv[1])
 assert report["type"] == "flake-attr", report
 assert report["target"] == "default", report
-with open(sys.argv[2], "rb") as fh:
-    cfg = tomllib.load(fh)
-assert cfg["targets"]["default"]["type"] == "flake-attr", cfg
-assert cfg["packages"]["mode"] == "explicit", cfg
-assert cfg["packages"]["include"] == [], cfg
+assert report["configuredTargets"] is None, report
 PY
   test -f "$dir/nfu.lock"
   test ! -e "$dir/flake.lock"
 
-  git -C "$dir" add nfu.toml nfu.lock
+  # Paste the printed entry into the outputs.
+  (cd "$dir" && "$NFU_BIN" init --attr "packages.$SYSTEM.default") >"$dir/init.out"
+  snippet_block "$dir/init.out" 'nfu.targets.default = {' '};' >"$dir/entry.nix"
+  sed -i "/^    in {\$/r $dir/entry.nix" "$dir/flake.nix"
+  rm "$dir/init.out" "$dir/entry.nix"
+
+  git -C "$dir" add flake.nix nfu.lock
 
   local update_json
   update_json="$(cd "$dir" && "$NFU_BIN" update --json)"
@@ -445,6 +417,10 @@ PY
 
   local build_json
   build_json="$(cd "$dir" && "$NFU_BIN" build --json)"
+  # Nix sees only files that Git knows, and nfu adds none.
+  (cd "$dir" && "$NFU_BIN" status --json) |
+    python3 -c 'import json, sys; report = json.load(sys.stdin); assert report["lockPairStatus"] == "unknown", report'
+  git -C "$dir" add flake.lock
   local status_json
   status_json="$(cd "$dir" && "$NFU_BIN" status --json)"
 
@@ -471,7 +447,7 @@ PY
   echo "standalone_example_workflow ok"
 }
 
-module_policy_replaces_nfu_toml() {
+one_policy_source_per_target() {
   local dir="$TMP_ROOT/module-policy"
   init_git_repo "$dir"
   cat > "$dir/flake.nix" <<EOF
@@ -499,6 +475,7 @@ module_policy_replaces_nfu_toml() {
         config.system.build.toplevel = pkgs.writeText "nfu-module-host" "host";
       };
     in {
+      nfu = import ./nfu.nix;
       nixosConfigurations.host = nixpkgs.lib.evalModules {
         modules = [ base nfu.nixosModules.default ./host.nix ];
       } // { inherit pkgs; };
@@ -514,24 +491,26 @@ EOF
 }
 EOF
   # Nothing of this policy works, so a run that used any of it would fail.
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "missing-input"
-
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-checks = false
-
-[packages]
-include = ["doesNotExist"]
-EOF
+  local unusable='{
+  targets.host = {
+    attr = "nixosConfigurations.host";
+    inputs.primary = "missing-input";
+    packages.include = [ "doesNotExist" ];
+  };
+}'
+  printf '%s\n' "$unusable" > "$dir/nfu.nix"
   printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
-  git -C "$dir" add flake.nix host.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix host.nix nfu.nix nfu.lock
   git -C "$dir" commit -q -m "chore: initial module fixture"
 
+  if (cd "$dir" && "$NFU_BIN" update >both.log 2>&1); then
+    echo "update accepted a policy in two places" >&2
+    return 1
+  fi
+  grep -qF 'Remove inputs, packages from nfu.targets.host, or set programs.nfu.enable = false' "$dir/both.log" ||
+    { cat "$dir/both.log" >&2; return 1; }
+
+  printf '{ targets.host.attr = "nixosConfigurations.host"; }\n' > "$dir/nfu.nix"
   (cd "$dir" && "$NFU_BIN" update -v >update.log 2>&1) || { cat "$dir/update.log" >&2; return 1; }
   grep -q 'policy from programs.nfu' "$dir/update.log"
   grep -q 'programs.nfu.packages.include' "$dir/update.log"
@@ -554,13 +533,14 @@ EOF
   grep -qF 'set programs.nfu.target = "host"' "$dir/mismatch.log" || { cat "$dir/mismatch.log" >&2; return 1; }
 
   printf '{ programs.nfu.enable = false; }\n' > "$dir/host.nix"
+  printf '%s\n' "$unusable" > "$dir/nfu.nix"
   if (cd "$dir" && "$NFU_BIN" update >disabled.log 2>&1); then
-    echo "update ignored nfu.toml although the module is disabled" >&2
+    echo "update ignored the entry although the module is disabled" >&2
     return 1
   fi
   grep -q 'missing-input' "$dir/disabled.log" || { cat "$dir/disabled.log" >&2; return 1; }
 
-  echo "module_policy_replaces_nfu_toml ok"
+  echo "one_policy_source_per_target ok"
 }
 
 nfu_lib_hosts_attrs_resolve() {
@@ -684,30 +664,22 @@ worktree_matches_nix_with_bracket_filenames() {
       pkgs = import nixpkgs { system = "$SYSTEM"; };
       hasBracket = builtins.pathExists (./. + "/host[1].nix");
     in {
+      nfu = import ./nfu.nix;
       packages."$SYSTEM".default = pkgs.writeText "nfu-bracket-\${if hasBracket then "present" else "absent"}" "ok";
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-
-[targets.default]
-type = "flake-attr"
-attr = "packages.$SYSTEM.default"
-checks = false
-
-[fallback]
-enable = false
-
-[packages]
-mode = "explicit"
-include = []
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.default = {
+    attr = "packages.$SYSTEM.default";
+    checks = false;
+    fallback.enable = false;
+  };
+}
 EOF
   printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
-  git -C "$dir" add flake.nix host1.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix host1.nix nfu.nix nfu.lock
   (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: initial bracket fixture"
@@ -785,6 +757,7 @@ EOF
       };
       pkgsWithoutOverlay = import nixpkgs { system = "$SYSTEM"; };
     in {
+      nfu = import ./nfu.nix;
       nixosConfigurations.withOverlay = {
         pkgs = pkgsWithOverlay;
         config.system.build.toplevel = pkgsWithOverlay.hello;
@@ -796,30 +769,24 @@ EOF
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-secondary = "stable"
-
-[targets.withOverlay]
-type = "nixos"
-attr = "nixosConfigurations.withOverlay"
-checks = false
-
-[targets.withoutOverlay]
-type = "nixos"
-attr = "nixosConfigurations.withoutOverlay"
-checks = false
-
-[fallback]
-enable = true
-order = ["primary", "secondary"]
-
-[packages]
-mode = "explicit"
-include = ["hello"]
+  cat > "$dir/nfu.nix" <<'EOF'
+let
+  host = name: {
+    attr = "nixosConfigurations.${name}";
+    inputs.secondary = "stable";
+    fallback.order = [
+      "primary"
+      "secondary"
+    ];
+    packages.include = [ "hello" ];
+  };
+in
+{
+  targets = {
+    withOverlay = host "withOverlay";
+    withoutOverlay = host "withoutOverlay";
+  };
+}
 EOF
   cat > "$dir/nfu.lock" <<'EOF'
 {
@@ -848,7 +815,7 @@ EOF
   "version": 1
 }
 EOF
-  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix nfu.nix nfu.lock
   (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: input provenance fixture"
@@ -1030,6 +997,7 @@ EOF
         ];
       };
     in {
+      nfu = import ./nfu.nix;
       homeConfigurations.user = evalHm // {
         pkgs = outerPkgs;
         activationPackage = evalHm.config.home.activationPackage;
@@ -1037,34 +1005,27 @@ EOF
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<'EOF'
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-secondary = "stable"
-
-[targets.user]
-type = "home-manager"
-attr = "homeConfigurations.user"
-checks = false
-
-[fallback]
-enable = true
-order = ["primary", "secondary"]
-
-[packages]
-mode = "auto"
+  cat > "$dir/nfu.nix" <<'EOF'
+{
+  targets.user = {
+    attr = "homeConfigurations.user";
+    inputs.secondary = "stable";
+    fallback.order = [
+      "primary"
+      "secondary"
+    ];
+    packages.mode = "auto";
+  };
+}
 EOF
   printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
-  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix nfu.nix nfu.lock
   (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: initial auto-discovery home target"
 
   if [ "$fallback" = last_known_good ]; then
-    sed -i.bak 's/"secondary"/"last_known_good"/;s/mode = "auto"/mode = "explicit"/' "$dir/nfu.toml"
-    echo 'include = ["hello"]' >> "$dir/nfu.toml"
+    sed -i.bak 's/^      "secondary"$/      "last_known_good"/;s/packages.mode = "auto";/packages.include = [ "hello" ];/' "$dir/nfu.nix"
     nix build --no-link --file "$primary_src/default.nix" --argstr system "$SYSTEM" hello
     (cd "$dir" && "$NFU_BIN" build --json) >/dev/null
     # Keep the approved path immutable while refreshing to a different tree.
@@ -1236,28 +1197,28 @@ EOF
           in mkTarget tagged._module.args.pkgs;
       };
     in {
+      nfu = import ./nfu.nix;
       homeConfigurations.user = mkTarget pkgs;
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<'EOF'
-version = 1
-[inputs]
-primary = "nixpkgs"
-secondary = "stable"
-[targets.user]
-type = "home-manager"
-attr = "homeConfigurations.user"
-checks = false
-[fallback]
-order = ["primary", "secondary"]
-[packages]
-mode = "auto"
+  cat > "$dir/nfu.nix" <<'EOF'
+{
+  targets.user = {
+    attr = "homeConfigurations.user";
+    inputs.secondary = "stable";
+    fallback.order = [
+      "primary"
+      "secondary"
+    ];
+    packages.mode = "auto";
+  };
+}
 EOF
   printf '"off"\n' > "$dir/broken.nix"
   printf '{"version":1,"targets":{}}\n' > "$dir/nfu.lock"
   cp "$dir/nfu.lock" "$TMP_ROOT/coverage-empty.lock"
-  git -C "$dir" add flake.nix nfu.toml nfu.lock broken.nix
+  git -C "$dir" add flake.nix nfu.nix nfu.lock broken.nix
   (cd "$dir" && nix flake lock)
   git -C "$dir" add flake.lock
   git -C "$dir" commit -qm "test: set up automatic package coverage"
@@ -1303,11 +1264,10 @@ PY
   for mode in explicit auto; do
     local rc=0
     if [ "$mode" = explicit ]; then
-      cp "$dir/nfu.toml" "$TMP_ROOT/coverage-auto.toml"
-      printf 'include = ["hello"]\n' >> "$dir/nfu.toml"
-      sed -i.bak 's/mode = "auto"/mode = "explicit"/' "$dir/nfu.toml"
+      cp "$dir/nfu.nix" "$TMP_ROOT/coverage-auto.nix"
+      sed -i.bak 's/packages.mode = "auto";/packages.include = [ "hello" ];/' "$dir/nfu.nix"
     else
-      cp "$TMP_ROOT/coverage-auto.toml" "$dir/nfu.toml"
+      cp "$TMP_ROOT/coverage-auto.nix" "$dir/nfu.nix"
     fi
     (cd "$dir" && "$NFU_BIN" build --json --out-link result) > "$TMP_ROOT/coverage-report" 2> "$TMP_ROOT/coverage-error" || rc=$?
     if [ "$rc" -ne 4 ] ||
@@ -1473,6 +1433,7 @@ PY
         ];
       };
     in {
+      nfu = import ./nfu.nix;
       nixosConfigurations.host = {
         inherit pkgs;
         config.system.build.toplevel = pkgs.hello;
@@ -1480,24 +1441,17 @@ PY
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-checks = false
-
-[fallback]
-enable = true
-order = ["primary", "cache:$cache_url"]
-
-[packages]
-mode = "explicit"
-include = ["hello"]
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.host = {
+    attr = "nixosConfigurations.host";
+    fallback.order = [
+      "primary"
+      "cache:$cache_url"
+    ];
+    packages.include = [ "hello" ];
+  };
+}
 EOF
   python3 - "$dir/flake.lock" "$dir/nfu.lock" "$dir/.git/nfu/release-cache.json" "$rev_a" "$primary_nar" "$rev_b" "$release_nar" "$REPO_ROOT/lib" "$nfu_nar" "$primary" "$release" <<'PY'
 import json, os, sys
@@ -1606,7 +1560,7 @@ with open(cache_path, "w", encoding="utf-8") as fh:
     json.dump(release_cache, fh, indent=2)
 PY
 
-  git -C "$dir" add flake.nix flake.lock nfu.toml nfu.lock
+  git -C "$dir" add flake.nix flake.lock nfu.nix nfu.lock
   git -C "$dir" commit -q -m "chore: release cache test fixture"
 
   cp "$dir/flake.lock" "$cache_root/flake.lock.before"
@@ -1779,6 +1733,7 @@ substituters = http://127.0.0.1:$(cat "$root/port")"
   outputs = { nixpkgs, ... }:
     let pkgs = import nixpkgs { localSystem.system = "$SYSTEM"; };
     in {
+      nfu = import ./nfu.nix;
       nixosConfigurations.host = {
         inherit pkgs;
         config.system.build.toplevel = pkgs.hello;
@@ -1786,27 +1741,17 @@ substituters = http://127.0.0.1:$(cat "$root/port")"
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-
-[targets.host]
-type = "nixos"
-attr = "nixosConfigurations.host"
-checks = false
-
-[fallback]
-enable = true
-order = ["primary"]
-
-[packages]
-mode = "explicit"
-include = ["hello"]
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.host = {
+    attr = "nixosConfigurations.host";
+    fallback.order = [ "primary" ];
+    packages.include = [ "hello" ];
+  };
+}
 EOF
   printf '{\n  "targets": {},\n  "version": 1\n}\n' > "$dir/nfu.lock"
-  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix nfu.nix nfu.lock
   (cd "$dir" && nix flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: flaky cache fixture"
@@ -1890,27 +1835,34 @@ EOF
         overlays = [ (nfu.lib.mkOverlay { inherit inputs; lockFile = ./nfu.lock; target = "default"; }) ];
       };
     in {
+      nfu = import ./nfu.nix;
       packages.$SYSTEM = { inherit (pkgs) p q r; default = pkgs.p; };
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-[inputs]
-primary = "nixpkgs"
-secondary = "stable"
-[targets.default]
-type = "flake-attr"
-attr = "packages.$SYSTEM.default"
-pkgs_attr = "packages.$SYSTEM"
-checks = false
-[fallback]
-order = ["primary", "secondary"]
-[packages]
-include = ["p", "q", "r"]
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.default = {
+    attr = "packages.$SYSTEM.default";
+    pkgsAttr = "packages.$SYSTEM";
+    checks = false;
+    inputs.secondary = "stable";
+    fallback.order = [
+      "primary"
+      "secondary"
+    ];
+    packages = {
+      include = [
+        "p"
+        "q"
+        "r"
+      ];
+    };
+  };
+}
 EOF
   printf '{"version":1,"targets":{}}\n' > "$dir/nfu.lock"
-  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix nfu.nix nfu.lock
   (cd "$dir" && nix flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: dependents fixture"
@@ -1930,7 +1882,7 @@ EOF
   done
 
   # One of the ways out that the message offers.
-  printf '[packages.policy.p]\nallow_local_build = true\n' >> "$dir/nfu.toml"
+  sed -i 's/^    packages = {$/&\n      policy.p.allowLocalBuild = true;/' "$dir/nfu.nix"
   git -C "$dir" commit -q -am "chore: allow building p"
   (cd "$dir" && "$NFU_BIN" update && "$NFU_BIN" build) >"$root/update.log" 2>&1 || {
     cat "$root/update.log" >&2
@@ -1958,30 +1910,22 @@ a_lock_from_another_version_is_replaced_by_the_printed_command() {
         overlays = [ ((import nfu).mkOverlay { inherit inputs; lockFile = ./nfu.lock; target = "default"; }) ];
       };
     in {
+      nfu = import ./nfu.nix;
       packages."$SYSTEM".default = pkgs.writeText "nfu-old-lock" "ok";
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "nixpkgs"
-
-[targets.default]
-type = "flake-attr"
-attr = "packages.$SYSTEM.default"
-checks = false
-
-[fallback]
-enable = false
-
-[packages]
-mode = "explicit"
-include = []
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.default = {
+    attr = "packages.$SYSTEM.default";
+    checks = false;
+    fallback.enable = false;
+  };
+}
 EOF
   printf '{"overrides":{"hello":{"input":"nixpkgs","reason":"cache-miss","source":"input"}},"version":1}\n' > "$dir/nfu.lock"
-  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix nfu.nix nfu.lock
   (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: a lock in the old format"
@@ -2077,33 +2021,35 @@ EOF
         ];
       };
     in {
+      nfu = import ./nfu.nix;
       legacyPackages.$SYSTEM = { desktop = pkgsFor "desktop"; laptop = pkgsFor "laptop"; };
       packages.$SYSTEM = { desktop = (pkgsFor "desktop").a; laptop = (pkgsFor "laptop").a; };
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-[inputs]
-primary = "nixpkgs"
-secondary = "stable"
-[targets.desktop]
-type = "flake-attr"
-attr = "packages.$SYSTEM.desktop"
-pkgs_attr = "legacyPackages.$SYSTEM.desktop"
-checks = false
-[targets.laptop]
-type = "flake-attr"
-attr = "packages.$SYSTEM.laptop"
-pkgs_attr = "legacyPackages.$SYSTEM.laptop"
-checks = false
-[fallback]
-order = ["primary", "secondary"]
-[packages]
-include = ["a"]
+  cat > "$dir/nfu.nix" <<EOF
+let
+  target = name: {
+    attr = "packages.$SYSTEM.\${name}";
+    pkgsAttr = "legacyPackages.$SYSTEM.\${name}";
+    checks = false;
+    inputs.secondary = "stable";
+    fallback.order = [
+      "primary"
+      "secondary"
+    ];
+    packages.include = [ "a" ];
+  };
+in
+{
+  targets = {
+    desktop = target "desktop";
+    laptop = target "laptop";
+  };
+}
 EOF
   printf '{"targets":{},"version":1}\n' > "$dir/nfu.lock"
-  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix nfu.nix nfu.lock
   (cd "$dir" && nix flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: two targets"
@@ -2206,28 +2152,34 @@ EOF
         overlays = [ ((import nfu).mkOverlay { inherit inputs; target = "desktop"; lockFile = ./nfu.lock; }) ];
       };
     in {
+      nfu = import ./nfu.nix;
       legacyPackages.$SYSTEM.desktop = pkgs;
       packages.$SYSTEM.desktop = pkgs.good;
     };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-[inputs]
-primary = "nixpkgs"
-secondary = "stable"
-[targets.desktop]
-type = "flake-attr"
-attr = "packages.$SYSTEM.desktop"
-pkgs_attr = "legacyPackages.$SYSTEM.desktop"
-checks = false
-[fallback]
-order = ["primary", "secondary", "build"]
-[packages]
-include = ["good", "typed", "picky"]
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.desktop = {
+    attr = "packages.$SYSTEM.desktop";
+    pkgsAttr = "legacyPackages.$SYSTEM.desktop";
+    checks = false;
+    inputs.secondary = "stable";
+    fallback.order = [
+      "primary"
+      "secondary"
+      "build"
+    ];
+    packages.include = [
+      "good"
+      "typed"
+      "picky"
+    ];
+  };
+}
 EOF
   printf '{"targets":{},"version":1}\n' > "$dir/nfu.lock"
-  git -C "$dir" add flake.nix nfu.toml nfu.lock
+  git -C "$dir" add flake.nix nfu.nix nfu.lock
   (cd "$dir" && nix flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: packages that do not evaluate"
@@ -2287,6 +2239,7 @@ an_input_with_uncommitted_changes_fails_the_update() (
   inputs.b.url = "git+file://$root/b";
 
   outputs = { a, ... }: {
+    nfu = import ./nfu.nix;
     packages."$SYSTEM".default = derivation {
       name = "nfu-dirty-input-\${a.name}"; system = "$SYSTEM";
       builder = "/bin/sh"; args = [ "-c" "echo ok > \$out" ];
@@ -2294,21 +2247,17 @@ an_input_with_uncommitted_changes_fails_the_update() (
   };
 }
 EOF
-  cat > "$dir/nfu.toml" <<EOF
-version = 1
-
-[inputs]
-primary = "a"
-
-[targets.default]
-type = "flake-attr"
-attr = "packages.$SYSTEM.default"
-checks = false
-
-[fallback]
-enable = false
+  cat > "$dir/nfu.nix" <<EOF
+{
+  targets.default = {
+    attr = "packages.$SYSTEM.default";
+    checks = false;
+    inputs.primary = "a";
+    fallback.enable = false;
+  };
+}
 EOF
-  git -C "$dir" add flake.nix nfu.toml
+  git -C "$dir" add flake.nix nfu.nix
   (cd "$dir" && nix flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: init"
@@ -2356,11 +2305,470 @@ EOF
   echo "an_input_with_uncommitted_changes_fails_the_update ok"
 )
 
+# The lines of a printed snippet from the line `$2` to the line `$3`, without
+# the indentation of the snippet.
+snippet_block() {
+  python3 - "$@" <<'PY'
+import sys
+path, start, end = sys.argv[1:]
+with open(path, encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+begin = next(i for i, line in enumerate(lines) if line == "   " + start)
+stop = next(i for i in range(begin, len(lines)) if lines[i] == "   " + end)
+print("\n".join(line[3:] for line in lines[begin : stop + 1]))
+PY
+}
+
+# Pastes what `nfu init` prints into a flake of each kind and evaluates the
+# result. Real NixOS; nix-darwin and Home Manager are stood in for by the
+# module system, with the arguments that they take.
+init_snippets_evaluate() (
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local root="$TMP_ROOT/snippets" kind
+  for kind in nixos darwin home; do
+    local dir="$root/$kind"
+    init_git_repo "$dir"
+    cat >"$dir/machine.nix" <<'EOF'
+{
+  boot.isContainer = true;
+  nixpkgs.hostPlatform = "x86_64-linux";
+  system.stateVersion = "25.05";
+}
+EOF
+    # The parts of nix-darwin and Home Manager that the nfu modules use.
+    cat >"$dir/stubs.nix" <<'EOF'
+{ nixpkgs, system }:
+let
+  inherit (nixpkgs) lib;
+  list = lib.mkOption {
+    type = lib.types.listOf lib.types.unspecified;
+    default = [ ];
+  };
+in
+{
+  darwinSystem =
+    {
+      specialArgs ? { },
+      modules,
+    }:
+    let
+      eval = lib.evalModules {
+        inherit specialArgs;
+        modules = [
+          (
+            { config, ... }:
+            {
+              options.environment.systemPackages = list;
+              options.nixpkgs.overlays = list;
+              options.assertions = list;
+              config._module.args.pkgs = import nixpkgs {
+                inherit system;
+                inherit (config.nixpkgs) overlays;
+              };
+            }
+          )
+        ]
+        ++ modules;
+      };
+      inherit (eval._module.args) pkgs;
+    in
+    eval
+    // {
+      inherit pkgs;
+      system = pkgs.writeText "nfu-darwin" "ok";
+    };
+  homeManagerConfiguration =
+    {
+      pkgs,
+      extraSpecialArgs ? { },
+      modules,
+    }:
+    lib.evalModules {
+      specialArgs = extraSpecialArgs;
+      modules = [
+        {
+          options.home.packages = list;
+          options.warnings = list;
+          config._module.args.pkgs = pkgs;
+        }
+      ]
+      ++ modules;
+    }
+    // {
+      inherit pkgs;
+      activationPackage = pkgs.writeText "nfu-home" "ok";
+    };
+}
+EOF
+
+    # $1: the input, $2: the arguments of outputs, $3: the special arguments,
+    # $4: the module, $5: the targets, $6: the overlay of `pkgs`.
+    write_flake() {
+      local host
+      case "$kind" in
+        nixos) host="nixosConfigurations.host = nixpkgs.lib.nixosSystem {
+        $3
+        modules = [
+          ./machine.nix
+          $4
+        ];
+      };" ;;
+        darwin) host="darwinConfigurations.host = (import ./stubs.nix { inherit nixpkgs; system = \"$SYSTEM\"; }).darwinSystem {
+        $3
+        modules = [
+          $4
+        ];
+      };" ;;
+        home) host="homeConfigurations.\"user@host\" = (import ./stubs.nix { inherit nixpkgs; system = \"$SYSTEM\"; }).homeManagerConfiguration {
+        pkgs = import nixpkgs {
+          system = \"$SYSTEM\";
+          overlays = [
+            $6
+          ];
+        };
+        $3
+        modules = [
+          $4
+        ];
+      };" ;;
+      esac
+      cat >"$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs.url = "path:$NIXPKGS_PATH";
+  $1
+
+  outputs =
+    $2
+    {
+      $host
+
+      $5
+    };
+}
+EOF
+    }
+
+    write_flake "" '{ self, nixpkgs, ... }@inputs:' "" "" "" ""
+    git -C "$dir" add flake.nix machine.nix stubs.nix
+    (cd "$dir" && nix flake lock) >/dev/null 2>&1
+
+    local target=host call=nixosSystem special=specialArgs section=nixosConfigurations.host
+    local -a args=()
+    case "$kind" in
+      darwin)
+        call=darwinSystem section=darwinConfigurations.host
+        args=(--mode explicit)
+        ;;
+      home)
+        target=user@host call=homeManagerConfiguration special=extraSpecialArgs
+        section='homeConfigurations."user@host"'
+        args=(--mode explicit)
+        ;;
+    esac
+    (cd "$dir" && "$NFU_BIN" init --target "$target" ${args[@]+"${args[@]}"}) >"$root/$kind.out"
+    grep -qF "in the call of $call:" "$root/$kind.out"
+
+    local input special_args module targets overlay=""
+    input="$(snippet_block "$root/$kind.out" 'inputs.nfu = {' '};' |
+      sed "s|\"github:rodrgz/nfu\"|\"path:$REPO_SOURCE\"|")"
+    special_args="$(snippet_block "$root/$kind.out" "$special = { inherit inputs; };" "$special = { inherit inputs; };")"
+    module="$(snippet_block "$root/$kind.out" '(' ')')"
+    targets="$(snippet_block "$root/$kind.out" 'nfu.targets = nfu.lib.hosts self;' 'nfu.targets = nfu.lib.hosts self;')"
+    if [ "$kind" = home ]; then
+      overlay="$(snippet_block "$root/$kind.out" '(inputs.nfu.lib.mkOverlay {' '})')"
+    fi
+    write_flake "$input" '{ self, nixpkgs, nfu, ... }@inputs:' "$special_args" "$module" "$targets" "$overlay"
+
+    git -C "$dir" add flake.nix nfu.lock
+    (cd "$dir" && nix flake lock) >/dev/null 2>&1
+    git -C "$dir" add flake.lock
+    git -C "$dir" commit -q -m "chore: paste the snippet"
+
+    local found
+    found="$(cd "$dir" && nix eval --json '.#.nfu.targets')"
+    python3 - "$found" "$target" "$section" <<'PY'
+import json, sys
+assert json.loads(sys.argv[1]) == {sys.argv[2]: {"attr": sys.argv[3]}}, sys.argv[1]
+PY
+    # The module takes the policy that was printed, and the overlay applies.
+    found="$(cd "$dir" && nix eval --json ".#$section.config.programs.nfu._internal.spec.packages.mode")"
+    case "$kind" in
+      nixos) [ "$found" = '"auto"' ] ;;
+      *) [ "$found" = '"explicit"' ] ;;
+    esac
+    (cd "$dir" && nix eval --raw ".#$section.pkgs.hello.name") >/dev/null
+    (cd "$dir" && "$NFU_BIN" update --locked -v) >"$root/$kind.update" 2>&1 || {
+      cat "$root/$kind.update" >&2
+      return 1
+    }
+    grep -qF 'policy from programs.nfu' "$root/$kind.update"
+  done
+
+  # A flake output: the printed overlay and entry.
+  local dir="$root/attr"
+  init_git_repo "$dir"
+  write_attr_flake() {
+    cat >"$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs.url = "path:$NIXPKGS_PATH";
+  $1
+
+  outputs =
+    $2
+    let
+      pkgs = import nixpkgs {
+        system = "$SYSTEM";
+        overlays = [
+          $3
+        ];
+      };
+    in
+    {
+      packages.$SYSTEM.default = pkgs.writeText "nfu-snippet" "ok";
+
+      $4
+    };
+}
+EOF
+  }
+  write_attr_flake "" '{ nixpkgs, ... }@inputs:' "" ""
+  git -C "$dir" add flake.nix
+  (cd "$dir" && "$NFU_BIN" init --attr "packages.$SYSTEM.default" --pkgs-attr "packages.$SYSTEM") >"$root/attr.out"
+  local input overlay entry
+  input="$(snippet_block "$root/attr.out" 'inputs.nfu = {' '};' |
+    sed "s|\"github:rodrgz/nfu\"|\"path:$REPO_SOURCE\"|")"
+  overlay="$(snippet_block "$root/attr.out" '(inputs.nfu.lib.mkOverlay {' '})')"
+  entry="$(snippet_block "$root/attr.out" 'nfu.targets.default = {' '};')"
+  write_attr_flake "$input" '{ nixpkgs, nfu, ... }@inputs:' "$overlay" "$entry"
+  git -C "$dir" add flake.nix nfu.lock
+  (cd "$dir" && nix flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: paste the entry"
+  (cd "$dir" && "$NFU_BIN" update --locked && "$NFU_BIN" build) >"$root/attr.update" 2>&1 || {
+    cat "$root/attr.update" >&2
+    return 1
+  }
+
+  echo "init_snippets_evaluate ok"
+)
+
+# A flake for the cases below, with what the caller puts in its outputs.
+write_output_flake() {
+  local dir="$1" outputs="$2"
+  cat >"$dir/flake.nix" <<EOF
+{
+  inputs.nixpkgs.url = "path:$NIXPKGS_PATH";
+
+  outputs =
+    { nixpkgs, ... }:
+    let
+      pkgs = import nixpkgs { system = "$SYSTEM"; };
+    in
+    {
+      $outputs
+    };
+}
+EOF
+}
+
+# `.#nfu` is a package named nfu when there is one; the output is `.#.nfu`.
+the_output_is_read_past_a_package_named_nfu() (
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local dir="$TMP_ROOT/named-nfu"
+  init_git_repo "$dir"
+  write_output_flake "$dir" "packages.$SYSTEM.default = pkgs.writeText \"nfu-output\" \"ok\";
+      packages.$SYSTEM.nfu = pkgs.writeText \"a-package-named-nfu\" \"ok\";
+      nfu.targets.default.attr = \"packages.$SYSTEM.default\";"
+  git -C "$dir" add flake.nix
+  (cd "$dir" && "$NFU_BIN" init) >/dev/null 2>&1
+  git -C "$dir" add nfu.lock
+  git -C "$dir" commit -q -m "chore: a package named nfu"
+
+  (cd "$dir" && "$NFU_BIN" update && "$NFU_BIN" build) >"$dir.log" 2>&1 || {
+    cat "$dir.log" >&2
+    return 1
+  }
+  [ "$(cd "$dir" && nix eval --raw '.#nfu.name')" = a-package-named-nfu ]
+
+  echo "the_output_is_read_past_a_package_named_nfu ok"
+)
+
+a_broken_host_does_not_stop_the_others() (
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local dir="$TMP_ROOT/broken-host"
+  init_git_repo "$dir"
+  cat >"$dir/flake.nix" <<EOF
+{
+  inputs = {
+    nixpkgs.url = "path:$NIXPKGS_PATH";
+    nfu = {
+      url = "path:$REPO_SOURCE";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      nfu,
+    }:
+    let
+      pkgs = import nixpkgs { system = "$SYSTEM"; };
+    in
+    {
+      nixosConfigurations.host = {
+        inherit pkgs;
+        config.system.build.toplevel = pkgs.writeText "nfu-good-host" "ok";
+      };
+      nixosConfigurations.broken = throw "this host is broken";
+      nfu.targets = nfu.lib.hosts self;
+    };
+}
+EOF
+  printf '{"targets":{},"version":1}\n' >"$dir/nfu.lock"
+  git -C "$dir" add flake.nix nfu.lock
+  (cd "$dir" && nix flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: a good and a broken host"
+
+  (cd "$dir" && "$NFU_BIN" update --target host && "$NFU_BIN" build --target host) >"$dir.log" 2>&1 || {
+    cat "$dir.log" >&2
+    return 1
+  }
+  git -C "$dir" add flake.lock nfu.lock
+  local command
+  for command in "update" "update --target broken" "build --target broken"; do
+    # shellcheck disable=SC2086
+    if (cd "$dir" && "$NFU_BIN" $command) >"$dir.log" 2>&1; then
+      echo "$command should have failed on the broken host" >&2
+      return 1
+    fi
+    grep -qF "this host is broken" "$dir.log" || { cat "$dir.log" >&2; return 1; }
+    git -C "$dir" diff --quiet
+  done
+
+  echo "a_broken_host_does_not_stop_the_others ok"
+)
+
+# Every way in which the output can't be read keeps both locks, and `status`
+# still reports them.
+an_unreadable_output_keeps_the_locks() (
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local dir="$TMP_ROOT/unreadable-output" log="$TMP_ROOT/unreadable-output.log"
+  local packages="packages.$SYSTEM.default = pkgs.writeText \"nfu-output\" \"ok\";"
+  local output="nfu.targets.default.attr = \"packages.$SYSTEM.default\";"
+  init_git_repo "$dir"
+  write_output_flake "$dir" "$packages
+      $output"
+  printf '{"targets":{},"version":1}\n' >"$dir/nfu.lock"
+  git -C "$dir" add flake.nix nfu.lock
+  (cd "$dir" && nix flake lock) >/dev/null 2>&1
+  git -C "$dir" add flake.lock
+  git -C "$dir" commit -q -m "chore: readable output"
+  (cd "$dir" && "$NFU_BIN" build) >"$log" 2>&1 || { cat "$log" >&2; return 1; }
+  printf '{"targets":{"default":{"overrides":{"hello":{"input":"nixpkgs","reason":"cache-miss","source":"input"}},"primary":"nixpkgs"}},"version":1}\n' >"$dir/nfu.lock"
+  cp "$dir/flake.lock" "$log.flake.lock"
+  cp "$dir/nfu.lock" "$log.nfu.lock"
+
+  # The output, and the whole function of the outputs, whose failure Nix
+  # reports as a missing attribute.
+  local broken message command expected
+  for broken in output function; do
+    if [ "$broken" = output ]; then
+      write_output_flake "$dir" "$packages
+      nfu = throw \"the output is broken\";"
+      message="the output is broken"
+    else
+      write_output_flake "$dir" "$packages
+      $output"
+      sed -i 's/^    let$/    builtins.seq (1 + "a") (\n    let/; s/^    };$/    });/' "$dir/flake.nix"
+      message="to an integer"
+    fi
+    for command in "update" "update --locked" "update --dry-run" "build"; do
+      # shellcheck disable=SC2086
+      if (cd "$dir" && "$NFU_BIN" $command) >"$log" 2>&1; then
+        echo "$command should have failed with a broken $broken" >&2
+        return 1
+      fi
+      if ! grep -qF "$message" "$log" || grep -qF 'has no `nfu` output' "$log"; then
+        cat "$log" >&2
+        return 1
+      fi
+      cmp "$dir/flake.lock" "$log.flake.lock"
+      cmp "$dir/nfu.lock" "$log.nfu.lock"
+    done
+    (cd "$dir" && "$NFU_BIN" status) >"$log" 2>&1 || { cat "$log" >&2; return 1; }
+    for expected in "Lock pair: unknown" "The configuration could not be read:" "$message" "hello" "Last successful build: 2"; do
+      grep -qF "$expected" "$log" || { echo "missing $expected" >&2; cat "$log" >&2; return 1; }
+    done
+  done
+
+  write_output_flake "$dir" "$packages"
+  for command in "update --locked" "status"; do
+    # shellcheck disable=SC2086
+    if (cd "$dir" && "$NFU_BIN" $command) >"$log" 2>&1; then
+      echo "$command should have failed without an output" >&2
+      return 1
+    fi
+    grep -qF 'nfu.targets = nfu.lib.hosts self;' "$log" || { cat "$log" >&2; return 1; }
+    cmp "$dir/nfu.lock" "$log.nfu.lock"
+  done
+
+  write_output_flake "$dir" "$packages
+      $output"
+  rm "$dir/flake.lock"
+  (cd "$dir" && "$NFU_BIN" status) >"$log" 2>&1 || { cat "$log" >&2; return 1; }
+  grep -qF "Lock pair: missing" "$log" || { cat "$log" >&2; return 1; }
+  grep -qF "The configuration could not be read:" "$log" || { cat "$log" >&2; return 1; }
+  test ! -e "$dir/flake.lock"
+
+  echo "an_unreadable_output_keeps_the_locks ok"
+)
+
+a_preview_is_reused_without_a_flake_lock() (
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local dir="$TMP_ROOT/preview-no-lock"
+  init_git_repo "$dir"
+  write_output_flake "$dir" "packages.$SYSTEM.default = pkgs.writeText \"nfu-output\" \"ok\";
+      nfu.targets.default.attr = \"packages.$SYSTEM.default\";"
+  printf '{"targets":{},"version":1}\n' >"$dir/nfu.lock"
+  git -C "$dir" add flake.nix nfu.lock
+  git -C "$dir" commit -q -m "chore: no flake.lock"
+
+  (cd "$dir" && "$NFU_BIN" update --dry-run) >/dev/null
+  test ! -e "$dir/flake.lock"
+  local report
+  report="$(cd "$dir" && "$NFU_BIN" update --json)"
+  python3 - "$report" <<'PY'
+import json, sys
+assert json.loads(sys.argv[1])["previewReused"] is True, sys.argv[1]
+PY
+  test -f "$dir/flake.lock"
+
+  echo "a_preview_is_reused_without_a_flake_lock ok"
+)
+
 run_case() {
   local name="$1"
   case "$name" in
     update_allows_ifd_by_default)
       update_allows_ifd_by_default
+      ;;
+    init_snippets_evaluate)
+      init_snippets_evaluate
+      ;;
+    the_output_is_read_past_a_package_named_nfu)
+      the_output_is_read_past_a_package_named_nfu
+      ;;
+    a_broken_host_does_not_stop_the_others)
+      a_broken_host_does_not_stop_the_others
+      ;;
+    an_unreadable_output_keeps_the_locks)
+      an_unreadable_output_keeps_the_locks
+      ;;
+    a_preview_is_reused_without_a_flake_lock)
+      a_preview_is_reused_without_a_flake_lock
       ;;
     packages_that_do_not_evaluate_fall_back)
       packages_that_do_not_evaluate_fall_back
@@ -2386,8 +2794,8 @@ run_case() {
     standalone_example_workflow)
       standalone_example_workflow
       ;;
-    module_policy_replaces_nfu_toml)
-      module_policy_replaces_nfu_toml
+    one_policy_source_per_target)
+      one_policy_source_per_target
       ;;
     nfu_lib_hosts_attrs_resolve)
       nfu_lib_hosts_attrs_resolve

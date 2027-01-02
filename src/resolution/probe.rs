@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::lockfile::{FlakeLock, LockfileError, OverrideEntry, OverrideReason, OverrideSource};
 use crate::policy::{
     CacheUrl, DiscoveredPackages, EffectivePolicy, FallbackStep, ManagedPackage, PackageMode,
-    PackagesConfig, PolicyError, RepoConfig, TargetConfig, TargetType,
+    PackagesConfig, PolicyError, TargetConfig, TargetType,
 };
 
 use crate::shared::failure::FailureKind;
@@ -206,27 +206,37 @@ pub(super) fn package_probe_installables(
     }
 }
 
+/// The policy of a target, from its one source: the module when the target
+/// enables it, and else its entry in `nfu.targets`.
 pub(crate) fn resolve_effective_policy(
     nix: &dyn PackageDiscoveryPort,
     wt_path: &Path,
-    config: &RepoConfig,
     target: &TargetConfig,
 ) -> std::result::Result<EffectivePolicy, NixFailure> {
-    if let Some(spec_json) = nix.try_eval_module_spec(wt_path, target)? {
-        EffectivePolicy::from_nix_spec(&spec_json, &target.name).map_err(|e| {
-            let msg = e.to_string();
-            NixFailure {
-                kind: NixFailureKind::EvalOrBuildFailure,
-                command: "parse programs.nfu._internal.spec".to_string(),
-                exit_code: Some(0),
-                stdout: String::new(),
-                stderr: msg.clone(),
-                summary: msg,
-            }
-        })
-    } else {
-        Ok(config.toml_policy())
+    let Some(spec_json) = nix.try_eval_module_spec(wt_path, target)? else {
+        return Ok(target.entry_policy());
+    };
+    if !target.entry.keys.is_empty() {
+        let name = &target.name;
+        let keys = target.entry.keys.join(", ");
+        return Err(NixFailure::validation(
+            "read the policy of the target",
+            format!(
+                "target '{name}' has a policy in two places: its configuration enables programs.nfu, and nfu.targets.{name} in flake.nix sets {keys}. Remove {keys} from nfu.targets.{name}, or set programs.nfu.enable = false in the configuration"
+            ),
+        ));
     }
+    EffectivePolicy::from_nix_spec(&spec_json, &target.name).map_err(|e| {
+        let msg = e.to_string();
+        NixFailure {
+            kind: NixFailureKind::EvalOrBuildFailure,
+            command: "parse programs.nfu._internal.spec".to_string(),
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: msg.clone(),
+            summary: msg,
+        }
+    })
 }
 
 pub(crate) fn discover_packages(
@@ -575,7 +585,7 @@ pub(crate) fn verify_combined_binaries(
             _ => ("the overrides of", "the overridden package".to_owned()),
         };
         let headline = format!(
-            "package '{attr}' would need a local build with {one_of}{noun} {named} applied ({drvs}); set allow_local_build for '{attr}', or stop managing '{attr}' or {other}",
+            "package '{attr}' would need a local build with {one_of}{noun} {named} applied ({drvs}); set allowLocalBuild for '{attr}', or stop managing '{attr}' or {other}",
             attr = package.attr,
             drvs = drv_short_names(&builds, 4),
         );

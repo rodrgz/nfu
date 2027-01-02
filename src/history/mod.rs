@@ -1,6 +1,6 @@
 //! Approved-build ledger and its in-memory lookup index.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::lockfile::{LockedSource, OverrideEntry, OverrideSource};
 use crate::shared::failure::FailureKind;
@@ -168,6 +168,8 @@ pub(crate) trait HistoryReadPort {
         package: &str,
     ) -> Result<Option<LockedSource>>;
     fn latest_for_target(&self, target: &str) -> Result<Option<ApprovedBuildRecord>>;
+    /// The targets that have an approved build.
+    fn targets(&self) -> Result<BTreeSet<String>>;
     fn validation(
         &self,
         target: &str,

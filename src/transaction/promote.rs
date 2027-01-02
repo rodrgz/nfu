@@ -127,7 +127,7 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
     })
 }
 
-pub(super) fn restore_after_failed_write(
+fn restore_after_failed_write(
     repo: &impl GitWorkspacePort,
     path: &Path,
     original: Option<&[u8]>,
