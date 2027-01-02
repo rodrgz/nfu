@@ -16,6 +16,11 @@ impl CacheUrl {
         valid_cache(raw).then(|| Self(raw.to_owned()))
     }
 
+    /// The public cache of the official channels.
+    pub(crate) fn nixos_org() -> Self {
+        Self("https://cache.nixos.org".to_owned())
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }

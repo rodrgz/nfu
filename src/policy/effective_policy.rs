@@ -319,6 +319,10 @@ mod tests {
     use super::*;
     use crate::policy::{CacheUrl, FallbackStep::*, PackageMode, TargetType};
 
+    fn nixos_org_cache() -> FallbackStep {
+        Cache(CacheUrl::parse("https://cache.nixos.org").unwrap())
+    }
+
     fn config(fallback: &str) -> Result<RepoConfig> {
         RepoConfig::parse_toml(&format!(
             r#"
@@ -479,7 +483,10 @@ attr = "nixosConfigurations.host"
         );
         let policy = EffectivePolicy::from_nix_spec(&spec, &base).unwrap();
         assert!(policy.fallback.enable);
-        assert_eq!(policy.fallback_steps(), [LastKnownGood, Secondary]);
+        assert_eq!(
+            policy.fallback_steps(),
+            [nixos_org_cache(), LastKnownGood, Secondary]
+        );
     }
 
     #[test]
@@ -615,13 +622,13 @@ attr = "nixosConfigurations.host"
             );
         }
 
-        // Omitted order with secondary configured -> [LastKnownGood, Secondary]
+        // Omitted order with secondary configured -> [Cache, LastKnownGood, Secondary]
         assert_eq!(
             base.fallback_policy().fallback_steps(),
-            vec![LastKnownGood, Secondary]
+            vec![nixos_org_cache(), LastKnownGood, Secondary]
         );
 
-        // Omitted order without secondary (or secondary = "") -> [LastKnownGood]
+        // Omitted order without secondary (or secondary = "") -> [Cache, LastKnownGood]
         let no_secondary = RepoConfig::parse_toml(
             r#"
 [inputs]
@@ -635,7 +642,7 @@ attr = "nixosConfigurations.host"
         .unwrap();
         assert_eq!(
             no_secondary.fallback_policy().fallback_steps(),
-            vec![LastKnownGood]
+            vec![nixos_org_cache(), LastKnownGood]
         );
 
         // Nix module overrides secondary = null and order = null -> clears inherited order/secondary
@@ -651,7 +658,10 @@ attr = "nixosConfigurations.host"
         .unwrap();
         assert_eq!(cleared.inputs.secondary, None);
         assert_eq!(cleared.fallback.order, None);
-        assert_eq!(cleared.fallback_steps(), vec![LastKnownGood]);
+        assert_eq!(
+            cleared.fallback_steps(),
+            vec![nixos_org_cache(), LastKnownGood]
+        );
 
         // fallback.enable = false -> nothing after primary
         let disabled = config("enable = false").unwrap();

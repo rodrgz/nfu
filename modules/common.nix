@@ -84,8 +84,8 @@ in
           Ordered package attempts starting with primary. Subsequent entries
           may be cache:<url>, last_known_good, secondary or build.
           Leave null to inherit the TOML order or default to
-          ["primary", "last_known_good", "secondary"] when inputs.secondary is
-          configured (otherwise ["primary", "last_known_good"]).
+          ["primary", "cache:https://cache.nixos.org", "last_known_good"],
+          followed by "secondary" when inputs.secondary is configured.
         '';
       };
 

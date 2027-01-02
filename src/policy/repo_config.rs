@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::effective_policy::EffectivePolicy;
 use super::target::{TargetConfig, TargetType};
-use super::{FallbackOrder, FallbackStep, PolicyError, Result};
+use super::{CacheUrl, FallbackOrder, FallbackStep, PolicyError, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,11 +47,14 @@ impl FallbackConfig {
         if let Some(order) = &self.order {
             return order.steps().to_vec();
         }
+        let mut steps = vec![
+            FallbackStep::Cache(CacheUrl::nixos_org()),
+            FallbackStep::LastKnownGood,
+        ];
         if has_secondary {
-            vec![FallbackStep::LastKnownGood, FallbackStep::Secondary]
-        } else {
-            vec![FallbackStep::LastKnownGood]
+            steps.push(FallbackStep::Secondary);
         }
+        steps
     }
 }
 

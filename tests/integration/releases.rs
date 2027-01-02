@@ -1,6 +1,11 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
-use super::harness::{archive_fixture, history_path, nix_calls, rewrite_config, success};
+use serde_json::json;
+
+use super::harness::{
+    TestHarness, archive_fixture, history_path, make_flake_lock, nix_calls, rewrite_config, success,
+};
 
 #[test]
 fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
@@ -67,6 +72,76 @@ fn archive_requires_remote_dependencies_and_validates_before_reusing_a_pin() {
         reused.contains("last-known-good") && reused.contains(&"c".repeat(40)),
         "{reused}"
     );
+}
+
+#[test]
+fn default_order_skips_the_cache_step_without_an_official_channel() {
+    for (name, owner, branch, skipped) in [
+        (
+            "no-ref",
+            "NixOS",
+            None,
+            "missing original channel reference",
+        ),
+        (
+            "fork",
+            "someone",
+            Some("nixos-unstable"),
+            "unsupported source",
+        ),
+        (
+            "branch",
+            "NixOS",
+            Some("master"),
+            "unsupported or ambiguous channel",
+        ),
+    ] {
+        let h = TestHarness::new(name);
+        let curl = h.bin_dir.join("curl");
+        let queried = h.state_dir.join("unexpected-archive");
+        fs::write(
+            &curl,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", queried.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let next_lock = |rev: &str| {
+            let mut lock: serde_json::Value =
+                serde_json::from_str(&make_flake_lock(rev, "sha256-next=", "other-next")).unwrap();
+            let node = &mut lock["nodes"]["nixpkgs_3"];
+            node["locked"]["owner"] = json!(owner);
+            node["original"] = json!({"type": "github", "owner": owner, "repo": "nixpkgs"});
+            if let Some(branch) = branch {
+                node["original"]["ref"] = json!(branch);
+            }
+            h.set_state(
+                "next-flake.lock",
+                &serde_json::to_string_pretty(&lock).unwrap(),
+            );
+        };
+
+        next_lock("rev-A");
+        success(h.run_nfu(&["update"]));
+        success(h.run_nfu(&["build", "--json"]));
+        next_lock("rev-B");
+        h.set_state("rule-rev-B:primary", "cache-miss");
+        let out = h.run_nfu(&["update", "-v"]);
+        let diagnostics = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{name}: {diagnostics}");
+
+        assert!(
+            diagnostics.contains("cache:https://cache.nixos.org")
+                && diagnostics.contains(skipped)
+                && diagnostics.contains("exhausted 0 earlier releases"),
+            "{name}: {diagnostics}"
+        );
+        let lock = h.read_nfu_lock();
+        assert!(
+            lock.contains("last-known-good") && lock.contains("rev-A"),
+            "{name}: {lock}"
+        );
+        assert!(!queried.exists(), "{name}");
+    }
 }
 
 #[test]
