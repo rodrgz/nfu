@@ -14,7 +14,8 @@
           "reason": "eval-failure",
           "source": "last-known-good"
         }
-      }
+      },
+      "primary": "nixpkgs"
     }
   },
   "version": 1

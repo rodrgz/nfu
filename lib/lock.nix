@@ -32,6 +32,7 @@ let
 
   allowedTargetFields = [
     "overrides"
+    "primary"
   ];
 
   commonOverrideFields = [
@@ -155,6 +156,24 @@ let
     else
       builtins.mapAttrs (name: entry: validateOverrideAt "${context}.${name}" name entry) overrides;
 
+  # `primary` names the primary input the overrides were chosen against, which
+  # `nfu rollback` reads.
+  validateTarget =
+    targetName: targetEntry:
+    if !(builtins.isAttrs targetEntry) then
+      reject "target '${targetName}' must be an object"
+    else
+      let
+        checked = assertAllowedKeys "targets.${targetName}" allowedTargetFields targetEntry;
+        overrides = validateOverridesMap "targets.${targetName}.overrides" (checked.overrides or { });
+      in
+      if checked ? primary && !(isNonEmptyString checked.primary) then
+        reject "'targets.${targetName}.primary' must be a non-empty string"
+      else if !(checked ? primary) && overrides != { } then
+        reject "'targets.${targetName}' has overrides but no 'primary' input"
+      else
+        checked // { inherit overrides; };
+
   readLock =
     lockFile:
     let
@@ -180,18 +199,7 @@ let
         if !(builtins.isAttrs rawTargets) then
           reject "'targets' must be an object"
         else
-          builtins.mapAttrs (
-            targetName: targetEntry:
-            if !(builtins.isAttrs targetEntry) then
-              reject "target '${targetName}' must be an object"
-            else
-              let
-                checkedTarget = assertAllowedKeys "targets.${targetName}" allowedTargetFields targetEntry;
-              in
-              builtins.seq checkedTarget {
-                overrides = validateOverridesMap "targets.${targetName}.overrides" (checkedTarget.overrides or { });
-              }
-          ) rawTargets;
+          builtins.mapAttrs validateTarget rawTargets;
     in
     if !(builtins.isInt version) then
       reject "unsupported version (expected integer 1)"

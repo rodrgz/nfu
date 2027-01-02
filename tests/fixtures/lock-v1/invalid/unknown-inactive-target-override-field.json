@@ -11,7 +11,8 @@
           "reason": "cache-miss",
           "source": "input"
         }
-      }
+      },
+      "primary": "nixpkgs"
     }
   },
   "version": 1

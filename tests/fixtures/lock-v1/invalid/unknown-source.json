@@ -6,7 +6,8 @@
           "reason": "cache-miss",
           "source": "bogus"
         }
-      }
+      },
+      "primary": "nixpkgs"
     }
   },
   "version": 1

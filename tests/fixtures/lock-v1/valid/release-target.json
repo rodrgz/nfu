@@ -13,7 +13,8 @@
           "reason": "cache-miss",
           "source": "release"
         }
-      }
+      },
+      "primary": "nixpkgs"
     }
   },
   "version": 1

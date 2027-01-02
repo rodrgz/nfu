@@ -68,7 +68,7 @@ fn status_tells_a_changed_source_from_changed_overrides() {
     let write_lock = |target: &str, reason: &str| {
         let lock = serde_json::json!({
             "version": 1,
-            "targets": {(target): {"overrides": {"qutebrowser": {
+            "targets": {(target): {"primary": "nixpkgs", "overrides": {"qutebrowser": {
                 "source": "input", "input": "nixpkgs-stable", "reason": reason,
             }}}},
         });

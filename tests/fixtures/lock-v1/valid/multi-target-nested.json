@@ -12,7 +12,8 @@
           "reason": "eval-failure",
           "source": "input"
         }
-      }
+      },
+      "primary": "nixpkgs"
     },
     "server": {
       "overrides": {
@@ -21,7 +22,8 @@
           "reason": "cache-miss",
           "source": "input"
         }
-      }
+      },
+      "primary": "nixpkgs"
     }
   },
   "version": 1

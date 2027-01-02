@@ -6,7 +6,8 @@
           "input": "nixpkgs-stable",
           "source": "input"
         }
-      }
+      },
+      "primary": "nixpkgs"
     }
   },
   "version": 1

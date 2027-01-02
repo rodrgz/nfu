@@ -1,0 +1,15 @@
+{
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "input": "nixpkgs-stable",
+          "reason": "cache-miss",
+          "source": "input"
+        }
+      },
+      "primary": ""
+    }
+  },
+  "version": 1
+}

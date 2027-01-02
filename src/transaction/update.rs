@@ -13,7 +13,9 @@ use super::plan::{
     PreparedUpdate, PreviewFingerprint, SavedPreview, SavedRuns, UpdateCache,
     UpdateCacheFingerprint,
 };
-use super::promote::{CandidateLockPairInput, plan_candidate_lock_pair, write_lock_pair};
+use super::promote::{
+    CandidateLockPairInput, Selection, plan_candidate_lock_pair, write_lock_pair,
+};
 use super::workspace::{GitWorkspacePort, WorktreeHandle};
 use super::{
     Candidate, CheckoutLocks, Result, RunAction, RunPhase, RunReport, TargetReport,
@@ -382,7 +384,13 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             candidate_flake: &pins.flake_lock,
             current_nfu_bytes: run.base_locks.nfu.as_deref(),
             old_nfu_lock: &pins.old_nfu_lock,
-            selected: &BTreeMap::from([(target.name.as_str(), &eval.selected_overrides)]),
+            selected: &BTreeMap::from([(
+                target.name.as_str(),
+                Selection {
+                    primary: &eval.policy.inputs.primary,
+                    overrides: &eval.selected_overrides,
+                },
+            )]),
             drop_other_targets: false,
         })?;
 
@@ -436,7 +444,13 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     ) -> Result<PreparedUpdate> {
         let selected = checked
             .iter()
-            .map(|target| (target.name.as_str(), &target.selected))
+            .map(|target| {
+                let selection = Selection {
+                    primary: &target.policy.inputs.primary,
+                    overrides: &target.selected,
+                };
+                (target.name.as_str(), selection)
+            })
             .collect();
         let pair = plan_candidate_lock_pair(CandidateLockPairInput {
             current_flake: run.base_locks.flake.as_deref(),

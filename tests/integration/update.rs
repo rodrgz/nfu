@@ -907,7 +907,7 @@ fn update_prepares_stable_override_and_keeps_other_targets() {
     let h = TestHarness::new("prepare-stable-scoped");
     let existing = serde_json::json!({
         "version": 1,
-        "targets": {"laptop": {"overrides": {"foo": {
+        "targets": {"laptop": {"primary": "laptop-primary", "overrides": {"foo": {
             "source": "input", "input": "nixpkgs-stable", "reason": "cache-miss"
         }}}},
     });
@@ -929,12 +929,55 @@ fn update_prepares_stable_override_and_keeps_other_targets() {
     let firefox = &lock["targets"]["host"]["overrides"]["firefox"];
     assert_eq!(firefox["source"], "input");
     assert_eq!(firefox["input"], "nixpkgs-stable");
+    assert_eq!(lock["targets"]["host"]["primary"], "nixpkgs");
     assert_eq!(
         report["targets"]["host"]["activeOverrides"]["firefox"],
         *firefox
     );
     assert_eq!(lock["targets"]["laptop"], existing["targets"]["laptop"]);
     assert!(lock.get("overrides").is_none());
+}
+
+#[test]
+fn update_rewrites_a_lock_in_which_only_the_primary_is_out_of_date() {
+    // `--locked` resolves from scratch, a plain update reuses its saved checks.
+    for args in [&["update", "--json"][..], &["update", "--locked", "--json"]] {
+        let h = TestHarness::new("primary-only");
+        h.set_next_flake_lock("rev-primary", "sha256-primary=", "other-init");
+        h.set_state("rule-rev-primary:primary", "cache-miss");
+        success(h.run_nfu(&["update"]));
+        let written = h.read_nfu_lock();
+        assert!(written.contains(r#""primary": "nixpkgs""#), "{written}");
+        let stale = written.replace(r#""primary": "nixpkgs""#, r#""primary": "stale""#);
+        fs::write(h.repo_dir.join("nfu.lock"), stale).unwrap();
+
+        let report = json_success(h.run_nfu(args));
+        assert_eq!(report["nfuLockChanged"], true, "{args:?}: {report}");
+        assert_eq!(h.read_nfu_lock(), written, "{args:?}");
+    }
+}
+
+#[test]
+fn update_records_the_primary_that_a_module_sets() {
+    let h = TestHarness::new("module-primary");
+    h.answer_nix_calls_with(
+        "_internal.spec",
+        r#"{"version":1,"inputs":{"primary":"other"}}"#,
+    );
+    h.set_next_flake_lock("rev-module", "sha256-module=", "other-module");
+    h.set_state("rule-rev-module:primary", "cache-miss");
+    success(h.run_nfu(&["update"]));
+    let lock: serde_json::Value = serde_json::from_str(&h.read_nfu_lock()).unwrap();
+    assert_eq!(lock["targets"]["host"]["primary"], "other", "{lock}");
+    assert_eq!(
+        lock["targets"]["host"]["overrides"]["qutebrowser"]["input"],
+        "nixpkgs-stable"
+    );
+
+    // nfu.toml still names nixpkgs, and no override uses `other`.
+    success(h.run_nfu(&["rollback", "--input", "other"]));
+    assert!(h.read_flake_lock().contains("\"rev\": \"other-init\""));
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
 }
 
 #[test]

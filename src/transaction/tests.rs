@@ -982,7 +982,7 @@ fn validate_update_inputs_rejects_empty_and_flag_like_values() {
 }
 
 #[test]
-fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_drift() {
+fn rollback_input_restores_nfu_lock_when_only_the_baseline_overrides_use_the_input() {
     let base_nfu = r#"{
   "targets": {
     "host": {
@@ -992,17 +992,15 @@ fn rollback_input_restores_nfu_lock_when_overrides_reference_input_despite_toml_
           "input": "nixpkgs-stable",
           "reason": "cache-miss"
         }
-      }
+      },
+      "primary": "nixpkgs"
     }
   },
   "version": 1
 }
 "#;
-    let config_no_secondary =
-        CONFIG_TOML.replace("secondary = \"nixpkgs-stable\"", "secondary = \"\"");
     let repo = MemoryWorkspace {
         files: RefCell::new(BTreeMap::from([
-            ("/base/nfu.toml".to_string(), config_no_secondary),
             ("/base/flake.lock".to_string(), FLAKE_LOCK.to_string()),
             ("/base/nfu.lock".to_string(), NfuLock::empty().to_pretty_string().unwrap()),
         ])),

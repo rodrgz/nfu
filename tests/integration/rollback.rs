@@ -3,8 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 
 use super::harness::{
-    TestHarness, json_success, make_flake_lock, nix_calls, rewrite_config, run_failure,
-    stable_override_bytes, success, write_stable_override,
+    TestHarness, json_success, make_flake_lock, nix_calls, reject_non_regular_files,
+    rewrite_config, run_failure, stable_override_bytes, success, write_stable_override,
 };
 
 /// Commits an empty `nfu.lock` padded far past the limit of
@@ -47,7 +47,8 @@ fn rollback_input_restores_shared_pins_and_discards_preview_offline() {
     let preview = h.repo_dir.join(".git/nfu/preview.json");
     fs::create_dir_all(preview.parent().unwrap()).unwrap();
     fs::write(&preview, "expired").unwrap();
-    success(h.run_nfu(&["rollback", "--input", "other"]));
+    // The pin was chosen against nixpkgs, so rolling nixpkgs back restores it.
+    success(h.run_nfu(&["rollback", "--input", "nixpkgs"]));
     assert_eq!(h.read_nfu_lock(), pin);
     assert!(!preview.exists());
     assert!(nix_calls(&h).is_empty());
@@ -81,13 +82,14 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head0);
 
     // 2. User commits locks with any message (even mixed with other files) ->
-    // A last-known-good pin requires restoring nfu.lock even for an unrelated TOML input.
+    // the pin was chosen against nixpkgs, so rolling back another input keeps it.
     let out_u2 = h.run_nfu(&["update"]);
     assert!(out_u2.status.success());
     fs::write(h.repo_dir.join("notes.txt"), "mixed commit\n").unwrap();
     h.git(&["add", "-A"]);
     h.git(&["commit", "-m", "feat: custom user commit with locks"]);
     let head1 = h.git(&["rev-parse", "HEAD"]).trim().to_string();
+    let pinned = h.read_nfu_lock();
 
     let out_rb_one = h.run_nfu(&["rollback", "--input", "other"]);
     assert!(
@@ -100,7 +102,7 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     assert!(lock_after_one.contains("\"rev\": \"rev-NC\""));
     assert!(lock_after_one.contains("\"rev\": \"other-init\""));
     assert!(lock_after_one.contains("\"rev\": \"child-other-init\""));
-    assert!(!h.read_nfu_lock().contains("last-known-good"));
+    assert_eq!(h.read_nfu_lock(), pinned);
     h.git(&["commit", "-am", "chore: keep partial rollback"]);
 
     // 3. After another lock update + a later unrelated commit, rollback finds the last
@@ -124,7 +126,7 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
     assert_eq!(rb_json["mode"], "previous-lock");
     assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), head3);
     assert!(h.read_flake_lock().contains("\"rev\": \"rev-NC\""));
-    assert!(!h.read_nfu_lock().contains("last-known-good"));
+    assert_eq!(h.read_nfu_lock(), pinned);
     assert!(!h.has_any_nfu_ref());
 }
 
@@ -564,6 +566,98 @@ fn rollback_refuses_an_unreadable_lock_and_its_way_out_works() {
     );
     assert_eq!(h.read_flake_lock(), old_flake);
     assert_eq!(h.read_nfu_lock(), new_nfu);
+}
+
+#[test]
+fn rollback_input_does_not_ignore_an_unreadable_baseline_lock() {
+    let h = TestHarness::new("rollback-input-old-format");
+    let old_nfu = "{\"overrides\":{},\"version\":1}\n";
+    fs::write(h.repo_dir.join("nfu.lock"), old_nfu).unwrap();
+    h.git(&["commit", "-am", "chore: a lock in the old format"]);
+    let new_flake = make_flake_lock("rev-init", "sha256-init=", "other-new");
+    fs::write(h.repo_dir.join("flake.lock"), &new_flake).unwrap();
+    let new_nfu = "{\n  \"targets\": {},\n  \"version\": 1\n}\n";
+    fs::write(h.repo_dir.join("nfu.lock"), new_nfu).unwrap();
+    h.git(&["commit", "-am", "chore: update pins and lock format"]);
+
+    // Nothing tells whether the old lock had overrides that depend on `other`.
+    let stderr = run_failure(&h, &["rollback", "--input", "other"], 1);
+    assert!(
+        stderr.contains("can't be read by this version of nfu"),
+        "{stderr}"
+    );
+    assert_eq!(h.read_flake_lock(), new_flake);
+    assert_eq!(h.read_nfu_lock(), new_nfu);
+}
+
+/// A release override chosen against `nixpkgs`, together with the pins of
+/// `nixpkgs` and `other` that were new at the time.
+fn lock_release_override(h: &TestHarness) -> &'static str {
+    let pin = include_str!("../fixtures/lock-v1/valid/release-target.json");
+    fs::write(h.repo_dir.join("nfu.lock"), pin).unwrap();
+    let flake = make_flake_lock("rev-new", "sha256-new=", "other-new");
+    fs::write(h.repo_dir.join("flake.lock"), flake).unwrap();
+    pin
+}
+
+#[test]
+fn rollback_input_keeps_overrides_that_do_not_depend_on_the_input() {
+    for committed in [false, true] {
+        let h = TestHarness::new("rollback-unrelated-input");
+        let pin = lock_release_override(&h);
+        if committed {
+            h.git(&["commit", "-am", "test: update with a release override"]);
+        }
+
+        success(h.run_nfu(&["rollback", "--input", "other"]));
+        assert_eq!(input_revs(&h), (true, false), "committed: {committed}");
+        assert!(h.read_flake_lock().contains("rev-new"));
+        assert_eq!(h.read_nfu_lock(), pin, "committed: {committed}");
+    }
+
+    // The override was chosen against nixpkgs, so it goes back with it.
+    let h = TestHarness::new("rollback-primary-input");
+    lock_release_override(&h);
+    success(h.run_nfu(&["rollback", "--input", "nixpkgs"]));
+    assert!(h.read_flake_lock().contains("rev-init"));
+    assert!(h.read_flake_lock().contains("other-new"));
+    assert!(!h.read_nfu_lock().contains("qutebrowser"));
+}
+
+#[test]
+fn rollback_needs_neither_configuration_nor_nix() {
+    let args: [&[&str]; 2] = [&["rollback"], &["rollback", "--input", "nixpkgs"]];
+    for config in [None, Some("not = [valid toml")] {
+        for args in args {
+            let h = TestHarness::new("rollback-no-config");
+            let old_flake = h.read_flake_lock();
+            let old_nfu = h.read_nfu_lock();
+            lock_release_override(&h);
+            h.git(&["commit", "-am", "test: update with a release override"]);
+            let path = h.repo_dir.join("nfu.toml");
+            match config {
+                Some(raw) => fs::write(&path, raw).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            fs::write(h.repo_dir.join("flake.nix"), "{ this is not Nix").unwrap();
+
+            success(h.run_nfu(args));
+            assert_eq!(h.read_nfu_lock(), old_nfu, "{config:?} {args:?}");
+            // `--input` leaves the other inputs as they are.
+            if args.len() == 1 {
+                assert_eq!(h.read_flake_lock(), old_flake, "{config:?}");
+            } else {
+                assert!(h.read_flake_lock().contains("rev-init"));
+                assert!(h.read_flake_lock().contains("other-new"));
+            }
+            assert_eq!(nix_calls(&h), Vec::<String>::new(), "{config:?} {args:?}");
+        }
+    }
+}
+
+#[test]
+fn rollback_rejects_non_regular_locks() {
+    reject_non_regular_files(&["rollback", "--json"], &["flake.lock", "nfu.lock"]);
 }
 
 fn input_revs(h: &TestHarness) -> (bool, bool) {

@@ -157,7 +157,11 @@ fn select_sources(
         check_interrupted().map_err(|e| EvalDiag::from_error(e, FailureKind::Interrupted))?;
         resolver.resolve_package(pkg, &mut selections)?;
     }
-    worktree_lock.set_overrides_for_target(&context.target.name, selections.overrides.clone());
+    worktree_lock.set_overrides_for_target(
+        &context.target.name,
+        &policy.inputs.primary,
+        selections.overrides.clone(),
+    );
     (context.write_lock)(&worktree_lock)?;
     Ok(selections)
 }
@@ -228,7 +232,7 @@ fn prepare_candidate_policy(
     worktree_lock: &mut NfuLock,
 ) -> Result<EffectivePolicy, EvalDiag> {
     // Empty this target's overrides before evaluating any package.
-    worktree_lock.set_overrides_for_target(&context.target.name, BTreeMap::new());
+    worktree_lock.remove_target(&context.target.name);
     (context.write_lock)(worktree_lock)?;
 
     context
@@ -485,7 +489,11 @@ struct PackageResolver<'a> {
 impl PackageResolver<'_> {
     fn write_probe_override(&self, entry: Option<(String, OverrideEntry)>) -> Result<(), EvalDiag> {
         let mut lock = self.worktree_lock.clone();
-        lock.set_overrides_for_target(&self.context.target.name, entry.into_iter().collect());
+        lock.set_overrides_for_target(
+            &self.context.target.name,
+            &self.policy.inputs.primary,
+            entry.into_iter().collect(),
+        );
         (self.context.write_lock)(&lock)
     }
 

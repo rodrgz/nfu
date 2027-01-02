@@ -11,7 +11,8 @@
           "reason": "cache-miss",
           "source": "last-known-good"
         }
-      }
+      },
+      "primary": "nixpkgs"
     }
   },
   "version": 1

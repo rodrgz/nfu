@@ -672,7 +672,8 @@ EOF
           "reason": "cache-miss",
           "source": "input"
         }
-      }
+      },
+      "primary": "nixpkgs"
     },
     "withoutOverlay": {
       "overrides": {
@@ -681,7 +682,8 @@ EOF
           "reason": "cache-miss",
           "source": "input"
         }
-      }
+      },
+      "primary": "nixpkgs"
     }
   },
   "version": 1

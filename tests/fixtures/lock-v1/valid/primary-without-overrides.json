@@ -1,0 +1,8 @@
+{
+  "targets": {
+    "host": {
+      "primary": "nixpkgs"
+    }
+  },
+  "version": 1
+}

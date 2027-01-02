@@ -2569,6 +2569,7 @@ fn incomplete_discovery_drops_the_override_of_an_excluded_package() {
     let mut lock = NfuLock::empty();
     lock.set_overrides_for_target(
         "home",
+        "nixpkgs",
         BTreeMap::from([(
             "excludedPkg".to_string(),
             OverrideEntry {

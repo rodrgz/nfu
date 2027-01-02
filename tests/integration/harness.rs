@@ -1003,7 +1003,7 @@ pub(super) fn rewrite_config(h: &TestHarness, edit: impl FnOnce(String) -> Strin
 pub(super) fn stable_override_bytes(attr: &str) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "version": 1,
-        "targets": {"host": {"overrides": {
+        "targets": {"host": {"primary": "nixpkgs", "overrides": {
             (attr): {
                 "source": "input",
                 "input": "nixpkgs-stable",

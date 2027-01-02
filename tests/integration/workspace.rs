@@ -508,18 +508,23 @@ fn invalid_nfu_lock_schema_fails_status_update_and_build_without_mutating_locks(
             "targets.inactive.extra: unknown field `extra`",
         ),
         (
+            "overrides-without-primary",
+            r#"{"version":1,"targets":{"host":{"overrides":{"qutebrowser":{"reason":"cache-miss","source":"input","input":"nixpkgs-stable"}}}}}"#,
+            "'targets.host' has overrides but no 'primary' input",
+        ),
+        (
             "float-version",
             r#"{"version":1.0,"targets":{}}"#,
             "version",
         ),
         (
             "unknown-locked-field",
-            r#"{"version":1,"targets":{"host":{"overrides":{"qutebrowser":{"reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","narHash":"sha256-test=","lastModified":1700000000}}}}}}"#,
+            r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"qutebrowser":{"reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","narHash":"sha256-test=","lastModified":1700000000}}}}}}"#,
             "targets.host.overrides.qutebrowser: unknown field `locked.lastModified`",
         ),
         (
             "rewrite-triggering-unknown-override-field",
-            r#"{"version":1,"targets":{"host":{"overrides":{"qutebrowser":{"reason":"cache-miss","source":"input","input":"nixpkgs-stable","extra":"drop-me"}}}}}"#,
+            r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"qutebrowser":{"reason":"cache-miss","source":"input","input":"nixpkgs-stable","extra":"drop-me"}}}}}"#,
             "targets.host.overrides.qutebrowser: unknown field `extra`",
         ),
     ];

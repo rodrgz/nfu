@@ -133,6 +133,9 @@ submodules, and other targets' overrides don't affect it. See
 ### `nfu rollback`
 
 Restore lockfiles in the working tree from Git without network access.
+`rollback` reads only Git and the lockfiles. It never runs Nix or reads
+`nfu.toml`, so it works while the configuration is missing or invalid or
+`flake.nix` fails to evaluate.
 **A full rollback discards uncommitted edits to both lockfiles.** Review
 the changes with `git diff HEAD -- flake.lock nfu.lock` before proceeding.
 
@@ -142,9 +145,13 @@ the changes with `git diff HEAD -- flake.lock nfu.lock` before proceeding.
 | `nfu rollback --input NAME` | The selected input or `nfu.lock` has uncommitted changes. | The parent of the last commit that changed the selected input. |
 
 With `--input`, `rollback` restores the selected input and its dependencies.
-It can also restore **all of `nfu.lock`** if the input is primary or
-secondary, an override references the input, or an override pins a revision.
-Omit `--input` to recover a deleted `flake.lock`.
+It also restores **all of `nfu.lock`** if, in the current file or the one it
+would restore, any target records the input as [`primary`](#nfulock) or has
+an override that takes its package from the input. Release and
+last-known-good overrides depend on the recorded `primary`. A `nfu.lock`
+that can't be read also counts, because it might depend on the input.
+Otherwise `nfu.lock` stays as it is. Omit `--input` to recover a deleted
+`flake.lock`.
 
 The source commit must contain `flake.lock`. A missing `nfu.lock` becomes
 an empty override lock. An incompatible one stops rollback before either
@@ -494,11 +501,34 @@ examples of [input](../tests/fixtures/lock-v1/valid/input-minimal.json),
 | Object | Keys |
 | --- | --- |
 | Root | `version` (always `1`) and optional `targets` |
-| `targets.NAME` | Optional `overrides`, keyed by package attribute |
+| `targets.NAME` | Optional `overrides`, keyed by package attribute, and `primary` |
+| `targets.NAME.primary` | The [primary input](#settings) of the target when its overrides were chosen. A non-empty string, required if the target has overrides. |
 | Every override | `source`, `reason` (`cache-miss` or `eval-failure`), and optional `detail` |
 | `source = "input"` | `input` names a flake input. |
 | `source = "release"` or `"last-known-good"` | `locked` identifies the pinned source. |
 | `locked` | `type`, `owner`, `repo`, `rev`, `narHash`, `url`, `host`, `dir`, `ref`, `path` |
+
+`update` takes `primary` from the policy in effect for the target, including
+what the [Nix module](#nix-module) sets, and leaves out targets without
+overrides.
+
+```json
+{
+  "targets": {
+    "myhost": {
+      "overrides": {
+        "hello": {
+          "input": "nixpkgs-stable",
+          "reason": "cache-miss",
+          "source": "input"
+        }
+      },
+      "primary": "nixpkgs"
+    }
+  },
+  "version": 1
+}
+```
 
 Every `locked` source needs `type`, `narHash`, and the fetcher's required
 fields. Releases also need `rev`. `detail` excludes raw Nix output.

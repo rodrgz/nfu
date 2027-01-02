@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry};
+use crate::lockfile::{FlakeLock, NfuLock, OverrideEntry, TargetLock};
 use crate::policy::{EffectivePolicy, ManagedPackage, RepoConfig, TargetConfig};
 
 use super::workspace::GitWorkspacePort;
@@ -188,7 +188,7 @@ impl UpdateCache {
         }
         let targets = BTreeMap::from([(
             self.fingerprint.target.clone(),
-            self.active_overrides.clone(),
+            TargetLock::new(&self.policy.inputs.primary, self.active_overrides.clone()),
         )]);
         NfuLock::new(1, targets)
             .is_ok_and(|lock| lock.validate_paths(&self.fingerprint.target).is_ok())

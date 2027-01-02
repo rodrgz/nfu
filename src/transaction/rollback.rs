@@ -4,7 +4,7 @@ use crate::lockfile::{FlakeLock, NFU_LOCK_FILE, NfuLock};
 
 use super::plan::SavedRuns;
 use super::promote::write_lock_pair;
-use super::workspace::GitWorkspacePort;
+use super::workspace::{self, GitWorkspacePort};
 use super::{
     Result, RollbackMode, RollbackOptions, RollbackOutcomeMode, RollbackReport, TransactionDeps,
     TransactionError,
@@ -15,7 +15,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     pub(crate) fn rollback(&self, opts: &RollbackOptions) -> Result<RollbackReport> {
         let repo = self.repo;
         let _run_lock = repo.acquire_run_lock()?;
-        let config = self.load_config()?;
+        // No configuration is read: rollback has to work while nfu.toml or the
+        // flake is broken, so the lock files say what depends on what.
+        workspace::check_repo_lock_paths(repo)?;
 
         if matches!(opts.mode, RollbackMode::Input(_))
             || !repo.has_commits()?
@@ -45,20 +47,18 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 })?;
                 let restored = cur_lock.restore_input_from(&base_lock, input_name)?;
                 let restored_str = restored.to_pretty_string()?;
-                // If reverting the primary/secondary input or any input referenced by overrides,
-                // also restore nfu.lock for consistency. A corrupted current nfu.lock is treated
-                // conservatively as referencing the reverted input so rollback can recover it.
-                let cur_nfu_refs = match self.load_nfu_lock(&repo.root().join(NFU_LOCK_FILE)) {
-                    Ok(lock) => lock.references_input(input_name),
-                    Err(_) => true,
-                };
-                // Baseline nfu.lock from an older commit may use an older/absent format; ignore parse errors here.
-                let base_nfu_refs = NfuLock::from_str(&baseline_nfu_raw)
-                    .is_ok_and(|lock| lock.references_input(input_name));
-                let affects_overrides = input_name == &config.inputs.primary
-                    || config.inputs.secondary.as_deref() == Some(input_name.as_str())
-                    || cur_nfu_refs
-                    || base_nfu_refs;
+                // nfu.lock is restored too when the overrides of a target, now
+                // or at the baseline, depend on the input. A lock that can't be
+                // read might, so it counts: a current one can then be recovered,
+                // and an old one stops the rollback below.
+                let current_depends = self
+                    .load_nfu_lock(&repo.root().join(NFU_LOCK_FILE))
+                    .ok()
+                    .is_none_or(|lock| lock.references_input(input_name));
+                let baseline_depends = NfuLock::from_str(&baseline_nfu_raw)
+                    .ok()
+                    .is_none_or(|lock| lock.references_input(input_name));
+                let affects_overrides = current_depends || baseline_depends;
                 (restored_str, affects_overrides.then_some(baseline_nfu_raw))
             }
         };

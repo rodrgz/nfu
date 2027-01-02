@@ -32,7 +32,9 @@ and copy tracked files from disk into a detached worktree. The
 
 [`update`](../src/transaction/update.rs) resolves all selected targets against
 one input graph and rechecks `nfu.toml` before publishing the result.
-[`rollback`](../src/transaction/rollback.rs) obtains its baseline from Git.
+[`rollback`](../src/transaction/rollback.rs) obtains its baseline from Git and
+reads no configuration: the `primary` input recorded in `nfu.lock` tells which
+overrides depend on an input.
 Both use [`promote.rs`](../src/transaction/promote.rs) to recheck `HEAD` and
 the lockfiles for concurrent edits before writing.
 

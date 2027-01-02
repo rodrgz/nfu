@@ -91,6 +91,7 @@ let
 
   stableLock = {
     version = 1;
+    targets.host.primary = "nixpkgs";
     targets.host.overrides.qutebrowser = {
       source = "input";
       input = "nixpkgs-stable";
@@ -107,6 +108,7 @@ let
 
   lkgLock = {
     version = 1;
+    targets.host.primary = "nixpkgs";
     targets.host.overrides.qutebrowser = {
       source = "last-known-good";
       locked = {
@@ -135,6 +137,7 @@ let
 
   tarballLock = {
     version = 1;
+    targets.host.primary = "nixpkgs";
     targets.host.overrides.qutebrowser = {
       source = "last-known-good";
       locked = {
@@ -164,6 +167,7 @@ let
     inputs = { };
     lockFile = {
       version = 1;
+      targets.host.primary = "nixpkgs";
       targets.host.overrides.qutebrowser = lkgLock.targets.host.overrides.qutebrowser // {
         source = "release";
         reason = "cache-miss";
@@ -182,6 +186,7 @@ let
     fetchTree = _: fakeHistoricalSrc;
     lockFile = {
       version = 1;
+      targets.host.primary = "nixpkgs";
       targets.host.overrides = {
         "foo.bar" = stableLock.targets.host.overrides.qutebrowser;
         "foo.nested.baz" = lkgLock.targets.host.overrides.qutebrowser;
@@ -193,6 +198,7 @@ let
 
   multiTargetLock = {
     version = 1;
+    targets.host.primary = "nixpkgs";
     targets.host.overrides.qutebrowser = {
       source = "input";
       input = "nixpkgs-stable";
@@ -235,6 +241,7 @@ let
         inputs.nixpkgs-stable = nixpkgs.outPath;
         lockFile = {
           version = 1;
+          targets.host.primary = "nixpkgs";
           targets.host.overrides.btop = stableLock.targets.host.overrides.qutebrowser;
         };
       })
@@ -267,6 +274,7 @@ let
       inputs.nixpkgs-stable = fakeRevision false;
       lockFile = {
         version = 1;
+        targets.host.primary = "nixpkgs";
         targets.host.overrides.hello = stableLock.targets.host.overrides.qutebrowser;
       };
     })
@@ -753,6 +761,7 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
+            targets.host.primary = "nixpkgs";
             targets.host.overrides.foo = {
               source = "last-known-good";
               reason = "cache-miss";
@@ -794,6 +803,7 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
+            targets.host.primary = "nixpkgs";
             targets.host.overrides.foo = {
               source = "invalid-source";
               reason = "cache-miss";
@@ -840,6 +850,7 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
+            targets.host.primary = "nixpkgs";
             targets.host.overrides.hello = {
               source = "input";
               reason = "cache-miss";
@@ -855,6 +866,7 @@ in
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;
+            targets.host.primary = "nixpkgs";
             targets.host.overrides.hello = {
               source = "release";
               reason = "cache-miss";
@@ -895,6 +907,7 @@ in
             target = "host";
             inputs = { };
             lockFile = stableLock // {
+              targets.host.primary = "nixpkgs";
               targets.host.overrides = {
                 foo = stableLock.targets.host.overrides.qutebrowser;
                 "foo.bar" = stableLock.targets.host.overrides.qutebrowser;
@@ -969,6 +982,7 @@ in
             inputs.nixpkgs-stable = fakeStableSrc;
             lockFile = {
               version = 1;
+              targets.host.primary = "nixpkgs";
               targets.host.overrides."foo.bar" = stableLock.targets.host.overrides.qutebrowser;
             };
             exclude = [ "foo" ];
@@ -985,6 +999,7 @@ in
               inputs.nixpkgs-stable = fakeStableSrc;
               lockFile = {
                 version = 1;
+                targets.host.primary = "nixpkgs";
                 targets.host.overrides."foo.bar" = stableLock.targets.host.overrides.qutebrowser;
               };
             })

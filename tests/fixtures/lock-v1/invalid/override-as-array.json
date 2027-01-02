@@ -1,1 +1,1 @@
-{"version": 1, "targets": {"host": {"overrides": {"hello": ["input", "nixpkgs-stable", "cache-miss"]}}}}
+{"version": 1, "targets": {"host": {"overrides": {"hello": ["input", "nixpkgs-stable", "cache-miss"]}, "primary": "nixpkgs"}}}
