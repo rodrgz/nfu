@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use crate::lockfile::{FlakeLock, NfuLock};
+use crate::lockfile::{FlakeLock, NFU_LOCK_FILE, NfuLock};
 
 use super::plan::SavedRuns;
 use super::promote::write_lock_pair;
@@ -24,14 +24,14 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             self.ensure_flake_lock_present()?;
         }
 
-        let snapshot = repo.capture_snapshot(&config.lock_file)?;
-        let baseline = latest_update_baseline(repo, &config.lock_file, &opts.mode)?;
+        let snapshot = repo.capture_snapshot()?;
+        let baseline = latest_update_baseline(repo, &opts.mode)?;
         let baseline_flake_raw =
             repo.show_file_at(&baseline.rev, "flake.lock")?
                 .ok_or_else(|| {
                     TransactionError::failure(format!("flake.lock not found at {}", baseline.rev))
                 })?;
-        let baseline_nfu_raw = match repo.show_file_at(&baseline.rev, &config.lock_file)? {
+        let baseline_nfu_raw = match repo.show_file_at(&baseline.rev, NFU_LOCK_FILE)? {
             Some(content) => content,
             None => NfuLock::empty().to_pretty_string()?,
         };
@@ -48,7 +48,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 // If reverting the primary/secondary input or any input referenced by overrides,
                 // also restore nfu.lock for consistency. A corrupted current nfu.lock is treated
                 // conservatively as referencing the reverted input so rollback can recover it.
-                let cur_nfu_refs = match self.load_nfu_lock(&repo.root().join(&config.lock_file)) {
+                let cur_nfu_refs = match self.load_nfu_lock(&repo.root().join(NFU_LOCK_FILE)) {
                     Ok(lock) => lock.references_input(input_name),
                     Err(_) => true,
                 };
@@ -67,42 +67,31 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         // the next command.
         if let Some(restored) = next_nfu.as_deref()
             && let Err(error) = NfuLock::from_str(restored)
-            && repo
-                .read_file(&repo.root().join(&config.lock_file))?
-                .as_deref()
-                != Some(restored)
+            && repo.read_file(&repo.root().join(NFU_LOCK_FILE))?.as_deref() != Some(restored)
         {
             return Err(TransactionError::failure(format!(
-                "{lock_file} at {rev} can't be read by this version of nfu ({error}), so rollback \
+                "{NFU_LOCK_FILE} at {rev} can't be read by this version of nfu ({error}), so rollback \
                  left both locks as they are. To go back anyway, restore only flake.lock from that \
                  commit and choose the overrides again:\n  \
                  git restore --source='{rev}' -- ':/flake.lock' && nfu update --locked",
-                lock_file = config.lock_file,
                 rev = baseline.rev,
             )));
         }
 
-        let outcome = write_lock_pair(
-            repo,
-            &snapshot,
-            &config.lock_file,
-            &next_flake,
-            next_nfu.as_deref(),
-        )?;
+        let outcome = write_lock_pair(repo, &snapshot, &next_flake, next_nfu.as_deref())?;
 
         let mut changed_paths: Vec<String> = Vec::with_capacity(2);
         if outcome.flake_written {
             changed_paths.push("flake.lock".to_string());
         }
         if outcome.nfu_written {
-            changed_paths.push(config.lock_file.clone());
+            changed_paths.push(NFU_LOCK_FILE.to_string());
         }
 
         if changed_paths.is_empty() {
             let message = match &opts.mode {
                 RollbackMode::Input(name) => format!(
-                    "No uncommitted change of input '{name}' to revert. Commit or restore {} to look further back.",
-                    config.lock_file
+                    "No uncommitted change of input '{name}' to revert. Commit or restore {NFU_LOCK_FILE} to look further back."
                 ),
                 RollbackMode::All => "No changes to revert.".to_string(),
             };
@@ -170,11 +159,10 @@ impl RollbackBaseline {
 
 fn latest_update_baseline(
     repo: &impl GitWorkspacePort,
-    lock_file: &str,
     mode: &RollbackMode,
 ) -> Result<RollbackBaseline> {
     let flake_dirty = repo.is_file_dirty("flake.lock")?;
-    let nfu_dirty = repo.is_file_dirty(lock_file)?;
+    let nfu_dirty = repo.is_file_dirty(NFU_LOCK_FILE)?;
     if let RollbackMode::Input(input_name) = mode {
         return input_baseline(repo, input_name, flake_dirty, nfu_dirty);
     }
@@ -182,7 +170,7 @@ fn latest_update_baseline(
         return Ok(RollbackBaseline::uncommitted());
     }
 
-    let lookup_paths = ["flake.lock", lock_file];
+    let lookup_paths = ["flake.lock", NFU_LOCK_FILE];
     let last_commit = repo
         .commits_touching(&lookup_paths)?
         .into_iter()

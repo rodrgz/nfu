@@ -496,7 +496,6 @@ pub(crate) fn config() -> RepoConfig {
     RepoConfig::parse_toml(
         r#"
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"

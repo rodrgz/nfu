@@ -20,3 +20,6 @@ pub(crate) use nfu_lock::{NfuLock, OverrideEntry, OverrideReason, OverrideSource
 pub(crate) use transitions::{
     OverrideTransition, RemovalEvidence, TransitionKind, diff_transitions_with_evidence,
 };
+
+/// The override lock, always at the repository root.
+pub(crate) const NFU_LOCK_FILE: &str = "nfu.lock";

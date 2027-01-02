@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::lockfile::NfuLock;
+use crate::lockfile::{NFU_LOCK_FILE, NfuLock};
 use crate::policy::{PackageMode, TargetType};
 use crate::resolution::{FlakeInspectorPort, NixFailureKind};
 
@@ -13,9 +13,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let repo = self.repo;
         let _run_lock = repo.acquire_run_lock()?;
         let toml_path = repo.root().join("nfu.toml");
-        let lock_path = repo.root().join("nfu.lock");
+        let lock_path = repo.root().join(NFU_LOCK_FILE);
 
-        workspace::check_repo_lock_paths(repo, "nfu.lock")?;
+        workspace::check_repo_lock_paths(repo)?;
         repo.check_file_path(Path::new("nfu.toml"))?;
         let existing_config_error = || {
             TransactionError::failure(format!(
@@ -50,7 +50,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             opts.pkgs_attr.as_deref(),
             effective_mode,
         );
-        repo.check_file_path(Path::new("nfu.lock"))?;
+        repo.check_file_path(Path::new(NFU_LOCK_FILE))?;
         let lock_content = (opts.force || !repo.file_exists(&lock_path))
             .then(|| NfuLock::empty().to_pretty_string())
             .transpose()?;
@@ -145,7 +145,6 @@ fn render_init_toml(
     });
     format!(
         r#"version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = {primary}

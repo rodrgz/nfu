@@ -903,29 +903,29 @@ fn update_prepares_selected_input_without_realizing() {
 }
 
 #[test]
-fn update_prepares_stable_override_in_configured_lock() {
+fn update_prepares_stable_override_and_keeps_other_targets() {
     let h = TestHarness::new("prepare-stable-scoped");
-    let relocated = h.repo_dir.join("locks/nfu.lock");
-    fs::create_dir_all(relocated.parent().unwrap()).unwrap();
     let existing = serde_json::json!({
         "version": 1,
         "targets": {"laptop": {"overrides": {"foo": {
             "source": "input", "input": "nixpkgs-stable", "reason": "cache-miss"
         }}}},
     });
-    fs::write(&relocated, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
-    let default_lock = h.read_nfu_lock();
+    fs::write(
+        h.repo_dir.join("nfu.lock"),
+        serde_json::to_string_pretty(&existing).unwrap(),
+    )
+    .unwrap();
     rewrite_config(&h, |cfg| {
-        cfg.replace("lock_file = \"nfu.lock\"", "lock_file = \"locks/nfu.lock\"")
-            .replace("qutebrowser", "firefox")
+        cfg.replace("qutebrowser", "firefox")
             + "\n[targets.laptop]\ntype = \"nixos\"\nattr = \"nixosConfigurations.laptop\"\n"
     });
-    h.git(&["add", "nfu.toml", "locks/nfu.lock"]);
+    h.git(&["add", "nfu.toml", "nfu.lock"]);
     h.set_next_flake_lock("rev-firefox", "sha256-firefox=", "other-init");
     h.set_state("rule-rev-firefox:primary", "cache-miss");
 
     let report = json_success(h.run_nfu(&["update", "--target", "host", "--json"]));
-    let lock: serde_json::Value = serde_json::from_slice(&fs::read(&relocated).unwrap()).unwrap();
+    let lock: serde_json::Value = serde_json::from_str(&h.read_nfu_lock()).unwrap();
     let firefox = &lock["targets"]["host"]["overrides"]["firefox"];
     assert_eq!(firefox["source"], "input");
     assert_eq!(firefox["input"], "nixpkgs-stable");
@@ -935,7 +935,6 @@ fn update_prepares_stable_override_in_configured_lock() {
     );
     assert_eq!(lock["targets"]["laptop"], existing["targets"]["laptop"]);
     assert!(lock.get("overrides").is_none());
-    assert_eq!(h.read_nfu_lock(), default_lock);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use crate::history::{BuildIdentity, Validation};
+use crate::lockfile::NFU_LOCK_FILE;
 
 use super::workspace::GitWorkspacePort;
 use super::{
@@ -11,9 +12,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let repo = self.repo;
         let config = self.load_config()?;
         let target = config.select_target(opts.target.as_deref())?;
-        let locks = CheckoutLocks::read(repo, &config.lock_file)?;
+        let locks = CheckoutLocks::read(repo)?;
         locks.parse_flake(&repo.root().join("flake.lock"))?;
-        let lock_path = repo.root().join(&config.lock_file);
+        let lock_path = repo.root().join(NFU_LOCK_FILE);
         let nfu_lock = locks.parse_nfu(&lock_path)?;
 
         nfu_lock
@@ -29,7 +30,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let active_overrides = nfu_lock.effective_overrides(&target.name);
         let lock_pair_status = match (locks.flake.as_deref(), locks.nfu.as_deref()) {
             (Some(flake), Some(_)) => {
-                let source = repo.tracked_tree_fingerprint(&config.lock_file)?;
+                let source = repo.tracked_tree_fingerprint()?;
                 let identity = BuildIdentity::new(flake, &active_overrides, source)?;
                 match self.history.validation(
                     &target.name,

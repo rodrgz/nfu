@@ -1,11 +1,33 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::process::Output;
 
 use super::harness::{
     TestHarness, json_success, make_flake_lock, nix_calls, rewrite_config, run_failure,
-    stable_override_bytes, success,
+    stable_override_bytes, success, write_stable_override,
 };
+
+/// Commits an empty `nfu.lock` padded far past the limit of
+/// `rollback_with_file_size_limit`.
+fn commit_oversized_nfu_lock(h: &TestHarness) {
+    let padded = format!(
+        "{{\n  \"targets\": {{}},\n  \"version\": 1\n}}{}\n",
+        " ".repeat(256 * 1024)
+    );
+    fs::write(h.repo_dir.join("nfu.lock"), padded).unwrap();
+    h.git(&["commit", "-am", "test: oversized override lock"]);
+}
+
+/// Runs `nfu rollback` so that it can write `flake.lock` but not the padded
+/// `nfu.lock`: `ulimit -f` allows 32 or 64 KiB, depending on the shell, and an
+/// ignored `SIGXFSZ` turns a larger write into an error.
+fn rollback_with_file_size_limit(h: &TestHarness) -> Output {
+    h.command("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" rollback"])
+        .arg(env!("CARGO_BIN_EXE_nfu"))
+        .output()
+        .expect("run nfu")
+}
 
 #[test]
 fn rollback_input_restores_shared_pins_and_discards_preview_offline() {
@@ -108,28 +130,8 @@ fn rollback_handles_uncommitted_and_committed_locks_without_committing() {
 
 #[test]
 fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
-    struct RestoreDirMode(PathBuf);
-    impl Drop for RestoreDirMode {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-        }
-    }
-
     let h = TestHarness::new("rollback-restore");
-    let locks_dir = h.repo_dir.join("locks");
-    let locks_file = locks_dir.join("nfu.lock");
-    fs::create_dir_all(&locks_dir).unwrap();
-    fs::write(&locks_file, "{\n  \"targets\": {},\n  \"version\": 1\n}\n").unwrap();
-    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
-    let config_path = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&config_path).unwrap();
-    fs::write(
-        &config_path,
-        config.replace("lock_file = \"nfu.lock\"", "lock_file = \"locks/nfu.lock\""),
-    )
-    .unwrap();
-    h.git(&["add", "-A"]);
-    h.git(&["commit", "-m", "chore: move nfu lock under locks/"]);
+    commit_oversized_nfu_lock(&h);
 
     // Seed initial primary approval so update can fall back to last-known-good.
     success(h.run_nfu(&["build"]));
@@ -144,22 +146,21 @@ fn rollback_restores_flake_lock_when_nfu_lock_write_fails() {
     );
 
     let pre_flake = h.read_flake_lock();
-    let pre_nfu = fs::read_to_string(&locks_file).unwrap();
+    let pre_nfu = h.read_nfu_lock();
     let pre_head = h.git(&["rev-parse", "HEAD"]).trim().to_string();
     assert!(pre_flake.contains("\"rev\": \"rev-RB\""));
     assert!(pre_nfu.contains("last-known-good"));
 
-    let _restore_guard = RestoreDirMode(locks_dir.clone());
-    fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
-
-    let out_rb = h.run_nfu(&["rollback"]);
+    let out_rb = rollback_with_file_size_limit(&h);
     assert!(
         !out_rb.status.success(),
-        "rollback should fail when locks/ is read-only"
+        "rollback should fail when nfu.lock cannot be written"
     );
+    let stderr = String::from_utf8_lossy(&out_rb.stderr);
+    assert!(stderr.contains("File too large"), "{stderr}");
 
     assert_eq!(h.read_flake_lock(), pre_flake);
-    assert_eq!(fs::read_to_string(&locks_file).unwrap(), pre_nfu);
+    assert_eq!(h.read_nfu_lock(), pre_nfu);
     assert_eq!(h.git(&["rev-parse", "HEAD"]).trim(), pre_head);
     assert!(!h.has_any_nfu_ref());
 }
@@ -445,42 +446,18 @@ fn rollback_handles_mm_index_state_without_modifying_index() {
 
 #[test]
 fn rollback_all_removes_recreated_flake_lock_when_nfu_write_fails() {
-    struct RestoreDirMode(PathBuf);
-    impl Drop for RestoreDirMode {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-        }
-    }
-
     let h = TestHarness::new("rollback-absent-flake-lock");
-    let locks_dir = h.repo_dir.join("locks");
-    let locks_file = locks_dir.join("nfu.lock");
-    fs::create_dir_all(&locks_dir).unwrap();
-    fs::write(&locks_file, "{\n  \"targets\": {},\n  \"version\": 1\n}\n").unwrap();
-    fs::remove_file(h.repo_dir.join("nfu.lock")).unwrap();
-    let config_path = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&config_path).unwrap();
-    fs::write(
-        &config_path,
-        config.replace("lock_file = \"nfu.lock\"", "lock_file = \"locks/nfu.lock\""),
-    )
-    .unwrap();
-    h.git(&["add", "-A"]);
-    h.git(&["commit", "-m", "chore: move nfu lock under locks/"]);
+    commit_oversized_nfu_lock(&h);
 
-    // Delete flake.lock and dirty locks/nfu.lock while locks/ is read-only -> rollback
-    // recreates flake.lock, fails writing locks/nfu.lock, and must unlink recreated flake.lock!
+    // Delete flake.lock and dirty nfu.lock -> rollback recreates flake.lock, fails
+    // writing nfu.lock, and must unlink the recreated flake.lock!
     fs::remove_file(h.repo_dir.join("flake.lock")).unwrap();
-    fs::write(
-        &locks_file,
-        format!("{}\n", stable_override_bytes("qutebrowser")),
-    )
-    .unwrap();
-    let _restore_guard = RestoreDirMode(locks_dir.clone());
-    fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    write_stable_override(&h, "qutebrowser");
 
-    let out = h.run_nfu(&["rollback"]);
+    let out = rollback_with_file_size_limit(&h);
     assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("File too large"), "{stderr}");
     assert!(
         !h.repo_dir.join("flake.lock").exists(),
         "recreated flake.lock must be removed when second write fails"

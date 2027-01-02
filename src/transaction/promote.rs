@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::lockfile::{NfuLock, OverrideEntry};
+use crate::lockfile::{NFU_LOCK_FILE, NfuLock, OverrideEntry};
 use crate::shared::signal::check_interrupted;
 
 use super::workspace::{self, GitError, GitWorkspacePort};
@@ -74,14 +74,13 @@ pub(super) struct LockPairOutcome {
 pub(super) fn write_lock_pair<G: GitWorkspacePort>(
     repo: &G,
     snapshot: &G::Snapshot,
-    lock_file: &str,
     flake_content: &str,
     nfu_content: Option<&str>,
 ) -> Result<LockPairOutcome> {
     check_interrupted().map_err(|_| TransactionError::Interrupted)?;
-    workspace::check_repo_lock_paths(repo, lock_file)?;
+    workspace::check_repo_lock_paths(repo)?;
     let flake_path = repo.root().join("flake.lock");
-    let nfu_path = repo.root().join(lock_file);
+    let nfu_path = repo.root().join(NFU_LOCK_FILE);
 
     let cur_flake = repo.read_file(&flake_path)?;
     let cur_nfu = match nfu_content {
@@ -92,7 +91,7 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
     let flake_changed = cur_flake.as_deref() != Some(flake_content);
     let nfu_changed = nfu_content.is_some_and(|next| cur_nfu.as_deref() != Some(next));
 
-    repo.verify_snapshot(snapshot, lock_file)?;
+    repo.verify_snapshot(snapshot)?;
 
     if flake_changed {
         repo.write_file(&flake_path, flake_content)?;

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::history::{ApprovedBuildRecord, BuildIdentity, PackageHistoryEntry, PackageSource};
-use crate::lockfile::{FlakeLock, OverrideEntry, OverrideSource};
+use crate::lockfile::{FlakeLock, NFU_LOCK_FILE, OverrideEntry, OverrideSource};
 use crate::policy::{ManagedPackage, TargetConfig};
 use crate::resolution::{
     LockedPackages, resolve_effective_policy, validate_locked_packages, verify_primary_input_locked,
@@ -24,18 +24,16 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let target = config.select_target(opts.target.as_deref())?;
         let verbose = opts.verbose;
         let repo = self.repo;
-        let lock_file = &config.lock_file;
-        let snapshot = repo.capture_snapshot(lock_file).map_err(invalid_pair)?;
-        let locks =
-            CheckoutLocks::read_snapshot(repo, &snapshot, lock_file).map_err(build_config_error)?;
-        repo.verify_snapshot(&snapshot, lock_file)?;
+        let snapshot = repo.capture_snapshot().map_err(invalid_pair)?;
+        let locks = CheckoutLocks::read_snapshot(repo, &snapshot).map_err(build_config_error)?;
+        repo.verify_snapshot(&snapshot)?;
 
         let flake_path = repo.root().join("flake.lock");
         let flake_lock = locks.parse_flake(&flake_path).map_err(invalid_pair)?;
         let (Some(flake_lock), Some(flake_bytes)) = (flake_lock, locks.flake.as_deref()) else {
             return Err(missing_lock(&flake_path));
         };
-        let nfu_path = repo.root().join(lock_file);
+        let nfu_path = repo.root().join(NFU_LOCK_FILE);
         if locks.nfu.is_none() {
             return Err(missing_lock(&nfu_path));
         }
@@ -50,12 +48,12 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let overrides = nfu_lock.effective_overrides(&target.name);
         let base_head = repo.snapshot_head(&snapshot);
         let worktree = self
-            .prepare_working_tree_worktree(base_head, lock_file, &locks)
+            .prepare_working_tree_worktree(base_head, &locks)
             .map_err(build_config_error)?;
         let cwd = worktree.path();
         self.verbose(format!("worktree: {}", cwd.display()));
         // The tracked files as copied, before anything can write to them.
-        let source_digest = worktree.tracked_tree_fingerprint(lock_file)?;
+        let source_digest = worktree.tracked_tree_fingerprint()?;
         let name = target.name.as_str();
         let installable = target.build_installable();
         self.report_progress(format!("Checking locked flake inputs for '{name}'"));

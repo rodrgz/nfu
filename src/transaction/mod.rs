@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::history::{HistoryError, HistoryLedgerPort};
-use crate::lockfile::{FlakeLock, LockfileError, NfuLock, OverrideEntry, OverrideTransition};
+use crate::lockfile::{
+    FlakeLock, LockfileError, NFU_LOCK_FILE, NfuLock, OverrideEntry, OverrideTransition,
+};
 use crate::policy::{PackageMode, PolicyError, RepoConfig, TargetConfig, TargetType};
 use crate::resolution::{
     CandidateEvalResult, EvalDiag, EvaluationContext, NixFailure, NixFailureKind, NixToolchainPort,
@@ -376,23 +378,17 @@ impl CheckoutLocks {
     pub(super) fn read_snapshot<G: GitWorkspacePort>(
         repo: &G,
         snapshot: &G::Snapshot,
-        lock_file: &str,
     ) -> Result<Self> {
-        let locks = Self::read(repo, lock_file)?;
-        repo.verify_snapshot_contents(
-            snapshot,
-            lock_file,
-            locks.flake.as_deref(),
-            locks.nfu.as_deref(),
-        )?;
+        let locks = Self::read(repo)?;
+        repo.verify_snapshot_contents(snapshot, locks.flake.as_deref(), locks.nfu.as_deref())?;
         Ok(locks)
     }
 
-    pub(super) fn read(repo: &impl GitWorkspacePort, lock_file: &str) -> Result<Self> {
-        workspace::check_repo_lock_paths(repo, lock_file)?;
+    pub(super) fn read(repo: &impl GitWorkspacePort) -> Result<Self> {
+        workspace::check_repo_lock_paths(repo)?;
         Ok(Self {
             flake: repo.read_file(&repo.root().join("flake.lock"))?,
-            nfu: repo.read_file(&repo.root().join(lock_file))?,
+            nfu: repo.read_file(&repo.root().join(NFU_LOCK_FILE))?,
         })
     }
 
@@ -429,14 +425,13 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     fn prepare_working_tree_worktree(
         &self,
         base_head: &str,
-        lock_file: &str,
         locks: &CheckoutLocks,
     ) -> Result<G::Worktree> {
         let wt = self.repo.create_worktree(base_head)?;
         self.repo.copy_tracked_files(&wt)?;
         self.refuse_submodule_flake(wt.path())?;
-        workspace::check_worktree_file_paths(&wt, lock_file)?;
-        for (relative, content) in [("flake.lock", &locks.flake), (lock_file, &locks.nfu)] {
+        workspace::check_worktree_file_paths(&wt)?;
+        for (relative, content) in [("flake.lock", &locks.flake), (NFU_LOCK_FILE, &locks.nfu)] {
             let path = wt.path().join(relative);
             let current = self.repo.read_file(&path)?;
             match content.as_deref() {
@@ -493,7 +488,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         })?;
         let config = RepoConfig::parse_toml(&raw)
             .map_err(|source| TransactionError::PolicyFile { path, source })?;
-        workspace::check_repo_lock_paths(self.repo, &config.lock_file)?;
+        workspace::check_repo_lock_paths(self.repo)?;
         Ok((config, raw))
     }
 
@@ -561,9 +556,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         candidate: &Candidate<'_>,
         run: impl FnOnce(&EvaluationContext<'_>) -> std::result::Result<T, EvalDiag>,
     ) -> std::result::Result<T, EvalDiag> {
-        workspace::check_worktree_file_paths(worktree, &candidate.config.lock_file)
-            .map_err(git_diag)?;
-        let worktree_lock_path = worktree.path().join(&candidate.config.lock_file);
+        workspace::check_worktree_file_paths(worktree).map_err(git_diag)?;
+        let worktree_lock_path = worktree.path().join(NFU_LOCK_FILE);
         let initial_raw = self.repo.read_file(&worktree_lock_path).map_err(git_diag)?;
         let worktree_lock = match initial_raw.as_deref() {
             Some(raw) => raw.parse::<NfuLock>().map_err(|source| {
@@ -587,20 +581,16 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             if last_written.borrow().as_deref() == Some(serialized.as_str()) {
                 return Ok(());
             }
-            workspace::check_worktree_file_paths(worktree, &candidate.config.lock_file)
+            workspace::check_worktree_file_paths(worktree)
                 .and_then(|()| self.repo.write_file(&worktree_lock_path, &serialized))
-                .and_then(|()| worktree.ensure_tracked_in_worktree(&candidate.config.lock_file))
+                .and_then(|()| worktree.ensure_tracked_in_worktree(NFU_LOCK_FILE))
                 .map_err(git_diag)?;
             *last_written.borrow_mut() = Some(serialized);
             Ok(())
         };
         let discover_baseline = || {
             let baseline = self
-                .prepare_working_tree_worktree(
-                    candidate.base_head,
-                    &candidate.config.lock_file,
-                    candidate.base_locks,
-                )
+                .prepare_working_tree_worktree(candidate.base_head, candidate.base_locks)
                 .map_err(|err| {
                     let kind = err.kind();
                     EvalDiag::from_error(err, kind)

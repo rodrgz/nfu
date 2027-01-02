@@ -9,7 +9,6 @@ fn auto_mode_works_without_nix_module_and_explicit_empty_warns() {
     fs::write(
         h.repo_dir.join("nfu.toml"),
         r#"version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -43,7 +42,6 @@ exclude = []
     fs::write(
         h.repo_dir.join("nfu.toml"),
         r#"version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -77,7 +75,6 @@ fn custom_pkgs_attr_preflight_uses_is_attrs_without_hello() {
     fs::write(
         &config_path,
         r#"version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -150,7 +147,6 @@ include = ["editor"]
     fs::write(
         &config_path,
         r#"version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"

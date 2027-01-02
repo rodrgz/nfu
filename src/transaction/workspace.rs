@@ -3,6 +3,7 @@ use std::process::ExitStatus;
 
 use thiserror::Error;
 
+use crate::lockfile::NFU_LOCK_FILE;
 use crate::shared::failure::FailureKind;
 use crate::shared::fs_atomic::FsError;
 use crate::shared::process::ProcessError;
@@ -54,18 +55,15 @@ pub(crate) trait DiagnosticStorePort {
     fn clear(&self);
 }
 
-pub(super) fn check_repo_lock_paths(repo: &impl GitWorkspacePort, lock_file: &str) -> Result<()> {
-    for file in ["flake.lock", lock_file] {
+pub(super) fn check_repo_lock_paths(repo: &impl GitWorkspacePort) -> Result<()> {
+    for file in ["flake.lock", NFU_LOCK_FILE] {
         repo.check_file_path(Path::new(file))?;
     }
     Ok(())
 }
 
-pub(super) fn check_worktree_file_paths(
-    worktree: &impl WorktreeHandle,
-    lock_file: &str,
-) -> Result<()> {
-    for file in ["nfu.toml", "flake.lock", lock_file] {
+pub(super) fn check_worktree_file_paths(worktree: &impl WorktreeHandle) -> Result<()> {
+    for file in ["nfu.toml", "flake.lock", NFU_LOCK_FILE] {
         worktree.check_file_path(Path::new(file))?;
     }
     Ok(())
@@ -75,7 +73,7 @@ pub(crate) trait WorktreeHandle {
     fn path(&self) -> &Path;
     fn ensure_tracked_in_worktree(&self, path: &str) -> Result<()>;
     fn check_file_path(&self, relative_path: &Path) -> Result<()>;
-    fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String>;
+    fn tracked_tree_fingerprint(&self) -> Result<String>;
 }
 
 pub(crate) trait GitWorkspacePort {
@@ -114,17 +112,16 @@ pub(crate) trait GitWorkspacePort {
     fn is_file_dirty(&self, path: &str) -> Result<bool>;
     /// The checkout's counterpart of `WorktreeHandle::tracked_tree_fingerprint`:
     /// both give the same digest for the same tracked files.
-    fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String>;
-    fn capture_snapshot(&self, lock_file: &str) -> Result<Self::Snapshot>;
+    fn tracked_tree_fingerprint(&self) -> Result<String>;
+    fn capture_snapshot(&self) -> Result<Self::Snapshot>;
     fn snapshot_head<'a>(&self, snapshot: &'a Self::Snapshot) -> &'a str;
     fn verify_snapshot_contents(
         &self,
         snapshot: &Self::Snapshot,
-        lock_file: &str,
         flake: Option<&str>,
         nfu: Option<&str>,
     ) -> Result<()>;
-    fn verify_snapshot(&self, snapshot: &Self::Snapshot, lock_file: &str) -> Result<()>;
+    fn verify_snapshot(&self, snapshot: &Self::Snapshot) -> Result<()>;
     fn create_worktree(&self, commit: &str) -> Result<Self::Worktree>;
     /// Fills the worktree with the tracked files of the checkout, as they are
     /// on disk.

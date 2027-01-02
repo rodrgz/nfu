@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::lockfile::{
-    FlakeLock, NfuLock, OverrideEntry, OverrideTransition, diff_transitions_with_evidence,
+    FlakeLock, NFU_LOCK_FILE, NfuLock, OverrideEntry, OverrideTransition,
+    diff_transitions_with_evidence,
 };
 use crate::policy::{EffectivePolicy, ManagedPackage, RepoConfig, TargetConfig};
 use crate::resolution::{CandidateEvalResult, verify_combined_binaries};
@@ -69,16 +70,16 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         };
         validate_update_inputs(&opts.inputs)?;
 
-        let snapshot = repo.capture_snapshot(&config.lock_file)?;
+        let snapshot = repo.capture_snapshot()?;
         let base_head = repo.snapshot_head(&snapshot);
-        let locks = CheckoutLocks::read_snapshot(repo, &snapshot, &config.lock_file)?;
+        let locks = CheckoutLocks::read_snapshot(repo, &snapshot)?;
         if opts.locked && locks.flake.is_none() {
             return Err(TransactionError::failure(
                 "flake.lock is missing; run nfu update to prepare the initial lock pair",
             ));
         }
-        repo.verify_snapshot(&snapshot, &config.lock_file)?;
-        locks.parse_nfu(&repo.root().join(&config.lock_file))?;
+        repo.verify_snapshot(&snapshot)?;
+        locks.parse_nfu(&repo.root().join(NFU_LOCK_FILE))?;
 
         let saved = SavedRuns { repo };
         let (preview, mut note) = if opts.dry_run {
@@ -86,7 +87,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         } else {
             saved.preview()?
         };
-        let wt = self.prepare_working_tree_worktree(base_head, &config.lock_file, &locks)?;
+        let wt = self.prepare_working_tree_worktree(base_head, &locks)?;
         self.verbose(format!("worktree: {}", wt.path().display()));
         let run = UpdateRun {
             wt: &wt,
@@ -95,7 +96,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             base_locks: &locks,
             opts,
             configuration: digest(&raw_config),
-            source: wt.tracked_tree_fingerprint(&config.lock_file)?,
+            source: wt.tracked_tree_fingerprint()?,
             nix_settings: self.nix.settings_fingerprint(wt.path()).map_err(|err| {
                 self.map_nix_failure(
                     "update",
@@ -136,7 +137,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         if opts.dry_run {
             check_interrupted().map_err(|_| TransactionError::Interrupted)?;
-            repo.verify_snapshot(&snapshot, &config.lock_file)?;
+            repo.verify_snapshot(&snapshot)?;
             let preview = SavedPreview::new(self.preview_fingerprint(&run)?, candidate);
             saved.save_preview(&preview)?;
             self.diagnostics.clear();
@@ -153,7 +154,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         let outcome = write_lock_pair(
             repo,
             &snapshot,
-            &config.lock_file,
             &candidate.flake_lock,
             Some(&candidate.nfu_lock),
         )?;
@@ -226,9 +226,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             .base_locks
             .parse_flake(&root.join("flake.lock"))?
             .unwrap_or_else(FlakeLock::empty);
-        let old_nfu_lock = run
-            .base_locks
-            .parse_nfu(&root.join(&run.config.lock_file))?;
+        let old_nfu_lock = run.base_locks.parse_nfu(&root.join(NFU_LOCK_FILE))?;
         for target in targets {
             old_nfu_lock.validate_paths(&target.name)?;
         }
@@ -378,7 +376,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         reprobed_changes: Option<bool>,
     ) -> Result<CheckedTarget> {
         let wt = run.wt;
-        let lock_file = &run.config.lock_file;
         let old_overrides = pins.old_nfu_lock.effective_overrides(&target.name);
         let pair = plan_candidate_lock_pair(CandidateLockPairInput {
             current_flake: run.base_locks.flake.as_deref(),
@@ -391,11 +388,11 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         // The cached result was checked with an unchanged pair.
         if reprobed_changes.is_none_or(|changed| changed || pair.nfu_lock_changed) {
-            let nfu_path = wt.path().join(lock_file);
+            let nfu_path = wt.path().join(NFU_LOCK_FILE);
             if self.repo.read_file(&nfu_path)?.as_deref() != Some(&pair.new_nfu_bytes) {
                 self.repo.write_file(&nfu_path, &pair.new_nfu_bytes)?;
             }
-            wt.ensure_tracked_in_worktree(lock_file)?;
+            wt.ensure_tracked_in_worktree(NFU_LOCK_FILE)?;
             self.nix
                 .dry_run_installables(wt.path(), &[target.build_installable()])
                 .map_err(|err| {

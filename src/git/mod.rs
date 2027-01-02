@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::lockfile::NFU_LOCK_FILE;
 use crate::shared::failure::FailureKind;
 use crate::shared::fs_atomic::{self, FsError};
 use crate::shared::process::{CommandOutput, ProcessError, run_command};
@@ -25,22 +26,18 @@ pub(crate) struct BaseSnapshot {
 }
 
 impl BaseSnapshot {
-    pub(crate) fn capture(repository: &GitCliAdapter, lock_file: &str) -> Result<Self, GitError> {
+    pub(crate) fn capture(repository: &GitCliAdapter) -> Result<Self, GitError> {
         repository.check_file_path(Path::new("flake.lock"))?;
-        repository.check_file_path(Path::new(lock_file))?;
+        repository.check_file_path(Path::new(NFU_LOCK_FILE))?;
         Ok(Self {
             head_sha: repository.head_sha()?,
             flake_lock_hash: fs_atomic::file_hash(&repository.root().join("flake.lock"))?,
-            nfu_lock_hash: fs_atomic::file_hash(&repository.root().join(lock_file))?,
+            nfu_lock_hash: fs_atomic::file_hash(&repository.root().join(NFU_LOCK_FILE))?,
         })
     }
 
-    pub(crate) fn verify_intact(
-        &self,
-        repository: &GitCliAdapter,
-        lock_file: &str,
-    ) -> Result<(), GitError> {
-        let current = Self::capture(repository, lock_file)?;
+    pub(crate) fn verify_intact(&self, repository: &GitCliAdapter) -> Result<(), GitError> {
+        let current = Self::capture(repository)?;
         if current.head_sha != self.head_sha {
             return Err(GitError::Message(format!(
                 "base repository HEAD changed concurrently ({} -> {}); aborting transaction",
@@ -48,12 +45,11 @@ impl BaseSnapshot {
                 short_sha(&current.head_sha)
             )));
         }
-        self.verify_hashes(lock_file, current.flake_lock_hash, current.nfu_lock_hash)
+        self.verify_hashes(current.flake_lock_hash, current.nfu_lock_hash)
     }
 
     fn verify_hashes(
         &self,
-        lock_file: &str,
         flake: Option<blake3::Hash>,
         nfu: Option<blake3::Hash>,
     ) -> Result<(), GitError> {
@@ -64,7 +60,7 @@ impl BaseSnapshot {
         }
         if nfu != self.nfu_lock_hash {
             return Err(GitError::Message(format!(
-                "{lock_file} changed concurrently; aborting transaction"
+                "{NFU_LOCK_FILE} changed concurrently; aborting transaction"
             )));
         }
         Ok(())
@@ -318,16 +314,16 @@ impl GitWorkspacePort for GitCliAdapter {
             .any(|&submodule| submodule))
     }
 
-    fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String, GitError> {
-        worktree::tracked_tree_fingerprint(&self.root, lock_file)
+    fn tracked_tree_fingerprint(&self) -> Result<String, GitError> {
+        worktree::tracked_tree_fingerprint(&self.root)
     }
 
-    fn capture_snapshot(&self, lock_file: &str) -> Result<BaseSnapshot, GitError> {
-        BaseSnapshot::capture(self, lock_file)
+    fn capture_snapshot(&self) -> Result<BaseSnapshot, GitError> {
+        BaseSnapshot::capture(self)
     }
 
-    fn verify_snapshot(&self, snapshot: &BaseSnapshot, lock_file: &str) -> Result<(), GitError> {
-        snapshot.verify_intact(self, lock_file)
+    fn verify_snapshot(&self, snapshot: &BaseSnapshot) -> Result<(), GitError> {
+        snapshot.verify_intact(self)
     }
 
     fn snapshot_head<'a>(&self, snapshot: &'a BaseSnapshot) -> &'a str {
@@ -337,12 +333,10 @@ impl GitWorkspacePort for GitCliAdapter {
     fn verify_snapshot_contents(
         &self,
         snapshot: &BaseSnapshot,
-        lock_file: &str,
         flake: Option<&str>,
         nfu: Option<&str>,
     ) -> Result<(), GitError> {
         snapshot.verify_hashes(
-            lock_file,
             flake.map(|raw| blake3::hash(raw.as_bytes())),
             nfu.map(|raw| blake3::hash(raw.as_bytes())),
         )
@@ -733,8 +727,8 @@ mod tests {
                 }
             }
             assert_eq!(
-                adapter.tracked_tree_fingerprint("nfu.lock").unwrap(),
-                worktree.tracked_tree_fingerprint("nfu.lock").unwrap(),
+                adapter.tracked_tree_fingerprint().unwrap(),
+                worktree.tracked_tree_fingerprint().unwrap(),
                 "{name}"
             );
             assert_eq!(fs::read(root.join(".git/index")).unwrap(), index, "{name}");
@@ -804,9 +798,9 @@ mod tests {
             add_submodule(root);
             add_clean_filter(root);
             write(root, "local.nix", "not committed yet\n");
-            let before = adapter.tracked_tree_fingerprint("nfu.lock").unwrap();
+            let before = adapter.tracked_tree_fingerprint().unwrap();
             edit(root);
-            let after = adapter.tracked_tree_fingerprint("nfu.lock").unwrap();
+            let after = adapter.tracked_tree_fingerprint().unwrap();
             assert_eq!(before != after, *changes, "{name}");
         }
     }

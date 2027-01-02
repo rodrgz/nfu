@@ -231,7 +231,6 @@ values for some settings.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `version` | `1` | Configuration format version. |
-| `lock_file` | `"nfu.lock"` | Override lockfile path relative to the repository root. Set the [overlay](#overlay)'s `lockFile` to the same file. |
 | `build_command` | `nix build` | [Command](#build-command) for the target build in verbose mode. |
 | `inputs.primary` | `"nixpkgs"` | Main package input. |
 | `inputs.secondary` | None | Alternative package input. An empty string disables it. |
@@ -383,7 +382,7 @@ package set the target uses.
 | Argument | Meaning |
 | --- | --- |
 | `inputs` | The flake's full input set. |
-| `lockFile` | Path to the override lockfile. Nix resolves `./nfu.lock` relative to the file that contains the expression. |
+| `lockFile` | Path to [`nfu.lock`](#nfulock) at the repository root. Nix resolves `./nfu.lock` relative to the file that contains the expression. |
 | `target` | Target name from `nfu.toml`. |
 | `exclude` | Optional list of forbidden overrides. An override for a listed attribute or one of its children fails evaluation. |
 
@@ -407,8 +406,8 @@ Configure the [module](#install-with-a-nix-module) under `programs.nfu`.
 | `lockFile`, `target` | None | Required overlay arguments when `applyOverlay` is enabled. |
 
 Policy options use camel case, including `buildCommand`, `fallback.order`,
-and `packages.policy.NAME.allowLocalBuild`. Define `version`, `lock_file`,
-and targets in `nfu.toml`.
+and `packages.policy.NAME.allowLocalBuild`. Define `version` and targets
+in `nfu.toml`.
 
 Explicit module values override [TOML settings](#settings), including empty
 lists and `null` where allowed. Lists and the `packages.policy` table are
@@ -486,7 +485,8 @@ packages.${system} = {
 
 ### nfu.lock
 
-`nfu.lock` stores the fallback chosen for each package by target. See
+`nfu.lock` stores the fallback chosen for each package by target. It is
+always at the repository root. See
 examples of [input](../tests/fixtures/lock-v1/valid/input-minimal.json),
 [release](../tests/fixtures/lock-v1/valid/release-target.json), and
 [last-known-good](../tests/fixtures/lock-v1/valid/lkg-github.json) overrides.

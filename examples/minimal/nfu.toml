@@ -1,5 +1,4 @@
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"

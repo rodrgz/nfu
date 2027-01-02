@@ -32,9 +32,7 @@ pub(super) fn format_status_human(r: &StatusReport, verbose: bool) -> String {
         r.lock_pair_status.as_str()
     );
     if !r.lock_present {
-        out.push_str(
-            "Override lock missing. Check lock_file in nfu.toml or restore the file from Git.\n",
-        );
+        out.push_str("Override lock missing. Restore nfu.lock from Git.\n");
     }
     match &r.last_successful_build {
         Some(ts) => {

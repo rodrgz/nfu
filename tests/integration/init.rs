@@ -72,7 +72,7 @@ fn init_preserves_an_existing_lock_without_force_and_can_replace_invalid_config(
     let report = json_success(h.run_nfu(&["init", "--force", "--json"]));
     assert_eq!(report["createdLock"], true);
     let raw = fs::read_to_string(&config).unwrap();
-    assert!(raw.contains("lock_file = \"nfu.lock\""));
+    assert!(raw.contains("[targets."));
 }
 
 #[test]

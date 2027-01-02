@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    TestHarness, failure, json_failure, json_success, reject_non_regular_files, rewrite_config,
-    run_failure, success,
+    TestHarness, failure, json_failure, json_success, reject_non_regular_files, run_failure,
+    success,
 };
 #[cfg(target_os = "linux")]
 use super::output::{process_is_running, wait_until};
@@ -327,54 +327,24 @@ fn a_flake_that_reads_submodules_is_refused() {
 fn status_rejects_non_regular_configuration_and_locks() {
     reject_non_regular_files(
         &["status", "--json"],
-        &["nfu.toml", "flake.lock", "nfu.lock", "locks/nfu.lock"],
+        &["nfu.toml", "flake.lock", "nfu.lock"],
     );
 }
 
 #[test]
-fn configured_lock_in_a_directory_can_be_read_and_mirrored() {
-    let h = TestHarness::new("nested-regular-lock");
-    fs::create_dir(h.repo_dir.join("locks")).unwrap();
-    fs::rename(
-        h.repo_dir.join("nfu.lock"),
-        h.repo_dir.join("locks/nfu.lock"),
-    )
-    .unwrap();
-    rewrite_config(&h, |raw| raw.replace("nfu.lock", "locks/nfu.lock"));
-    assert_eq!(
-        json_success(h.run_nfu(&["status", "--json"]))["lockPresent"],
-        true
-    );
-    h.git(&["add", "locks/nfu.lock"]);
-    json_success(h.run_nfu(&["build", "--json"]));
-}
-
-#[test]
-fn lock_paths_must_stay_inside_the_checkout() {
+fn lock_symlink_out_of_the_checkout_is_rejected() {
     let h = TestHarness::new("lock-path");
     let external = h.root.join("outside.lock");
     let original = h.read_nfu_lock();
     fs::write(&external, &original).unwrap();
-    let toml = h.repo_dir.join("nfu.toml");
-    let config = fs::read_to_string(&toml).unwrap();
-    std::os::unix::fs::symlink(&h.root, h.repo_dir.join("outside")).unwrap();
-    for path in [
-        external.to_str().unwrap(),
-        "../outside.lock",
-        "./flake.lock",
-        ".git/config",
-        "outside/outside.lock",
-    ] {
-        fs::write(&toml, config.replace("nfu.lock", path)).unwrap();
-        let out = h.run_nfu(&["build", "--json"]);
-        let error = json_failure(out, 1);
-        assert!(
-            error.contains("lock_file") || error.contains("symbolic link"),
-            "{error}"
-        );
-        assert_eq!(fs::read_to_string(&external).unwrap(), original);
-    }
-    fs::write(&toml, config.replace("nfu.lock", "./locks/nfu.lock")).unwrap();
+    let lock = h.repo_dir.join("nfu.lock");
+    fs::remove_file(&lock).unwrap();
+    symlink(&external, &lock).unwrap();
+    let error = json_failure(h.run_nfu(&["build", "--json"]), 1);
+    assert!(error.contains("symbolic link"), "{error}");
+    assert_eq!(fs::read_to_string(&external).unwrap(), original);
+
+    fs::remove_file(&lock).unwrap();
     let out = h.run_nfu(&["status", "--json"]);
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["lockPresent"], false);

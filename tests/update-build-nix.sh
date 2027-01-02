@@ -103,7 +103,6 @@ update_allows_ifd_by_default() {
 EOF
   cat > "$dir/nfu.toml" <<EOF
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -183,7 +182,6 @@ EOF
 EOF
   cat > "$dir/nfu.toml" <<EOF
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -265,7 +263,6 @@ default_build_preserves_result_link() {
 EOF
   cat > "$dir/nfu.toml" <<EOF
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -329,7 +326,6 @@ output_links_follow_nix_naming() {
 EOF
   cat > "$dir/nfu.toml" <<EOF
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -535,7 +531,6 @@ worktree_matches_nix_with_bracket_filenames() {
 EOF
   cat > "$dir/nfu.toml" <<EOF
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -644,7 +639,6 @@ EOF
 EOF
   cat > "$dir/nfu.toml" <<EOF
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -884,7 +878,6 @@ EOF
 EOF
   cat > "$dir/nfu.toml" <<'EOF'
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -1328,7 +1321,6 @@ PY
 EOF
   cat > "$dir/nfu.toml" <<EOF
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -1635,7 +1627,6 @@ substituters = http://127.0.0.1:$(cat "$root/port")"
 EOF
   cat > "$dir/nfu.toml" <<EOF
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"

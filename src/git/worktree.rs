@@ -9,6 +9,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use super::GitError;
+use crate::lockfile::NFU_LOCK_FILE;
 use crate::shared::fs_atomic::{self, FsError};
 use crate::shared::signal;
 use crate::transaction::workspace::WorktreeHandle;
@@ -100,8 +101,8 @@ impl WorktreeHandle for WorktreeGuard {
         Ok(())
     }
 
-    fn tracked_tree_fingerprint(&self, lock_file: &str) -> Result<String, GitError> {
-        tracked_tree_fingerprint(&self.path, lock_file)
+    fn tracked_tree_fingerprint(&self) -> Result<String, GitError> {
+        tracked_tree_fingerprint(&self.path)
     }
 }
 
@@ -161,8 +162,8 @@ fn copy_entry(root: &Path, path: &Path, destination: &Path) -> io::Result<()> {
 
 /// Digest of the tracked files as they are on disk in `root`, without the two
 /// locks and without submodules, which Nix leaves out of the source.
-pub(super) fn tracked_tree_fingerprint(root: &Path, lock_file: &str) -> Result<String, GitError> {
-    let left_out = [Path::new("flake.lock"), Path::new(lock_file)];
+pub(super) fn tracked_tree_fingerprint(root: &Path) -> Result<String, GitError> {
+    let left_out = [Path::new("flake.lock"), Path::new(NFU_LOCK_FILE)];
     let mut hasher = blake3::Hasher::new();
     for (path, submodule) in super::tracked_files(root)? {
         signal::check_interrupted().map_err(|_| GitError::Interrupted)?;

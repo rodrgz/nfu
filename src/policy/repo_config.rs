@@ -87,7 +87,6 @@ pub(crate) struct PackagesConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct RepoConfig {
     pub(super) explicit: Vec<&'static str>,
-    pub(crate) lock_file: String,
     pub(crate) build_command: Option<Vec<String>>,
     pub(crate) inputs: InputsConfig,
     pub(crate) fallback: FallbackConfig,
@@ -244,7 +243,6 @@ struct RawTomlTarget {
 #[serde(deny_unknown_fields)]
 struct RawRepoConfig {
     version: Option<u32>,
-    lock_file: Option<String>,
     build_command: Option<RawBuildCommand>,
     #[serde(default)]
     inputs: RawTomlInputs,
@@ -253,44 +251,6 @@ struct RawRepoConfig {
     #[serde(default)]
     packages: RawPackages,
     targets: Option<BTreeMap<String, RawTomlTarget>>,
-}
-
-fn validate_lock_file(raw: &str) -> Result<String> {
-    use std::path::{Component, Path, PathBuf};
-
-    let path = Path::new(raw);
-    let mut normalized = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::Normal(name) if !name.eq_ignore_ascii_case(".git") => normalized.push(name),
-            _ => {
-                return Err(PolicyError::Invalid(format!(
-                    "lock_file must stay inside the repository: {raw:?}"
-                )));
-            }
-        }
-    }
-    let name = normalized.to_string_lossy();
-    if name.is_empty()
-        || raw.ends_with('/')
-        || raw.ends_with("/.")
-        || name.starts_with(':')
-        || name.contains(['\0', '*', '?', '['])
-    {
-        return Err(PolicyError::Invalid(
-            "lock_file must name a file without Git pathspecs".into(),
-        ));
-    }
-    if ["flake.lock", "flake.nix", "nfu.toml"]
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
-    {
-        return Err(PolicyError::Invalid(format!(
-            "lock_file cannot overwrite {name}"
-        )));
-    }
-    Ok(name.into_owned())
 }
 
 impl RepoConfig {
@@ -303,7 +263,6 @@ impl RepoConfig {
             )));
         }
 
-        let lock_file = validate_lock_file(parsed.lock_file.as_deref().unwrap_or("nfu.lock"))?;
         let mut explicit = Vec::new();
         if parsed.build_command.is_some() {
             explicit.push("build_command");
@@ -370,7 +329,6 @@ impl RepoConfig {
 
         Ok(Self {
             explicit,
-            lock_file,
             build_command,
             inputs,
             fallback,
@@ -452,7 +410,6 @@ attr = "nixosConfigurations.host"
     fn parses_nfu_toml_structure() {
         let source = r#"
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -507,35 +464,5 @@ attr = "nixosConfigurations.host"
             .expect_err("empty primary must fail");
             assert!(err.to_string().contains("inputs.primary cannot be empty"));
         }
-    }
-
-    #[test]
-    fn lock_file_validator_never_panics_and_blocks_traversal_and_reserved_paths() {
-        for forbidden in [
-            "",
-            "/",
-            "/etc/passwd",
-            "../nfu.lock",
-            "a/../b",
-            ".git/config",
-            ".GIT/HEAD",
-            "flake.lock",
-            "FLAKE.NIX",
-            "nfu.toml",
-            ":(top)nfu.lock",
-            "locks/*.lock",
-            "locks/",
-            "locks/.",
-            "a\0b",
-        ] {
-            assert!(
-                validate_lock_file(forbidden).is_err(),
-                "expected rejection for {forbidden:?}"
-            );
-        }
-        assert_eq!(
-            validate_lock_file("./locks/nfu.lock").expect("valid relative lock"),
-            "locks/nfu.lock"
-        );
     }
 }

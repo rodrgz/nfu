@@ -29,7 +29,6 @@ const TEST_DRV: &str = "/nix/store/11111111111111111111111111111111-firefox.drv"
 
 const CONFIG_TOML: &str = r#"
 version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -86,7 +85,7 @@ impl WorktreeHandle for MemoryWorktree {
         Ok(())
     }
 
-    fn tracked_tree_fingerprint(&self, _: &str) -> GitResult<String> {
+    fn tracked_tree_fingerprint(&self) -> GitResult<String> {
         Ok("tree".to_owned())
     }
 }
@@ -204,11 +203,11 @@ impl GitWorkspacePort for MemoryWorkspace {
             .any(|dirty| dirty == std::path::Path::new(path)))
     }
 
-    fn tracked_tree_fingerprint(&self, _: &str) -> GitResult<String> {
+    fn tracked_tree_fingerprint(&self) -> GitResult<String> {
         Ok("tree".to_owned())
     }
 
-    fn capture_snapshot(&self, _: &str) -> GitResult<Self::Snapshot> {
+    fn capture_snapshot(&self) -> GitResult<Self::Snapshot> {
         self.head_sha()
     }
 
@@ -216,7 +215,7 @@ impl GitWorkspacePort for MemoryWorkspace {
         snapshot.as_str()
     }
 
-    fn verify_snapshot(&self, _: &Self::Snapshot, _: &str) -> GitResult<()> {
+    fn verify_snapshot(&self, _: &Self::Snapshot) -> GitResult<()> {
         if self.snapshot_intact {
             Ok(())
         } else {
@@ -227,7 +226,6 @@ impl GitWorkspacePort for MemoryWorkspace {
     fn verify_snapshot_contents(
         &self,
         _: &Self::Snapshot,
-        _: &str,
         _: Option<&str>,
         _: Option<&str>,
     ) -> GitResult<()> {
@@ -1195,7 +1193,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
         fail_nfu_write: true,
         ..Default::default()
     };
-    let err = write_lock_pair(&repo, &String::new(), "nfu.lock", "new", Some("new-nfu"))
+    let err = write_lock_pair(&repo, &String::new(), "new", Some("new-nfu"))
         .err()
         .expect("nfu write failure must error");
     assert!(err.to_string().contains("failed to write nfu.lock"));
@@ -1211,7 +1209,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
         fail_nfu_write: true,
         ..Default::default()
     };
-    let err = write_lock_pair(&repo, &String::new(), "nfu.lock", "new", Some("new-nfu"))
+    let err = write_lock_pair(&repo, &String::new(), "new", Some("new-nfu"))
         .err()
         .expect("nfu write failure must error");
     assert!(err.to_string().contains("failed to write nfu.lock"));
@@ -1228,7 +1226,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
         concurrent_flake_on_nfu_write: Some("external".to_string()),
         ..Default::default()
     };
-    let err = write_lock_pair(&repo, &String::new(), "nfu.lock", "new", Some("new-nfu"))
+    let err = write_lock_pair(&repo, &String::new(), "new", Some("new-nfu"))
         .err()
         .expect("concurrent edit recovery must error");
     assert!(matches!(
@@ -1251,7 +1249,7 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
         fail_flake_remove: true,
         ..Default::default()
     };
-    let err = write_lock_pair(&repo, &String::new(), "nfu.lock", "new", Some("new-nfu"))
+    let err = write_lock_pair(&repo, &String::new(), "new", Some("new-nfu"))
         .err()
         .expect("failed recovery must return dual error");
     assert!(matches!(err, TransactionError::RestoreFile { .. }));
@@ -1318,7 +1316,6 @@ fn build_rejects_missing_primary_before_discovery_checks_or_target_build() {
         let toml = format!(
             r#"
 version = 1
-lock_file = "nfu.lock"
 [inputs]
 primary = "missing"
 [targets.host]
@@ -1362,7 +1359,6 @@ include = {include}
     // Explicit flake-attr with include = [] still builds without inputs.primary.
     let flake_attr_toml = r#"
 version = 1
-lock_file = "nfu.lock"
 [inputs]
 primary = "missing"
 [targets.default]

@@ -61,7 +61,6 @@ impl TestHarness {
         fs::write(
             self.repo_dir.join("nfu.toml"),
             r#"version = 1
-lock_file = "nfu.lock"
 
 [inputs]
 primary = "nixpkgs"
@@ -98,16 +97,11 @@ cur_rev() {{
 }}
 
 qb_override_source() {{
-  lock_file="nfu.lock"
-  if [ -f nfu.toml ]; then
-    cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
-    if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
-  fi
-  if [ ! -f "$lock_file" ]; then echo "primary"; return; fi
-  if [ "$(grep -c '^\[targets\.' nfu.toml 2>/dev/null)" -gt 1 ] && grep -q '^  "targets": {{$' "$lock_file"; then
-    lock_content=$(sed -n '/^    "'"${{TARGET_BLOCK:-host}}"'": {{/,/^    }}/p' "$lock_file")
+  if [ ! -f nfu.lock ]; then echo "primary"; return; fi
+  if [ "$(grep -c '^\[targets\.' nfu.toml 2>/dev/null)" -gt 1 ] && grep -q '^  "targets": {{$' nfu.lock; then
+    lock_content=$(sed -n '/^    "'"${{TARGET_BLOCK:-host}}"'": {{/,/^    }}/p' nfu.lock)
   else
-    lock_content=$(cat "$lock_file")
+    lock_content=$(cat nfu.lock)
   fi
   if printf '%s\n' "$lock_content" | grep -q '"source": "input"'; then
     echo "stable"
@@ -150,13 +144,8 @@ inspect_one() {{
     qutebrowser | firefox) version=3.6.0 ;;
     editor) if [ ! -f "$STATE_DIR/fail-editor-version" ]; then version=2.0.0; fi ;;
   esac
-  lock_file="nfu.lock"
-  if [ -f nfu.toml ]; then
-    cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
-    if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
-  fi
-  input=$(sed -n 's/.*"input": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1)
-  nar_hash=$(sed -n 's/.*"narHash": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1)
+  input=$(sed -n 's/.*"input": "\([^"]*\)".*/\1/p' nfu.lock | head -n 1)
+  nar_hash=$(sed -n 's/.*"narHash": "\([^"]*\)".*/\1/p' nfu.lock | head -n 1)
   revision="${{src#lkg:}}"
   if [ -f "$STATE_DIR/ignore-overlay" ]; then
     input=ignored; nar_hash=ignored; revision=ignored
@@ -324,22 +313,12 @@ case "$sub" in
         type-error) cat "{inspect_fixtures}/type-error.stderr" >&2; exit 1 ;;
       esac
       if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
-      lock_file="nfu.lock"
-      if [ -f nfu.toml ]; then
-        cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
-        if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
-      fi
-      sed -n 's/.*"input": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1
+      sed -n 's/.*"input": "\([^"]*\)".*/\1/p' nfu.lock | head -n 1
       exit 0
     fi
     if echo "$all_args" | grep -q '\.passthru\.nfuNarHash'; then
       if [ -f "$STATE_DIR/ignore-overlay" ]; then echo ignored; exit 0; fi
-      lock_file="nfu.lock"
-      if [ -f nfu.toml ]; then
-        cfg_lock=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
-        if [ -n "$cfg_lock" ]; then lock_file="$cfg_lock"; fi
-      fi
-      sed -n 's/.*"narHash": "\([^"]*\)".*/\1/p' "$lock_file" | head -n 1
+      sed -n 's/.*"narHash": "\([^"]*\)".*/\1/p' nfu.lock | head -n 1
       exit 0
     fi
     if echo "$all_args" | grep -q ".#homeConfigurations" && echo "$all_args" | grep -q "builtins.attrNames"; then
@@ -635,8 +614,7 @@ case "$sub" in
         fi
       else
         cp flake.lock "$STATE_DIR/built-flake.lock"
-        lock_file=$(sed -n 's/^lock_file = "\([^"]*\)"/\1/p' nfu.toml | head -n 1)
-        cp "${{lock_file:-nfu.lock}}" "$STATE_DIR/built-nfu.lock"
+        cp nfu.lock "$STATE_DIR/built-nfu.lock"
         if [ -f "$STATE_DIR/target-build" ]; then
           . "$STATE_DIR/target-build"
         fi
@@ -923,14 +901,7 @@ pub(super) fn reject_non_regular_files(args: &[&str], paths: &[&str]) {
     for relative in paths {
         for kind in ["fifo", "directory", "symlink"] {
             let h = TestHarness::new("non-regular-file");
-            let mut files = vec!["nfu.toml", "flake.lock", "nfu.lock"];
-            if *relative == "locks/nfu.lock" {
-                fs::create_dir(h.repo_dir.join("locks")).unwrap();
-                fs::copy(h.repo_dir.join("nfu.lock"), h.repo_dir.join(relative)).unwrap();
-                rewrite_config(&h, |raw| raw.replace("nfu.lock", relative));
-                files.push(relative);
-            }
-            let original: Vec<_> = files
+            let original: Vec<_> = ["nfu.toml", "flake.lock", "nfu.lock"]
                 .into_iter()
                 .filter(|file| file != relative)
                 .map(|file| {
