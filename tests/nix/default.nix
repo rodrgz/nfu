@@ -752,6 +752,92 @@ in
     }) goldenInvalidFiles
   );
 
+  nfu-lib-hosts =
+    let
+      broken = throw "nfu.lib.hosts must not evaluate a host";
+      attrsOf = section: names: nfuLib.hosts { ${section} = pkgs.lib.genAttrs names (_name: broken); };
+      allSections = {
+        nixosConfigurations.laptop = broken;
+        darwinConfigurations.mac = broken;
+        homeConfigurations."user@laptop" = broken;
+        # Everything else in a flake is ignored.
+        packages = broken;
+        outPath = broken;
+      };
+      expected = {
+        laptop.attr = "nixosConfigurations.laptop";
+        mac.attr = "darwinConfigurations.mac";
+        "user@laptop".attr = ''homeConfigurations."user@laptop"'';
+      };
+      fails = self: !(builtins.tryEval (builtins.attrNames (nfuLib.hosts self))).success;
+    in
+    mkCheck "nfu-lib-hosts" [
+      {
+        condition = nfuLib.hosts allSections == expected;
+        message = "hosts must list every host of the three sections, even if none evaluates";
+      }
+      {
+        condition = builtins.fromJSON (builtins.toJSON (nfuLib.hosts allSections)) == expected;
+        message = "the result of hosts must be plain data that serializes to JSON";
+      }
+      {
+        condition =
+          nfuLib.hosts { inherit (allSections) nixosConfigurations; } == { inherit (expected) laptop; };
+        message = "a missing section must count as empty";
+      }
+      {
+        condition =
+          nfuLib.hosts { } == { }
+          &&
+            nfuLib.hosts {
+              packages = broken;
+              nixosModules = broken;
+            } == { };
+        message = "an argument without any configuration section must give no hosts";
+      }
+      {
+        condition =
+          attrsOf "nixosConfigurations" [
+            "_private"
+            "Web-1"
+            "user@host"
+            "host.example"
+            "1box"
+            "-dash"
+            "my host"
+            "café"
+            ''say"what''
+          ] == {
+            _private.attr = "nixosConfigurations._private";
+            Web-1.attr = "nixosConfigurations.Web-1";
+            "user@host".attr = ''nixosConfigurations."user@host"'';
+            "host.example".attr = ''nixosConfigurations."host.example"'';
+            "1box".attr = ''nixosConfigurations."1box"'';
+            "-dash".attr = ''nixosConfigurations."-dash"'';
+            "my host".attr = ''nixosConfigurations."my host"'';
+            "café".attr = "nixosConfigurations.\"café\"";
+            "say\"what".attr = ''nixosConfigurations."say\"what"'';
+          };
+        message = "hosts must quote names as `nfu init` does";
+      }
+      {
+        condition =
+          fails {
+            nixosConfigurations.laptop = broken;
+            homeConfigurations.laptop = broken;
+          }
+          && fails {
+            darwinConfigurations.mac = broken;
+            homeConfigurations.mac = broken;
+          }
+          && fails {
+            nixosConfigurations.box = broken;
+            darwinConfigurations.box = broken;
+          };
+        message = "a name in two sections must be an error";
+      }
+    ];
+
   nfu-lib-lock = mkCheck "nfu-lib-lock" [
     {
       condition = (nfuLib.readLock lockLib.emptyLock).version == 1;
@@ -1204,10 +1290,11 @@ in
     {
       condition =
         builtins.attrNames nfuLib == [
+          "hosts"
           "mkOverlay"
           "readLock"
         ];
-      message = "nfu.lib must export only mkOverlay and readLock";
+      message = "nfu.lib must export only hosts, mkOverlay and readLock";
     }
     {
       condition =

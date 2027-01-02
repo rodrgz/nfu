@@ -16,7 +16,7 @@ run_groups() {
   # Every case in run_case() belongs to one group.
   local groups=(
     "update_allows_ifd_by_default a_lock_from_another_version_is_replaced_by_the_printed_command build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
-    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back an_input_with_uncommitted_changes_fails_the_update module_policy_replaces_nfu_toml"
+    "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back an_input_with_uncommitted_changes_fails_the_update module_policy_replaces_nfu_toml nfu_lib_hosts_attrs_resolve"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
     "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
     # Slow: it waits for Nix to retry downloads.
@@ -561,6 +561,73 @@ EOF
   grep -q 'missing-input' "$dir/disabled.log" || { cat "$dir/disabled.log" >&2; return 1; }
 
   echo "module_policy_replaces_nfu_toml ok"
+}
+
+nfu_lib_hosts_attrs_resolve() {
+  local dir="$TMP_ROOT/lib-hosts"
+  init_git_repo "$dir"
+  cat > "$dir/flake.nix" <<EOF
+{
+  inputs = {
+    nixpkgs.url = "path:$NIXPKGS_PATH";
+    nfu = {
+      url = "path:$REPO_SOURCE";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = { self, nfu, ... }: {
+    nixosConfigurations = {
+      plain.marker = "plain";
+      "host.example".marker = "host.example";
+      "1box".marker = "1box";
+      broken = throw "nfu.lib.hosts evaluated a host";
+    };
+    darwinConfigurations."my mac".marker = "my mac";
+    homeConfigurations."user@laptop".marker = "user@laptop";
+    nfu.targets = nfu.lib.hosts self;
+  };
+}
+EOF
+  git -C "$dir" add flake.nix
+
+  # .#.nfu, because .#nfu would be a package with that name.
+  local targets
+  targets="$(cd "$dir" && nix --extra-experimental-features "nix-command flakes" eval --json '.#.nfu.targets')"
+  python3 - "$targets" >"$dir/installables" <<'PY'
+import json, sys
+targets = json.loads(sys.argv[1])
+expected = {
+    "plain": "nixosConfigurations.plain",
+    "host.example": 'nixosConfigurations."host.example"',
+    "1box": 'nixosConfigurations."1box"',
+    "broken": "nixosConfigurations.broken",
+    "my mac": 'darwinConfigurations."my mac"',
+    "user@laptop": 'homeConfigurations."user@laptop"',
+}
+assert targets == {name: {"attr": attr} for name, attr in expected.items()}, targets
+for name, target in targets.items():
+    if name != "broken":
+        print(name, target["attr"], sep="\t")
+PY
+
+  local name attr found
+  while IFS=$'\t' read -r name attr; do
+    found="$(cd "$dir" && nix --extra-experimental-features "nix-command flakes" eval --raw ".#$attr.marker" </dev/null)"
+    [ "$found" = "$name" ] || { echo "$attr resolved to '$found', not '$name'" >&2; return 1; }
+  done <"$dir/installables"
+
+  sed -i '/homeConfigurations/a\    homeConfigurations.plain = throw "unused";\n    homeConfigurations."1box" = throw "unused";' "$dir/flake.nix"
+  if (cd "$dir" && nix --extra-experimental-features "nix-command flakes" eval --json '.#.nfu.targets') >"$dir/repeated.log" 2>&1; then
+    echo "nfu.lib.hosts accepted a name in two sections" >&2
+    return 1
+  fi
+  local line
+  for line in '"plain" is in nixosConfigurations and homeConfigurations' '"1box" is in nixosConfigurations and homeConfigurations'; do
+    grep -qF "$line" "$dir/repeated.log" || { cat "$dir/repeated.log" >&2; return 1; }
+  done
+
+  echo "nfu_lib_hosts_attrs_resolve ok"
 }
 
 workflow_reference_documents_commands() {
@@ -2321,6 +2388,9 @@ run_case() {
       ;;
     module_policy_replaces_nfu_toml)
       module_policy_replaces_nfu_toml
+      ;;
+    nfu_lib_hosts_attrs_resolve)
+      nfu_lib_hosts_attrs_resolve
       ;;
     workflow_reference_documents_commands)
       workflow_reference_documents_commands
