@@ -31,7 +31,7 @@ impl fmt::Display for PolicySource {
 }
 
 /// The policy of a single target.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EffectivePolicy {
     pub(crate) source: PolicySource,

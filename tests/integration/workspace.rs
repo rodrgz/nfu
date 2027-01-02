@@ -14,7 +14,7 @@ use super::harness::{
 use super::output::{process_is_running, wait_until};
 
 /// Waits until the fake nix blocks, and returns the worktree it runs in.
-fn blocked_worktree(h: &TestHarness, child: &mut Child) -> PathBuf {
+pub(super) fn blocked_worktree(h: &TestHarness, child: &mut Child) -> PathBuf {
     let marker = h.state_dir.join("active-worktree");
     let start = Instant::now();
     loop {

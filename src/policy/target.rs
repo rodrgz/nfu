@@ -96,7 +96,7 @@ impl TargetType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TargetConfig {
     pub(crate) name: String,
     pub(crate) target_type: TargetType,

@@ -40,7 +40,13 @@ failure to read the output never counts as a flake without targets, because
 `update` drops the overrides of targets that are gone.
 
 [`update`](../src/transaction/update.rs) resolves all selected targets against
-one input graph and rechecks `flake.nix` before publishing the result.
+one input graph. Before publishing the result, it compares the tracked files of
+the checkout with those it copied. If they differ, it copies them again, with
+the new lockfiles, and reads the `nfu` output and the policy of each selected
+target there. It publishes nothing if one of these changed, if the set of
+targets changed in a run of all targets, or if it can't read them. It repeats
+this until the checkout matches the copy it read. Without an edit, this costs
+no Nix evaluation.
 [`rollback`](../src/transaction/rollback.rs) obtains its baseline from Git and
 reads no configuration: the `primary` input recorded in `nfu.lock` tells which
 overrides depend on an input.

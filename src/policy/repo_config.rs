@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use super::target::{TargetConfig, TargetType};
 use super::{CacheUrl, FallbackOrder, FallbackStep, PolicyError, Result};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InputsConfig {
     pub(crate) primary: String,
@@ -22,7 +22,7 @@ impl Default for InputsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FallbackConfig {
     pub(crate) enable: bool,
@@ -66,13 +66,13 @@ pub(crate) enum PackageMode {
     Auto,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PackagePolicyOverride {
     pub(crate) allow_local_build: Option<bool>,
     pub(crate) check_attr: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PackagesConfig {
     pub(crate) mode: PackageMode,
     pub(crate) include: Vec<String>,
@@ -83,7 +83,7 @@ pub(crate) struct PackagesConfig {
 /// The policy that the entry of a target in `nfu.targets` holds. It applies when
 /// the target does not enable the module. A key that the entry leaves out has the
 /// default of the module option.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EntryPolicy {
     /// The policy keys that the entry sets.
     pub(crate) keys: Vec<&'static str>,

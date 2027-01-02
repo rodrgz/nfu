@@ -4,6 +4,7 @@ mod architecture;
 mod build;
 mod candidates;
 mod cli;
+mod concurrent;
 mod discovery;
 mod errors;
 mod fast_path;

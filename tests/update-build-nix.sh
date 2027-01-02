@@ -19,7 +19,7 @@ run_groups() {
     "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back an_input_with_uncommitted_changes_fails_the_update one_policy_source_per_target nfu_lib_hosts_attrs_resolve"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
     "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
-    "init_snippets_evaluate the_output_is_read_past_a_package_named_nfu a_broken_host_does_not_stop_the_others an_unreadable_output_keeps_the_locks a_preview_is_reused_without_a_flake_lock"
+    "init_snippets_evaluate the_output_is_read_past_a_package_named_nfu a_broken_host_does_not_stop_the_others an_unreadable_output_keeps_the_locks a_preview_is_reused_without_a_flake_lock a_concurrent_edit_aborts_only_when_it_changes_the_policy"
     # Slow: it waits for Nix to retry downloads.
     "retried_downloads_pass_and_failed_caches_abort"
   )
@@ -2749,6 +2749,111 @@ PY
   echo "a_preview_is_reused_without_a_flake_lock ok"
 )
 
+# An edit during update stops it only when it changes the policy of a target. A
+# nix in front of the real one makes the edit when nfu first reads the output,
+# which is after nfu copied the tracked files.
+a_concurrent_edit_aborts_only_when_it_changes_the_policy() (
+  export NIX_CONFIG=$'substituters =\nextra-substituters =\nfallback = false\nexperimental-features = nix-command flakes'
+  local root="$TMP_ROOT/concurrent-edit"
+  local dir="$root/repo" log="$root/update.log"
+  mkdir -p "$root/bin" "$root/extra" "$root/other-extra"
+  echo '{ outputs = _: { }; }' >"$root/extra/flake.nix"
+  echo '{ outputs = _: { }; }' >"$root/other-extra/flake.nix"
+  init_git_repo "$dir"
+  cat >"$dir/flake.nix" <<EOF
+{
+  inputs = {
+    nixpkgs.url = "path:$NIXPKGS_PATH";
+    extra.url = "path:$root/extra";
+    nfu = {
+      url = "path:$REPO_SOURCE";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = { nixpkgs, nfu, ... }:
+    let
+      pkgs = import nixpkgs { system = "$SYSTEM"; };
+      # The parts of NixOS that the nfu module and the CLI use.
+      base = { lib, ... }: {
+        options = {
+          environment.systemPackages = lib.mkOption { type = lib.types.listOf lib.types.package; };
+          nixpkgs.overlays = lib.mkOption { type = lib.types.listOf lib.types.unspecified; };
+          assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; };
+          system.build.toplevel = lib.mkOption { type = lib.types.package; };
+        };
+        config._module.args.pkgs = pkgs;
+        config.system.build.toplevel = pkgs.writeText "nfu-concurrent-host" "host";
+      };
+    in {
+      nfu.targets.host.attr = "nixosConfigurations.host";
+      nixosConfigurations.host = nixpkgs.lib.evalModules {
+        modules = [ base nfu.nixosModules.default ./host.nix ];
+      } // { inherit pkgs; };
+    };
+}
+EOF
+  echo '{ programs.nfu.enable = true; }' >"$dir/host.nix"
+  echo 'first' >"$dir/notes"
+  printf '{"targets":{},"version":1}\n' >"$dir/nfu.lock"
+  git -C "$dir" add flake.nix host.nix notes nfu.lock
+  git -C "$dir" commit -q -m "chore: no flake.lock yet"
+
+  cat >"$root/bin/nix" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *" .#.nfu" ]] && [ -d "$root/edit" ]; then
+  cp -R "$root/edit/." "$dir/"
+  rm -r "$root/edit"
+fi
+exec "$(command -v nix)" "\$@"
+EOF
+  chmod +x "$root/bin/nix"
+  # Runs update while the files in $root/edit replace those of the checkout.
+  update_with_edit() {
+    local status=0
+    (cd "$dir" && PATH="$root/bin:$PATH" "$NFU_BIN" update -v) >"$log" 2>&1 || status=$?
+    if [ -e "$root/edit" ]; then
+      echo "the edit was not made" >&2
+      status=99
+    fi
+    git -C "$dir" checkout -q -- flake.nix host.nix notes
+    return "$status"
+  }
+  # Expects update to fail with every given text, and to write nothing.
+  rejected() {
+    if update_with_edit; then
+      echo "update published across a concurrent edit" >&2
+      cat "$log" >&2
+      return 1
+    fi
+    local expected
+    for expected in "$@"; do
+      grep -qF "$expected" "$log" || { echo "missing $expected" >&2; cat "$log" >&2; return 1; }
+    done
+    test ! -e "$dir/flake.lock"
+    git -C "$dir" diff --quiet -- nfu.lock
+  }
+
+  mkdir "$root/edit"
+  echo '{ programs.nfu = { enable = true; fallback.enable = false; }; }' >"$root/edit/host.nix"
+  rejected "the configuration or policy of target 'host' changed concurrently" || return 1
+
+  mkdir "$root/edit"
+  sed 's|/extra"|/other-extra"|' "$dir/flake.nix" >"$root/edit/flake.nix"
+  rejected "nfu could not check whether the policy changed" "lock file" || return 1
+
+  mkdir "$root/edit"
+  sed '1i # A comment.' "$dir/flake.nix" >"$root/edit/flake.nix"
+  echo 'second' >"$root/edit/notes"
+  echo '{ programs.nfu.enable = true; } # the same policy' >"$root/edit/host.nix"
+  update_with_edit || { cat "$log" >&2; return 1; }
+  grep -qF "left the configuration and policy of the updated targets unchanged" "$log" ||
+    { cat "$log" >&2; return 1; }
+  test -f "$dir/flake.lock"
+
+  echo "a_concurrent_edit_aborts_only_when_it_changes_the_policy ok"
+)
+
 run_case() {
   local name="$1"
   case "$name" in
@@ -2769,6 +2874,9 @@ run_case() {
       ;;
     a_preview_is_reused_without_a_flake_lock)
       a_preview_is_reused_without_a_flake_lock
+      ;;
+    a_concurrent_edit_aborts_only_when_it_changes_the_policy)
+      a_concurrent_edit_aborts_only_when_it_changes_the_policy
       ;;
     packages_that_do_not_evaluate_fall_back)
       packages_that_do_not_evaluate_fall_back

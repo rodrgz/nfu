@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Instant;
 
 use crate::lockfile::{
@@ -6,7 +7,8 @@ use crate::lockfile::{
     diff_transitions_with_evidence,
 };
 use crate::policy::{EffectivePolicy, ManagedPackage, RepoConfig, TargetConfig};
-use crate::resolution::{CandidateEvalResult, verify_combined_binaries};
+use crate::resolution::{CandidateEvalResult, resolve_effective_policy, verify_combined_binaries};
+use crate::shared::failure::FailureKind;
 use crate::shared::signal::check_interrupted;
 
 use super::plan::{
@@ -16,7 +18,7 @@ use super::plan::{
 use super::promote::{
     CandidateLockPairInput, Selection, plan_candidate_lock_pair, write_lock_pair,
 };
-use super::workspace::{GitWorkspacePort, WorktreeHandle};
+use super::workspace::{self, GitWorkspacePort, WorktreeHandle};
 use super::{
     Candidate, CheckoutLocks, Result, RunAction, RunPhase, RunReport, TargetReport,
     TransactionDeps, TransactionError, UpdateOptions, append_empty_packages_warning,
@@ -90,8 +92,6 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         } else {
             saved.preview()?
         };
-        // Read before the worktree copies it, to notice a later edit.
-        let flake_nix = self.read_flake_nix()?;
         let wt = self.prepare_working_tree_worktree(base_head, &locks)?;
         self.verbose(format!("worktree: {}", wt.path().display()));
         let run = UpdateRun {
@@ -159,9 +159,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             }
         };
         candidate.report.notes.extend(note);
-        self.clear();
 
         if opts.dry_run {
+            self.clear();
             check_interrupted().map_err(|_| TransactionError::Interrupted)?;
             repo.verify_snapshot(&snapshot)?;
             let preview = SavedPreview::new(self.preview_fingerprint(&run)?, candidate);
@@ -170,12 +170,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             return Ok(preview.candidate.report);
         }
 
-        // The policy that chose these overrides must still be the one on disk.
-        if self.read_flake_nix()? != flake_nix {
-            return Err(TransactionError::failure(
-                "flake.nix changed concurrently; aborting transaction",
-            ));
-        }
+        self.check_concurrent_edits(&run, &snapshot, &config, &targets, &candidate)?;
+        self.clear();
         let outcome = write_lock_pair(
             repo,
             &snapshot,
@@ -200,13 +196,120 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         Ok(candidate.report)
     }
 
-    /// The bytes of flake.nix in the checkout, when it is a regular file.
-    fn read_flake_nix(&self) -> Result<Option<Vec<u8>>> {
-        let path = self.repo.root().join("flake.nix");
-        if !self.repo.file_exists(&path) {
-            return Ok(None);
+    /// Fails when an edit made during the run changed the configuration or the
+    /// policy of a target of the run. Edits that leave both alone do not matter.
+    fn check_concurrent_edits(
+        &self,
+        run: &UpdateRun<'_, G::Worktree>,
+        snapshot: &G::Snapshot,
+        config: &RepoConfig,
+        targets: &[&TargetConfig],
+        candidate: &PreparedUpdate,
+    ) -> Result<()> {
+        // The tracked files that are known to give what the run used.
+        let mut checked = run.source.clone();
+        let mut used = None;
+        loop {
+            check_interrupted().map_err(|_| TransactionError::Interrupted)?;
+            if self.repo.tracked_tree_fingerprint()? == checked {
+                return Ok(());
+            }
+            self.repo.verify_snapshot(snapshot)?;
+            self.report_progress(
+                "Tracked files changed during the update; checking the configuration again...",
+            );
+            let policies = match &used {
+                Some(policies) => policies,
+                None => used.insert(
+                    self.policies_of_run(run, targets, candidate)
+                        .map_err(unchecked_edit)?,
+                ),
+            };
+            checked = self.compare_current_files(run, config, targets, policies, candidate)?;
+            self.verbose(
+                "The concurrent edit left the configuration and policy of the updated targets unchanged.",
+            );
         }
-        Ok(self.repo.read_file_bytes(&path)?)
+    }
+
+    /// The policies that the run used, read in its own worktree with the locks
+    /// of the candidate. A reused preview does not hold all of them.
+    fn policies_of_run(
+        &self,
+        run: &UpdateRun<'_, G::Worktree>,
+        targets: &[&TargetConfig],
+        candidate: &PreparedUpdate,
+    ) -> Result<Vec<EffectivePolicy>> {
+        workspace::check_worktree_file_paths(run.wt)?;
+        for (file, content) in [
+            ("flake.lock", &candidate.flake_lock),
+            (NFU_LOCK_FILE, &candidate.nfu_lock),
+        ] {
+            self.repo.write_file(&run.wt.path().join(file), content)?;
+            run.wt.ensure_tracked_in_worktree(file)?;
+        }
+        targets
+            .iter()
+            .map(|target| self.read_policy(run.wt.path(), target))
+            .collect()
+    }
+
+    /// Compares a new copy of the tracked files, with the locks of the
+    /// candidate, to what the run used. Returns the fingerprint of the copy.
+    fn compare_current_files(
+        &self,
+        run: &UpdateRun<'_, G::Worktree>,
+        config: &RepoConfig,
+        targets: &[&TargetConfig],
+        used: &[EffectivePolicy],
+        candidate: &PreparedUpdate,
+    ) -> Result<String> {
+        // Nix needs the new pins to evaluate, which the checkout does not have.
+        let locks = CheckoutLocks {
+            flake: Some(candidate.flake_lock.clone()),
+            nfu: Some(candidate.nfu_lock.clone()),
+        };
+        let copy = self
+            .prepare_working_tree_worktree(run.base_head, &locks)
+            .map_err(unchecked_edit)?;
+        let source = copy.tracked_tree_fingerprint()?;
+        let current = self
+            .load_config(
+                copy.path(),
+                "update",
+                run.name(),
+                "could not read the `nfu` output of flake.nix",
+            )
+            .map_err(unchecked_edit)?;
+        // Without --target, the run drops the overrides of all other targets.
+        if run.opts.target.is_none() && !current.targets.keys().eq(config.targets.keys()) {
+            return Err(targets_changed(config, &current));
+        }
+        for (target, used) in targets.iter().zip(used) {
+            if current.targets.get(&target.name) != Some(*target)
+                || self
+                    .read_policy(copy.path(), target)
+                    .map_err(unchecked_edit)?
+                    != *used
+            {
+                return Err(TransactionError::failure(format!(
+                    "the configuration or policy of target '{}' changed concurrently during the update; nothing was written; run `nfu update` again",
+                    target.name
+                )));
+            }
+        }
+        Ok(source)
+    }
+
+    fn read_policy(&self, flake_dir: &Path, target: &TargetConfig) -> Result<EffectivePolicy> {
+        resolve_effective_policy(self.nix, flake_dir, target).map_err(|err| {
+            self.map_nix_failure(
+                "update",
+                &target.name,
+                "could not read the policy of the target",
+                &err,
+            )
+        })
     }
 
     fn preview_fingerprint(&self, run: &UpdateRun<'_, G::Worktree>) -> Result<PreviewFingerprint> {
@@ -548,6 +651,41 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             update_caches,
         })
     }
+}
+
+/// nfu could not read what the edited files say, so it can't tell whether they
+/// give the same policy.
+fn unchecked_edit(error: TransactionError) -> TransactionError {
+    if error.kind() == FailureKind::Interrupted {
+        return TransactionError::Interrupted;
+    }
+    error.reworded(format!(
+        "tracked files changed concurrently during the update, and nfu could not check whether the policy changed; nothing was written; run `nfu update` again: {}",
+        error.message()
+    ))
+}
+
+fn targets_changed(used: &RepoConfig, current: &RepoConfig) -> TransactionError {
+    let only_in = |these: &RepoConfig, those: &RepoConfig, label: &str| {
+        let names: Vec<&str> = these
+            .targets
+            .keys()
+            .filter(|name| !those.targets.contains_key(*name))
+            .map(String::as_str)
+            .collect();
+        (!names.is_empty()).then(|| format!("{label}: {}", names.join(", ")))
+    };
+    let changes: Vec<String> = [
+        only_in(current, used, "added"),
+        only_in(used, current, "removed"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    TransactionError::failure(format!(
+        "the targets of the `nfu` output changed concurrently during the update ({}); nothing was written; run `nfu update` again",
+        changes.join("; ")
+    ))
 }
 
 fn digest(raw: &str) -> String {

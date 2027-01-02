@@ -279,6 +279,25 @@ case "$sub" in
           echo "error: flake 'git+file://$PWD' requires lock file changes but they're not allowed due to '--no-update-lock-file'" >&2
           exit 1
         fi
+        case "$all_args" in
+          *" .#.nfu")
+            # What happens in the checkout while nfu reads the output, by the
+            # number of the read.
+            read=$(grep -cFx "eval $all_args" "$STATE_DIR/nix-calls")
+            if [ -d "$STATE_DIR/edit-at-read-$read" ]; then
+              cp -R "$STATE_DIR/edit-at-read-$read/." "{repo_dir}/"
+            fi
+            if [ -f "$STATE_DIR/block-at-read-$read" ]; then
+              printf '%s\n' "$PWD" > "$STATE_DIR/active-worktree"
+              exec sleep 60
+            fi
+            ;;
+        esac
+        # Tracked files of the worktree can make its evaluation fail.
+        if [ -s eval-error ]; then
+          cat eval-error >&2
+          exit 1
+        fi
         output=$(nfu_output)
         case "$all_args" in
           *" .#.nfu")
@@ -427,6 +446,11 @@ case "$sub" in
       exit 0
     fi
     if echo "$all_args" | grep -q "_internal.spec"; then
+      # A tracked file of the worktree can stand for an enabled module.
+      if [ -f module-spec.json ]; then
+        cat module-spec.json
+        exit 0
+      fi
       if [ -f "$STATE_DIR/fail-baseline-policy" ] && [ "$(qb_override_source)" = stable ]; then
         echo "error: baseline policy unavailable" >&2
         exit 1
@@ -694,6 +718,7 @@ echo "fake nix: unhandled args: $sub $*" >&2
 exit 1
 "#,
             state_dir = self.state_dir.display(),
+            repo_dir = self.repo_dir.display(),
             inspect_fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/nix-inspect"),
         );
         let nix_path = self.bin_dir.join("nix");
@@ -1134,7 +1159,7 @@ pub(super) fn pause_at(h: &TestHarness, stage: &str, pause_flag: &str) -> Child 
 }
 
 pub(super) fn verify_concurrent_base_changes(stage: &str, pause_flag: &str) {
-    for changed in ["HEAD", "flake.lock", "nfu.lock", "flake.nix"] {
+    for changed in ["HEAD", "flake.lock", "nfu.lock"] {
         let h = TestHarness::new(&format!("{stage}-race-{changed}"));
         h.set_next_flake_lock("rev-prepared", "sha256-prepared=", "other-prepared");
         let child = pause_at(&h, stage, pause_flag);

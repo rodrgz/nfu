@@ -63,6 +63,14 @@ both lockfiles stay unchanged. It reads the [targets](#targets) after
 refreshing the inputs. If it can't read the `nfu` output, it stops and
 changes nothing.
 
+You can edit the repository while `update` runs. An edit of a tracked file
+stops it, with both lockfiles unchanged, only if it changes the entry or the
+policy of a target being updated, or, without `--target`, adds or removes a
+target. It also stops if `nfu` can't read them again after the edit, for example
+after a change of the flake inputs. Run `nfu update` again then. Other edits,
+such as a new system package, don't stop it. A new commit or an edit of a
+lockfile always does.
+
 | Option | Effect |
 | --- | --- |
 | `--input NAME` | Refresh only this input. Repeat the option to select several inputs. |
