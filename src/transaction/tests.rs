@@ -21,7 +21,8 @@ use super::promote::write_lock_pair;
 use super::workspace::{DiagnosticStorePort, GitError, GitWorkspacePort, WorktreeHandle};
 use super::{
     BuildOptions, Result, RollbackMode, RollbackOptions, RollbackOutcomeMode, RollbackReport,
-    RunPhase, TransactionDeps, TransactionError, UpdateOptions, validate_update_inputs,
+    RunPhase, TransactionDeps, TransactionError, UpdateOptions, compute_input_diffs,
+    validate_update_inputs,
 };
 
 const TEST_DRV: &str = "/nix/store/11111111111111111111111111111111-firefox.drv";
@@ -45,6 +46,8 @@ struct MemoryWorkspace {
     fail_flake_restore: bool,
     fail_flake_remove: bool,
     concurrent_flake_on_nfu_write: Option<String>,
+    concurrent_nfu_on_flake_write: Option<String>,
+    fail_preview_remove: bool,
     snapshot_intact: bool,
     head: String,
     dirty_files: Vec<PathBuf>,
@@ -130,6 +133,11 @@ impl GitWorkspacePort for MemoryWorkspace {
                 return Err(workspace_error("failed to write nfu.lock"));
             }
             if path.ends_with("flake.lock") {
+                if let Some(external) = &self.concurrent_nfu_on_flake_write {
+                    self.files
+                        .borrow_mut()
+                        .insert("/base/nfu.lock".to_string(), external.clone());
+                }
                 let count = self.flake_writes.get();
                 self.flake_writes.set(count + 1);
                 if self.fail_flake_restore && count >= 1 {
@@ -147,6 +155,9 @@ impl GitWorkspacePort for MemoryWorkspace {
         let name = path.to_str().unwrap().to_string();
         if self.fail_flake_remove && path.ends_with("flake.lock") {
             return Err(workspace_error("failed to remove flake.lock"));
+        }
+        if self.fail_preview_remove && path.ends_with("preview.json") {
+            return Err(workspace_error("failed to remove preview.json"));
         }
         self.files.borrow_mut().remove(&name);
         Ok(())
@@ -1177,6 +1188,92 @@ fn write_lock_pair_recovery_handles_present_absent_concurrent_and_dual_errors() 
     let msg = err.to_string();
     assert!(msg.contains("failed to write nfu.lock"), "{msg}");
     assert!(msg.contains("failed to remove flake.lock"), "{msg}");
+
+    // 5. External edit to nfu.lock after the snapshot check -> nothing of nfu stays.
+    let repo = MemoryWorkspace {
+        files: RefCell::new(BTreeMap::from([
+            ("/base/flake.lock".to_string(), "old".to_string()),
+            ("/base/nfu.lock".to_string(), "old-nfu".to_string()),
+        ])),
+        snapshot_intact: true,
+        concurrent_nfu_on_flake_write: Some("external".to_string()),
+        ..Default::default()
+    };
+    let err = write_lock_pair(&repo, &String::new(), "new", Some("new-nfu"))
+        .err()
+        .expect("a concurrent edit must error");
+    assert!(
+        err.to_string().contains("nfu.lock changed concurrently"),
+        "{err}"
+    );
+    assert_eq!(repo.files.borrow()["/base/flake.lock"], "old");
+    assert_eq!(repo.files.borrow()["/base/nfu.lock"], "external");
+}
+
+#[test]
+fn an_update_that_cannot_discard_the_preview_writes_nothing() {
+    let repo = MemoryWorkspace {
+        fail_preview_remove: true,
+        ..run_workspace("base1111", &base_flake())
+    };
+    let mut history = seeded_history("host");
+    let nix = MockNix::default();
+    let diagnostics = MemoryDiagnostics::default();
+    let err = deps(&repo, &nix, &mut history, &diagnostics)
+        .update(&UpdateOptions {
+            target: None,
+            inputs: Vec::new(),
+            locked: false,
+            dry_run: false,
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("failed to remove preview.json"),
+        "{err}"
+    );
+    assert!(repo.writes.borrow().is_empty());
+}
+
+#[test]
+fn input_diffs_show_every_change_of_a_locked_source() {
+    let lock = |url: &str, child: &str, root: &str| -> FlakeLock {
+        serde_json::json!({
+            "version": 7,
+            "root": "root",
+            "nodes": {
+                "root": {"inputs": {"a": "a", "b": root}},
+                "a": {"inputs": {"c": "c", "b": ["b"]}, "locked": {
+                    "type": "tarball", "url": url, "narHash": "sha256-a="
+                }},
+                root: {"locked": {"type": "path", "path": "/b", "narHash": "sha256-b="}},
+                "c": {"locked": {
+                    "type": "github", "owner": "o", "repo": "r", "rev": child,
+                    "narHash": "sha256-c="
+                }}
+            }
+        })
+        .to_string()
+        .parse()
+        .unwrap()
+    };
+    let old = lock("https://u:secret@example.org/1", "1111", "b");
+    let diffs = |new: &FlakeLock| -> Vec<[String; 3]> {
+        compute_input_diffs(&old, new)
+            .into_iter()
+            .map(|diff| [diff.name, diff.old_rev, diff.new_rev])
+            .collect()
+    };
+    assert_eq!(
+        diffs(&lock("https://u:secret@example.net/1", "1111", "b")),
+        [["a", "url=https://example.org", "url=https://example.net"]]
+    );
+    assert_eq!(
+        diffs(&lock("https://u:secret@example.org/1", "2222", "b")),
+        [["a/c", "1111", "2222"]]
+    );
+    // The name of a node is not a change.
+    let renamed = lock("https://u:secret@example.org/1", "1111", "b_2");
+    assert!(diffs(&renamed).is_empty());
 }
 
 #[test]

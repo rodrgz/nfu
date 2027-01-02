@@ -107,7 +107,7 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
         repo.write_file(&flake_path, flake_content)?;
     }
     if let Some(next_nfu) = nfu_content.filter(|_| nfu_changed)
-        && let Err(write_error) = repo.write_file(&nfu_path, next_nfu)
+        && let Err(write_error) = replace_nfu_lock(repo, &nfu_path, cur_nfu.as_deref(), next_nfu)
     {
         if flake_changed {
             return Err(restore_after_failed_write(
@@ -125,6 +125,22 @@ pub(super) fn write_lock_pair<G: GitWorkspacePort>(
         flake_written: flake_changed,
         nfu_written: nfu_changed,
     })
+}
+
+/// Checks again just before writing, because an edit since the snapshot was
+/// verified would be lost.
+fn replace_nfu_lock(
+    repo: &impl GitWorkspacePort,
+    path: &Path,
+    expected: Option<&str>,
+    next: &str,
+) -> std::result::Result<(), GitError> {
+    if repo.read_file_bytes(path)?.as_deref() != expected.map(str::as_bytes) {
+        return Err(GitError::Message(format!(
+            "{NFU_LOCK_FILE} changed concurrently; aborting transaction"
+        )));
+    }
+    repo.write_file(path, next)
 }
 
 fn restore_after_failed_write(

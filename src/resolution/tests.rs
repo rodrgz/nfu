@@ -8,7 +8,7 @@ use crate::history::{
 use crate::lockfile::{
     FlakeLock, LockedSource, NfuLock, OverrideEntry, OverrideReason, OverrideSource,
 };
-use crate::policy::{EffectivePolicy, FallbackOrder, RepoConfig, TargetConfig};
+use crate::policy::{EffectivePolicy, FallbackOrder, PackageMode, RepoConfig, TargetConfig};
 use crate::shared::failure::FailureKind;
 use crate::shared::observer::{RunEvent, RunObserverPort};
 
@@ -22,6 +22,9 @@ pub(crate) struct TestNix {
     preflight_calls: Cell<usize>,
     packages: Option<Vec<ManagedPackage>>,
     discovery_failure: Option<NixFailureKind>,
+    /// How the checks of the package set and of the whole target fail.
+    package_set_failure: Option<NixFailureKind>,
+    target_failure: Option<NixFailureKind>,
     raw_failure: Option<NixFailureKind>,
     revisions: RefCell<VecDeque<String>>,
     eval_rev_calls: Cell<usize>,
@@ -135,11 +138,13 @@ impl PackageDiscoveryPort for TestNix {
     }
 
     fn check_package_set(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
-        Ok(())
+        self.package_set_failure
+            .map_or(Ok(()), |kind| Err(failure(kind)))
     }
 
     fn check_target(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
-        Ok(())
+        self.target_failure
+            .map_or(Ok(()), |kind| Err(failure(kind)))
     }
 
     fn preflight_target_eval(&self, _: &Path, _: &TargetConfig) -> Result<(), NixFailure> {
@@ -165,7 +170,10 @@ impl PackageDiscoveryPort for TestNix {
         _: &str,
         _: &PackagesConfig,
     ) -> Result<DiscoveredPackages, NixFailure> {
-        Ok(self.discovered.clone().expect("unexpected discovery"))
+        match self.discovery_failure {
+            Some(kind) => Err(failure(kind)),
+            None => Ok(self.discovered.clone().expect("unexpected discovery")),
+        }
     }
 
     fn resolve_explicit_packages(
@@ -382,19 +390,32 @@ fn cache_miss() -> Result<DryRunPlan, NixFailure> {
 
 #[derive(Default)]
 pub(crate) struct TestHistory {
-    lookups: Cell<usize>,
+    lookups: RefCell<Vec<[String; 3]>>,
     pub records: Vec<ApprovedBuildRecord>,
     pub fail_append: bool,
+}
+
+impl TestHistory {
+    /// Every lookup was for a package of the target and primary of `config`.
+    fn assert_lookups(&self, packages: &[&str]) {
+        let expected: Vec<_> = packages
+            .iter()
+            .map(|package| ["host", "nixpkgs", package].map(str::to_owned))
+            .collect();
+        assert_eq!(*self.lookups.borrow(), expected);
+    }
 }
 
 impl HistoryReadPort for TestHistory {
     fn last_working_primary(
         &self,
-        _: &str,
-        _: &str,
-        _: &str,
+        target: &str,
+        primary: &str,
+        package: &str,
     ) -> Result<Option<LockedSource>, HistoryError> {
-        self.lookups.set(self.lookups.get() + 1);
+        self.lookups
+            .borrow_mut()
+            .push([target, primary, package].map(str::to_owned));
         Ok(Some(
             LockedSource::from_json(&serde_json::json!({
                 "type": "github", "owner": "NixOS", "repo": "nixpkgs",
@@ -592,6 +613,129 @@ fn evaluate_with_releases(
 }
 
 #[test]
+fn a_failure_while_looking_for_the_cause_leaves_it_open() {
+    let mut target = config();
+    target.entry.packages.mode = PackageMode::Auto;
+    let policy = target.entry_policy();
+    let path = Path::new("/worktree");
+    let unnamed = || DiscoveredPackages {
+        packages: Vec::new(),
+        unresolved: serde_json::from_value(serde_json::json!([{"stage": "drvPath"}])).unwrap(),
+    };
+    for (check, kind) in [
+        (None, NixFailureKind::EvalOrBuildFailure),
+        (
+            Some(NixFailureKind::EvalOrBuildFailure),
+            NixFailureKind::EvalOrBuildFailure,
+        ),
+        (
+            Some(NixFailureKind::NetworkInconclusive),
+            NixFailureKind::NetworkInconclusive,
+        ),
+        (
+            Some(NixFailureKind::Infrastructure),
+            NixFailureKind::Infrastructure,
+        ),
+        (
+            Some(NixFailureKind::Interrupted),
+            NixFailureKind::Interrupted,
+        ),
+    ] {
+        let nix = TestNix {
+            discovery_failure: Some(NixFailureKind::EvalOrBuildFailure),
+            package_set_failure: check,
+            target_failure: check,
+            ..Default::default()
+        };
+        let discovery = discover_packages(&nix, path, &target, &policy).unwrap_err();
+        let recovery = probe::recover_discovery(
+            &nix,
+            path,
+            &target,
+            &policy.packages,
+            &mut unnamed(),
+            BTreeMap::new(),
+        )
+        .unwrap_err();
+        for error in [&discovery, &recovery] {
+            assert_eq!(error.kind, kind, "{}", error.summary);
+            let undecided = error.aborts_resolution();
+            assert_eq!(
+                error.summary.contains("while looking for the cause of"),
+                undecided,
+                "{}",
+                error.summary
+            );
+            assert!(
+                !(undecided && error.summary.contains("packages.mode")),
+                "{}",
+                error.summary
+            );
+        }
+        assert!(
+            recovery.summary.contains("package identity is unknown"),
+            "{}",
+            recovery.summary
+        );
+    }
+}
+
+#[test]
+fn the_combined_check_advises_a_local_build_only_where_one_could_help() {
+    for (reason, allow_local_build, advised) in [
+        (None, false, true),
+        (Some(OverrideReason::CacheMiss), false, true),
+        (Some(OverrideReason::CacheMiss), true, false),
+        (Some(OverrideReason::EvalFailure), false, false),
+    ] {
+        let target = config();
+        // `q` is checked first and is fine.
+        let overrides = [("p", reason), ("q", Some(OverrideReason::CacheMiss))]
+            .into_iter()
+            .filter_map(|(attr, reason)| {
+                let entry = OverrideEntry {
+                    source: OverrideSource::Input {
+                        input: "nixpkgs-stable".to_owned(),
+                    },
+                    reason: reason?,
+                    detail: String::new(),
+                };
+                Some((attr.to_owned(), entry))
+            })
+            .collect();
+        let eval = CandidateEvalResult {
+            policy: target.entry_policy(),
+            packages: vec![
+                named_package("q", false),
+                named_package("p", allow_local_build),
+            ],
+            verified_primary_packages: Default::default(),
+            selected_overrides: overrides,
+            planned_local_builds: Vec::new(),
+            notes: Vec::new(),
+        };
+        let nix = TestNix {
+            dry_runs: RefCell::new(VecDeque::from([
+                cache_miss(),
+                Ok(DryRunPlan::default()),
+                cache_miss(),
+            ])),
+            ..Default::default()
+        };
+        let headline = verify_combined_binaries(&nix, Path::new("/worktree"), &target, &eval)
+            .unwrap_err()
+            .headline;
+        assert!(headline.starts_with("package 'p' would need"), "{headline}");
+        assert_eq!(
+            headline.contains("set allowLocalBuild for 'p', or stop managing 'p'"),
+            advised,
+            "{headline}"
+        );
+        assert!(headline.contains("stop managing 'p'"), "{headline}");
+    }
+}
+
+#[test]
 fn combined_check_runs_only_with_overrides_and_lists_them_when_the_cause_is_unknown() {
     let target = config();
     let mut eval = CandidateEvalResult {
@@ -660,7 +804,7 @@ fn primary_passes_without_overrides() {
             .selected_overrides
             .is_empty()
     );
-    assert_eq!(history.lookups.get(), 0);
+    history.assert_lookups(&[]);
 }
 
 #[test]
@@ -720,10 +864,8 @@ fn fallback_priority_controls_probe_order() {
                 ),
                 prefer_secondary_over_last_known_good != first_fails
             );
-            assert_eq!(
-                history.lookups.get(),
-                usize::from(!prefer_secondary_over_last_known_good || first_fails)
-            );
+            let looked_up = !prefer_secondary_over_last_known_good || first_fails;
+            history.assert_lookups(if looked_up { &["firefox"] } else { &[] });
             assert!(nix.dry_runs.borrow().is_empty());
         }
     }
@@ -753,7 +895,7 @@ fn disabled_fallback_is_skipped() {
             ),
             allow_secondary
         );
-        assert_eq!(history.lookups.get(), usize::from(!allow_secondary));
+        history.assert_lookups(if allow_secondary { &[] } else { &["firefox"] });
     }
 }
 
@@ -781,7 +923,7 @@ fn aborts_without_fallback(failure_kind: NixFailureKind, expected_kind: FailureK
             .iter()
             .all(|lock| lock.effective_overrides("host").is_empty())
     );
-    assert_eq!(history.lookups.get(), 0);
+    history.assert_lookups(&[]);
 }
 
 #[test]
@@ -922,7 +1064,7 @@ fn broken_package_is_isolated_to_last_known_good() {
     ));
     assert_eq!(nix.preflight_calls.get(), 1);
     assert_eq!(nix.dry_run_calls.get(), 2);
-    assert_eq!(history.lookups.get(), 1);
+    history.assert_lookups(&["qutebrowser"]);
     assert!(nix.dry_runs.borrow().is_empty());
 }
 
@@ -952,7 +1094,7 @@ fn failed_primary_dry_run_of_an_evaluated_package_aborts_without_fallback() {
             .iter()
             .all(|lock| lock.effective_overrides("host").is_empty())
     );
-    assert_eq!(history.lookups.get(), 0);
+    history.assert_lookups(&[]);
     assert!(nix.dry_runs.borrow().is_empty());
 }
 
@@ -972,7 +1114,7 @@ fn batch_healthy_path_makes_single_dry_run_call() {
     assert_eq!(nix.preflight_calls.get(), 1);
     assert!(result.selected_overrides.is_empty());
     assert!(result.planned_local_builds.is_empty());
-    assert_eq!(history.lookups.get(), 0);
+    history.assert_lookups(&[]);
     assert!(nix.dry_runs.borrow().is_empty());
 }
 
@@ -1001,7 +1143,7 @@ fn batch_eval_failure_aborts_without_fallback_on_global_preflight_error() {
             .iter()
             .all(|lock| lock.effective_overrides("host").is_empty())
     );
-    assert_eq!(history.lookups.get(), 0);
+    history.assert_lookups(&[]);
     assert_eq!(nix.preflight_calls.get(), 2);
     assert_eq!(nix.dry_run_calls.get(), 1);
     assert!(nix.preflight_results.borrow().is_empty());
@@ -1031,7 +1173,7 @@ fn batch_network_and_interrupted_abort_without_fallback() {
                 .iter()
                 .all(|lock| lock.effective_overrides("host").is_empty())
         );
-        assert_eq!(history.lookups.get(), 0);
+        history.assert_lookups(&[]);
         assert_eq!(nix.preflight_calls.get(), 1);
         assert_eq!(nix.dry_run_calls.get(), 1);
         assert!(nix.dry_runs.borrow().is_empty());
@@ -1055,7 +1197,7 @@ fn ordered_build_stops_at_its_position_and_primary_only_rejects_misses() {
             assert_eq!(report.planned_local_builds, ["firefox"]);
             assert!(report.selected_overrides.is_empty());
         }
-        assert_eq!(history.lookups.get(), 0);
+        history.assert_lookups(&[]);
     }
 }
 
@@ -1118,7 +1260,7 @@ fn cache_step_resolves_from_earlier_release_and_records_release_override() {
         OverrideSource::Release { locked } if locked.rev() == Some("release-2")
     ));
     assert_eq!(releases.calls.get(), 2);
-    assert_eq!(history.lookups.get(), 0);
+    history.assert_lookups(&[]);
     assert!(nix.remote.borrow().is_empty());
 }
 
@@ -1157,7 +1299,7 @@ fn cache_step_exhaustion_falls_through_to_last_known_good() {
         OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
     ));
     assert_eq!(releases.calls.get(), 2);
-    assert_eq!(history.lookups.get(), 1);
+    history.assert_lookups(&["firefox"]);
 }
 
 #[test]
@@ -1185,7 +1327,7 @@ fn cache_step_inconclusive_network_error_aborts_without_fallback() {
         .err()
         .expect("network failure must abort resolution");
     assert_eq!(err.kind, FailureKind::Network);
-    assert_eq!(history.lookups.get(), 0);
+    history.assert_lookups(&[]);
 }
 
 #[test]
@@ -1779,7 +1921,7 @@ fn reprobe_cached_overrides_handles_recovery_switch_reuse_and_live_history() {
     )
     .unwrap();
     assert!(lkg_res.selections_changed);
-    assert_eq!(history.lookups.get(), 1);
+    history.assert_lookups(&["qutebrowser"]);
     assert!(matches!(
         &lkg_res.eval.selected_overrides["qutebrowser"].source,
         OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
@@ -2330,7 +2472,7 @@ fn cache_step_handles_complete_missing_and_inconclusive_remote_cache_outcomes() 
     })
     .unwrap();
     assert_eq!(nix_miss.remote_calls.get(), 1);
-    assert_eq!(history_miss.lookups.get(), 1);
+    history_miss.assert_lookups(&["firefox"]);
     assert!(matches!(
         &miss_res.selected_overrides["firefox"].source,
         OverrideSource::LastKnownGood { locked, .. } if locked.rev() == Some("known-good")
@@ -2370,7 +2512,7 @@ fn cache_step_handles_complete_missing_and_inconclusive_remote_cache_outcomes() 
     assert_eq!(err.kind, FailureKind::Network);
     assert_eq!(nix_err.remote_calls.get(), 1);
     assert_eq!(nix_err.eval_rev_calls.get(), 1);
-    assert_eq!(history_err.lookups.get(), 0);
+    history_err.assert_lookups(&[]);
 }
 
 #[test]
@@ -2526,7 +2668,7 @@ fn reprobe_cached_overrides_skips_remote_query_on_local_build_and_checks_remote_
             Err(_) => {
                 let err = res.err().expect("inconclusive query must abort");
                 assert_eq!(err.kind, FailureKind::Network);
-                assert_eq!(history.lookups.get(), 0);
+                history.assert_lookups(&[]);
             }
         }
     }
@@ -2575,6 +2717,7 @@ fn incomplete_discovery_drops_the_override_of_an_excluded_package() {
         dry_runs: RefCell::new(VecDeque::from([Ok(DryRunPlan::default())])),
         ..Default::default()
     };
+    let written = RefCell::new(Vec::new());
     let result = evaluate_candidate_in_worktree(&EvaluationContext {
         nix: &nix,
         releases: &TestReleaseArchive::default(),
@@ -2584,7 +2727,10 @@ fn incomplete_discovery_drops_the_override_of_an_excluded_package() {
         target: &target,
         candidate_flake_lock: &FLAKE_LOCK_WITH_SECONDARY.parse().unwrap(),
         worktree_lock: lock,
-        write_lock: &|_| Ok(()),
+        write_lock: &|lock| {
+            written.borrow_mut().push(lock.clone());
+            Ok(())
+        },
         discover_baseline: &|| {
             Ok(DiscoveredPackages {
                 packages: vec![named_package("excludedPkg", false)],
@@ -2595,4 +2741,8 @@ fn incomplete_discovery_drops_the_override_of_an_excluded_package() {
     .unwrap();
     assert_eq!(*nix.seen_include.borrow(), ["brokenOnPrimary"]);
     assert!(!result.packages.iter().any(|pkg| pkg.attr == "excludedPkg"));
+    assert!(!result.selected_overrides.contains_key("excludedPkg"));
+    let written = written.borrow();
+    let last = written.last().expect("a written lock");
+    assert!(!last.effective_overrides("home").contains_key("excludedPkg"));
 }

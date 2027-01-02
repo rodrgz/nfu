@@ -4,18 +4,7 @@ use std::path::Path;
 use crate::policy::CacheUrl;
 use crate::resolution::{BuildProbePort, NixFailure, NixFailureKind};
 
-use super::{
-    NetworkCheckMode, NixCliAdapter, check_command_output, contains_ascii_ci, format_command,
-    run_process,
-};
-
-const MISSING_PATH_PATTERNS: &[&str] = &[
-    "does not exist",
-    "is not valid",
-    "no such path",
-    "404",
-    "not found",
-];
+use super::{NetworkCheckMode, NixCliAdapter, check_command_output, format_command, run_process};
 
 /// For each cache and output path asked during this run, the first path of the
 /// closure that the cache misses, or `None` when it has all of them.
@@ -49,16 +38,13 @@ pub(crate) fn missing_remote_path(
         Ok(_) => None,
         Err(mut error) => {
             redact_failure(&mut error, cache);
-            if error.kind != NixFailureKind::EvalOrBuildFailure
-                || !is_missing_path_error(&error.stderr)
-            {
-                return Err(error);
+            // Nix says any other failure, such as of a proxy, in its own words.
+            match missing_store_path(&error.stderr) {
+                Some(path) if error.kind == NixFailureKind::EvalOrBuildFailure => {
+                    Some(path.to_owned())
+                }
+                _ => return Err(error),
             }
-            Some(
-                first_missing_path(&error.stderr)
-                    .unwrap_or(&key.1)
-                    .to_owned(),
-            )
         }
     };
     adapter
@@ -68,13 +54,17 @@ pub(crate) fn missing_remote_path(
     Ok(missing)
 }
 
-fn first_missing_path(stderr: &str) -> Option<&str> {
-    stderr
-        .lines()
-        .filter(|line| is_missing_path_error(line))
-        .find_map(|line| line.split_once("/nix/store/"))
-        .and_then(|(_, name)| name.split([' ', '\'', '"']).next())
-        .filter(|name| !name.is_empty())
+/// The store path that Nix says the cache does not have.
+fn missing_store_path(stderr: &str) -> Option<&str> {
+    stderr.lines().map(str::trim).find_map(|line| {
+        let (_, quoted) = line.strip_prefix("error:")?.split_once('\'')?;
+        let (path, problem) = quoted.split_once('\'')?;
+        let name = path.strip_prefix("/nix/store/")?;
+        let missing = ["is not valid", "does not exist"]
+            .iter()
+            .any(|missing| problem.trim_start().starts_with(missing));
+        (missing && !name.is_empty() && !name.contains('/')).then_some(path)
+    })
 }
 
 fn redact_failure(error: &mut NixFailure, cache: &CacheUrl) {
@@ -88,38 +78,37 @@ fn redact_failure(error: &mut NixFailure, cache: &CacheUrl) {
     }
 }
 
-fn is_missing_path_error(stderr: &str) -> bool {
-    MISSING_PATH_PATTERNS
-        .iter()
-        .any(|pattern| contains_ascii_ci(stderr, pattern))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn distinguishes_missing_path_stderr_from_fatal_error() {
-        assert!(is_missing_path_error(
-            "error: path '/nix/store/abc-foo' is not valid"
-        ));
-        assert!(is_missing_path_error(
-            "error: store path '/nix/store/abc-foo' does not exist"
-        ));
-        assert!(is_missing_path_error(
-            "error: no such path '/nix/store/abc-foo'"
-        ));
-        assert!(is_missing_path_error(
-            "error: HTTP error 404 fetching narinfo"
-        ));
-        assert!(is_missing_path_error("error: narinfo not found"));
-
-        assert!(!is_missing_path_error("error: unrecognised flag '--bogus'"));
-        assert!(!is_missing_path_error(
-            "error: cannot open connection to remote store 'https://cache.invalid'"
-        ));
-        assert!(!is_missing_path_error("error: invalid URI 'not-a-uri'"));
-        assert!(!is_missing_path_error(""));
+    fn only_an_absent_store_path_is_a_cache_miss() {
+        for stderr in [
+            "error: path '/nix/store/abc-foo' is not valid",
+            "error: store path '/nix/store/abc-foo' does not exist",
+            "don't know how to build these paths:\n  /nix/store/out\nerror:\n       … while x\n\n       error: path '/nix/store/abc-foo' is not valid\n",
+        ] {
+            assert_eq!(
+                missing_store_path(stderr),
+                Some("/nix/store/abc-foo"),
+                "{stderr}"
+            );
+        }
+        for stderr in [
+            "",
+            "error: unrecognised flag '--bogus'",
+            "error: cannot open connection to remote store 'https://cache.invalid'",
+            "error: 'https://cache.invalid/404' does not appear to be a binary cache",
+            "error: HTTP error 404 fetching narinfo",
+            "error: path '/etc/ssl/certs/ca.crt' does not exist",
+            "error: path '/nix/store/abc-cacert/etc/ca.crt' does not exist",
+            "error: setting 'netrc-file' is not valid",
+            "warning: path '/nix/store/abc-foo' is not valid",
+            "proxy: command not found",
+        ] {
+            assert_eq!(missing_store_path(stderr), None, "{stderr}");
+        }
     }
 
     #[test]

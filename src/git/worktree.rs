@@ -1,7 +1,8 @@
-use std::ffi::OsStr;
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,14 +24,21 @@ use crate::transaction::workspace::WorktreeHandle;
 pub(crate) struct WorktreeGuard {
     repo_root: PathBuf,
     path: PathBuf,
+    record: PathBuf,
     _temp_dir: TempDir,
 }
 
 impl WorktreeGuard {
-    pub(crate) fn new(repo_root: PathBuf, path: PathBuf, temp_dir: TempDir) -> Self {
+    pub(super) fn new(
+        repo_root: PathBuf,
+        path: PathBuf,
+        record: PathBuf,
+        temp_dir: TempDir,
+    ) -> Self {
         Self {
             repo_root,
             path,
+            record,
             _temp_dir: temp_dir,
         }
     }
@@ -191,55 +199,100 @@ pub(super) fn tracked_tree_fingerprint(root: &Path) -> Result<String, GitError> 
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
-        remove(&self.repo_root, &self.path);
+        // Otherwise the next run finds the record and tries again.
+        if remove(&self.repo_root, &self.path) {
+            let _ = fs::remove_file(&self.record);
+        }
     }
 }
 
-/// Removes the worktrees that earlier runs left registered, for example after
+/// Where nfu notes the worktrees that it adds, one file for each. The name of a
+/// directory does not tell them from a worktree of the user.
+fn records_dir(git_common_dir: &Path) -> PathBuf {
+    git_common_dir.join("nfu/worktrees")
+}
+
+/// Notes that nfu is about to add a worktree at `path`, in a directory that it
+/// just created. Returns the record, which goes away with the worktree.
+pub(super) fn record(git_common_dir: &Path, path: &Path) -> Result<PathBuf, GitError> {
+    let record = records_dir(git_common_dir).join(record_name(path).unwrap_or_default());
+    fs_atomic::atomic_write_regular_file(&record, path.as_os_str().as_bytes())?;
+    Ok(record)
+}
+
+/// The name of the temporary directory that holds the worktree.
+fn record_name(worktree: &Path) -> Option<&OsStr> {
+    worktree.parent()?.file_name()
+}
+
+/// Removes the worktrees that earlier runs left behind, for example after
 /// `SIGKILL`. Only call while holding the run lock, when no run can own one.
-pub(super) fn remove_abandoned(repo_root: &Path) {
+pub(super) fn remove_abandoned(repo_root: &Path, git_common_dir: &Path) {
     // Best effort: a failure here must not stop the run.
-    let Ok(list) = super::run_git_checked(repo_root, &["worktree", "list", "--porcelain", "-z"])
-    else {
+    let Ok(records) = fs::read_dir(records_dir(git_common_dir)) else {
         return;
     };
-    // An empty field ends each worktree's record.
-    for record in list.split("\0\0") {
-        let mut fields = record.split('\0');
-        let Some(path) = fields.find_map(|field| field.strip_prefix("worktree ")) else {
+    let records: Vec<PathBuf> = records.flatten().map(|record| record.path()).collect();
+    if records.is_empty() {
+        return;
+    }
+    let Some(detached) = detached_worktrees(repo_root) else {
+        return;
+    };
+    for record in records {
+        let Ok(path) = fs::read(&record) else {
             continue;
         };
-        // nfu only adds detached worktrees; one on a branch is the user's.
-        if !fields.any(|field| field == "detached") {
-            continue;
+        let worktree = PathBuf::from(OsString::from_vec(path));
+        // A record cut short by a crash names some other path.
+        if record_name(&worktree) == record.file_name() {
+            // nfu only adds detached worktrees; one on a branch is the user's by
+            // now.
+            if detached.contains(&worktree) {
+                // Forced twice: a run killed during `worktree add` leaves a lock.
+                let options = ["worktree", "remove", "--force", "--force"].map(OsStr::new);
+                let args = [&options[..], &[worktree.as_os_str()]].concat();
+                if super::run_git_checked(repo_root, &args).is_err() {
+                    continue;
+                }
+            }
+            if let Some(parent) = worktree.parent() {
+                // Only if empty: nfu puts nothing else there.
+                let _ = fs::remove_dir(parent);
+            }
         }
-        let worktree = Path::new(path);
-        let Some(parent) = worktree.parent() else {
-            continue;
-        };
-        let temporary = parent
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with("nfu-worktree-"));
-        if !temporary || worktree.file_name() != Some(OsStr::new("wt")) {
-            continue;
-        }
-        // Forced twice: a run killed during `worktree add` leaves a lock.
-        let args = ["worktree", "remove", "--force", "--force", path];
-        if super::run_git_checked(repo_root, &args).is_ok() {
-            // Only if empty: nfu puts nothing else there.
-            let _ = fs::remove_dir(parent);
-        }
+        let _ = fs::remove_file(&record);
     }
 }
 
-pub(super) fn remove(repo_root: &Path, worktree_path: &Path) {
-    // Cleanup has to run even when the interruption flag is set; failure here
-    // is intentionally ignored because `Drop` cannot propagate errors and
-    // `TempDir` removes the temporary directory afterward.
-    let _ = Command::new("git")
+fn detached_worktrees(repo_root: &Path) -> Option<BTreeSet<PathBuf>> {
+    let args = ["worktree", "list", "--porcelain", "-z"];
+    let output = super::run_git(repo_root, &args).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut detached = BTreeSet::new();
+    let mut current = None;
+    for field in output.stdout.split(|byte| *byte == 0) {
+        if let Some(path) = field.strip_prefix(b"worktree ") {
+            current = Some(path);
+        } else if field == b"detached"
+            && let Some(path) = current
+        {
+            detached.insert(PathBuf::from(OsStr::from_bytes(path)));
+        }
+    }
+    Some(detached)
+}
+
+/// Whether the worktree is gone.
+pub(super) fn remove(repo_root: &Path, worktree_path: &Path) -> bool {
+    // Cleanup has to run even when the interruption flag is set; `Drop` cannot
+    // propagate errors and `TempDir` removes the temporary directory afterward.
+    Command::new("git")
         .current_dir(repo_root)
         .args(["worktree", "remove", "--force"])
         .arg(worktree_path)
-        .output();
+        .output()
+        .is_ok_and(|output| output.status.success())
 }

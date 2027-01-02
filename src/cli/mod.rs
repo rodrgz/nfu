@@ -5,6 +5,8 @@ mod progress;
 
 pub use self::failure::ExecutionError;
 
+use std::ffi::OsString;
+
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 
@@ -12,7 +14,7 @@ use crate::git::{DiagnosticLog, GitCliAdapter};
 use crate::history::JsonlHistoryStore;
 use crate::nix::{NixCliAdapter, S3ReleaseArchiveAdapter};
 use crate::shared::observer::{RunEvent, RunObserverPort};
-use crate::shared::signal::install_signal_handlers;
+use crate::shared::signal;
 use crate::transaction::{
     BuildOptions, InitOptions, RollbackMode, RollbackOptions, StatusOptions, TransactionDeps,
     TransactionError, UpdateOptions,
@@ -71,6 +73,17 @@ impl CliError {
     }
 }
 
+/// Makes `SIGINT`, `SIGTERM` and `SIGHUP` stop a command of this process, for
+/// good: the first one lets [`run`] clean up and fail as interrupted, and the
+/// second one ends the process.
+///
+/// The `nfu` binary calls this first. Another program that calls [`run`] can
+/// leave it out to keep its own handling of signals. A signal that ends the
+/// program then leaves the temporary worktree to the next run.
+pub fn install_signal_handlers() {
+    signal::install_signal_handlers();
+}
+
 /// Parses CLI arguments and executes the requested `nfu` subcommand.
 ///
 /// Returns the rendered human-readable output or pretty-printed JSON payload on success,
@@ -92,12 +105,10 @@ impl CliError {
 pub fn run<I, S>(args: I) -> Result<String>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: Into<OsString>,
 {
-    install_signal_handlers();
-
-    let command_args = std::iter::once("nfu".to_owned())
-        .chain(args.into_iter().map(|arg| arg.as_ref().to_owned()));
+    let command_args =
+        std::iter::once(OsString::from("nfu")).chain(args.into_iter().map(Into::into));
     let cli = match Cli::try_parse_from(command_args) {
         Ok(parsed) => parsed,
         Err(err)

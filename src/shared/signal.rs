@@ -1,6 +1,6 @@
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Once};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError};
 use std::thread;
 
 use libc::c_int;
@@ -13,8 +13,10 @@ use thiserror::Error;
 /// The signal that asked the run to stop, or zero. A second signal overwrites
 /// it, but then the process exits at once.
 static STOP_SIGNAL: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
-/// Process group of the command being supervised, or zero.
-static ACTIVE_GROUP: AtomicI32 = AtomicI32::new(0);
+/// Process group of the command being supervised. Locked while it is killed, so
+/// that its leader can't be reaped and its PID can't be reused before that. Only
+/// threads lock it, never a signal handler.
+static ACTIVE_GROUP: Mutex<Option<Pid>> = Mutex::new(None);
 static SIGNAL_HANDLERS_INSTALLED: Once = Once::new();
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +53,9 @@ fn install(signals: &[c_int]) {
     thread::spawn(move || {
         if let Some(signal) = received.forever().nth(1) {
             // The leader is our child and is not reaped while the group is
-            // recorded.
-            if let Some(group) = Pid::from_raw(ACTIVE_GROUP.load(Ordering::SeqCst)) {
+            // recorded, nor while this holds the lock.
+            let active = active_group();
+            if let Some(group) = *active {
                 let _ = kill_process_group(group, Signal::KILL);
             }
             low_level::exit(exit_status(signal));
@@ -75,15 +78,17 @@ fn is_ignored(signal: c_int) -> bool {
 }
 
 /// Records the process group to kill on a second signal.
-pub(crate) fn set_active_group(leader: u32) {
-    if let Ok(group) = c_int::try_from(leader) {
-        ACTIVE_GROUP.store(group, Ordering::SeqCst);
-    }
+pub(crate) fn set_active_group(leader: Pid) {
+    *active_group() = Some(leader);
 }
 
 /// Forgets the group. Call before reaping its leader, which frees the PID.
 pub(crate) fn clear_active_group() {
-    ACTIVE_GROUP.store(0, Ordering::SeqCst);
+    *active_group() = None;
+}
+
+fn active_group() -> MutexGuard<'static, Option<Pid>> {
+    ACTIVE_GROUP.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn is_interrupted() -> bool {

@@ -1,0 +1,5 @@
+fatal: couldn't find remote ref refs/heads/nfu-fixture-none
+error:
+       … while fetching the input 'git+https://github.com/NixOS/nixfmt?ref=nfu-fixture-none'
+
+       error: Failed to fetch git repository 'https://github.com/NixOS/nixfmt'

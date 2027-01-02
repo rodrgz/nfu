@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::str::FromStr;
 
 use crate::lockfile::{FlakeLock, NFU_LOCK_FILE, NfuLock};
@@ -101,7 +102,8 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             });
         }
 
-        SavedRuns { repo }.discard_preview();
+        // Best effort: it was made for the locks that were just replaced.
+        let _ = SavedRuns { repo }.discard_preview();
         let (mode, message) = match baseline.source {
             BaselineSource::Uncommitted => (
                 RollbackOutcomeMode::Uncommitted,
@@ -236,8 +238,25 @@ fn input_baseline(
     Err(TransactionError::failure(if current.is_none() {
         format!("input '{input_name}' not found in flake.lock")
     } else {
-        format!(
+        let mut message = format!(
             "no commit in Git history changed what input '{input_name}' resolves to, so there is nothing to roll back"
-        )
+        );
+        let mut followed: Vec<String> = current
+            .iter()
+            .flatten()
+            .filter_map(|(_, pin)| pin.as_array()?.first()?.as_str())
+            .filter(|followed| *followed != input_name)
+            .map(|followed| format!("'{followed}'"))
+            .collect();
+        followed.sort();
+        followed.dedup();
+        if !followed.is_empty() {
+            let _ = write!(
+                message,
+                ". It follows {}, whose changes count as their own: roll those back, or run nfu rollback without --input for the last update as a whole",
+                followed.join(", ")
+            );
+        }
+        message
     }))
 }

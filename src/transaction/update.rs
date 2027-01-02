@@ -172,14 +172,16 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 
         self.check_concurrent_edits(&run, &snapshot, &config, &targets, &candidate)?;
         self.clear();
+        // A completed update consumes or supersedes any saved candidate. First,
+        // because one that stays can still match, and the next update would use
+        // it in place of a new one.
+        saved.discard_preview()?;
         let outcome = write_lock_pair(
             repo,
             &snapshot,
             &candidate.flake_lock,
             Some(&candidate.nfu_lock),
         )?;
-        // A completed update consumes or supersedes any saved candidate.
-        saved.discard_preview();
         saved.save_checks(&config, &targets, candidate.update_caches);
 
         self.diagnostics.clear();

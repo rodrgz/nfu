@@ -317,8 +317,13 @@ impl HistoryLedgerPort for JsonlHistoryStore {
         written.map_err(|source| {
             // Best effort: a partial line would be skipped with a warning.
             let _ = state.file.set_len(state.pre_write_len);
-            FsError::new("write history", &state.path, source).into()
-        })
+            FsError::new("write history", &state.path, source)
+        })?;
+        // `prepare_append` filled the index, which later lookups use as it is.
+        if let Some(index) = self.index.get_mut() {
+            index.insert(record.clone());
+        }
+        Ok(())
     }
 }
 
@@ -448,6 +453,28 @@ mod tests {
                 .is_none()
         );
         assert!(store.warning().unwrap().contains("identity"));
+    }
+
+    #[test]
+    fn a_new_record_is_found_by_the_store_that_wrote_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut store = JsonlHistoryStore::new(temp.path());
+        assert!(store.latest_for_target("host").unwrap().is_none());
+        let written = record(PackageSource::Primary, "hello");
+        store.append(&written).expect("append");
+        assert!(store.latest_for_target("host").unwrap().is_some());
+        assert_eq!(
+            store
+                .last_working_primary("host", "nixpkgs", "hello")
+                .unwrap(),
+            Some(locked())
+        );
+        assert_eq!(
+            store
+                .validation("host", ".#host", &written.identity)
+                .unwrap(),
+            Validation::Validated
+        );
     }
 
     #[test]

@@ -1,0 +1,15 @@
+Host key verification failed.
+fatal: Could not read from remote repository.
+
+Please make sure you have the correct access rights
+and the repository exists.
+warning: could not read HEAD ref from repo at 'ssh://git@github.com/nfu-fixture-none/private-none', using 'master'
+Host key verification failed.
+fatal: Could not read from remote repository.
+
+Please make sure you have the correct access rights
+and the repository exists.
+error:
+       … while fetching the input 'git+ssh://git@github.com/nfu-fixture-none/private-none'
+
+       error: Failed to fetch git repository 'ssh://git@github.com/nfu-fixture-none/private-none'

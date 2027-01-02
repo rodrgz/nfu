@@ -1,0 +1,26 @@
+{
+  "targets": {
+    "host": {
+      "overrides": {
+        "hello": {
+          "detail": "nixpkgs requires local build",
+          "locked": {
+            "allRefs": true,
+            "exportIgnore": true,
+            "lfs": true,
+            "narHash": "sha256-example=",
+            "rev": "1234",
+            "shallow": false,
+            "submodules": true,
+            "type": "git",
+            "url": "https://example.org/pkgs.git"
+          },
+          "reason": "cache-miss",
+          "source": "last-known-good"
+        }
+      },
+      "primary": "nixpkgs"
+    }
+  },
+  "version": 1
+}

@@ -67,3 +67,47 @@ fn cli_lists_new_workflow_and_rejects_old_commands() {
         assert!(out.stdout.is_empty());
     }
 }
+
+#[test]
+fn the_library_leaves_the_signal_handlers_of_its_caller() {
+    let handlers = || {
+        [libc::SIGINT, libc::SIGTERM, libc::SIGHUP].map(|signal| {
+            // SAFETY: a zeroed sigaction is valid, and a null action only reads
+            // the current one into it.
+            unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                assert_eq!(
+                    libc::sigaction(signal, std::ptr::null(), &raw mut current),
+                    0
+                );
+                current.sa_sigaction
+            }
+        })
+    };
+    let before = handlers();
+    nfu::cli::run(["status", "--no-such-option"]).unwrap_err();
+    assert_eq!(handlers(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_argument_that_is_not_unicode_is_taken_or_refused() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let h = TestHarness::new("argument-bytes");
+    let link = h.root.join(std::ffi::OsStr::from_bytes(b"result-\xff"));
+    let mut command = h.nfu_command(&["build", "--out-link"]);
+    let out = command.arg(&link).output().unwrap();
+    assert_ne!(
+        out.status.code(),
+        Some(101),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = h
+        .nfu_command(&["status", "--target"])
+        .arg(link.file_name().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}

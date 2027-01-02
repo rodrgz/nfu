@@ -501,6 +501,17 @@ fn repository_discovery_names_its_cause() {
     assert!(message.contains("safe.directory"), "{message}");
     assert!(!message.contains(hint), "{message}");
 
+    // FLAKE does not replace a repository that is there and can't be read.
+    let other = h.repo_dir.to_str().unwrap();
+    let broken = h.root.join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join(".git"), "gitdir: /nonexistent\n").unwrap();
+    let message = failed(status(&broken, &[("FLAKE", other)]), 1, "failure");
+    assert!(
+        message.contains("git rev-parse --show-toplevel failed") && message.contains("broken"),
+        "{message}"
+    );
+
     let message = failed(status(&bare, &[]), 1, "failure");
     assert!(message.contains("flake.nix not found"), "{message}");
 

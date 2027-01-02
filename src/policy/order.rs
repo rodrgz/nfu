@@ -175,35 +175,20 @@ fn redact_cache_url_in(text: &str, raw_url: &str) -> String {
         let url_start = pos + rel;
         out.push_str(&text[pos..url_start]);
 
+        // Up to what no cache URL has. A quote or a parenthesis can be part of a
+        // password, so one only ends the URL where the word ends too.
         let after_start = &text[url_start..];
-        let token_len = after_start
+        let word = after_start
             .bytes()
-            .position(|b| {
-                !b.is_ascii_graphic()
-                    || matches!(
-                        b,
-                        b'\''
-                            | b'"'
-                            | b'<'
-                            | b'>'
-                            | b'`'
-                            | b'('
-                            | b')'
-                            | b'{'
-                            | b'}'
-                            | b'|'
-                            | b'^'
-                            | b'\\'
-                    )
-            })
-            .unwrap_or(after_start.len());
-        let found = &after_start[..token_len];
+            .position(|b| !in_cache_url(b))
+            .map_or(after_start, |end| &after_start[..end]);
+        let found = word.trim_end_matches(['\'', ')', ',', ':', ';', '.']);
         if found == raw_url || found.contains(['@', '?', '#']) {
             out.push_str(&redacted_cache(found));
         } else {
             out.push_str(found);
         }
-        pos = url_start + token_len;
+        pos = url_start + found.len();
     }
 
     if out.contains(raw_url) {
@@ -213,14 +198,16 @@ fn redact_cache_url_in(text: &str, raw_url: &str) -> String {
     }
 }
 
+fn in_cache_url(byte: u8) -> bool {
+    byte.is_ascii_graphic() && !b"\\<>\"{}|^`".contains(&byte)
+}
+
 // Binary caches must be remote HTTP(S) stores, never a local Nix store.
 fn valid_cache(url: &str) -> bool {
     let Some(("http" | "https", rest)) = url.split_once("://") else {
         return false;
     };
-    if url
-        .bytes()
-        .any(|b| !b.is_ascii_graphic() || b"\\<>\"{}|^`".contains(&b))
+    if url.bytes().any(|b| !in_cache_url(b))
         || url.match_indices('%').any(|(i, _)| {
             !url.get(i + 1..i + 3)
                 .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -293,6 +280,40 @@ mod tests {
         );
         for secret in ["alice", "super-secret", "topsecret", "frag"] {
             assert!(!sanitized.contains(secret), "leaked {secret}");
+        }
+    }
+
+    #[test]
+    fn redacts_secrets_with_quotes_and_parentheses() {
+        for raw in [
+            "https://al'ice:se(cret)word@cache.example.org/nix",
+            "https://cache.example.org/nix?token=se'cret(word)",
+            "https://cache.example.org/nix#se)cret,word",
+        ] {
+            let url = CacheUrl::parse(raw).expect("valid cache URL");
+            let (base, rest) = raw.split_at(raw.find("/nix").unwrap() + 4);
+            let narinfo = format!("{base}/abc.narinfo{rest}");
+            for text in [
+                format!("warning: unable to download '{narinfo}': HTTP error 403"),
+                format!("warning: unable to download \"{narinfo}\": HTTP error 403"),
+                format!("error: cache '{raw}' failed"),
+                format!("command (--store {raw}), then {narinfo}"),
+                raw.to_owned(),
+            ] {
+                let redacted = url.redact_in(&text);
+                assert!(redacted.contains("https://cache.example.org"), "{redacted}");
+                for secret in ["ice", "cret", "word", "token"] {
+                    assert!(!redacted.contains(secret), "{redacted}");
+                }
+            }
+        }
+
+        let url = CacheUrl::parse("https://cache.example.org").unwrap();
+        for text in [
+            "see https://example.org/a/b (or 'https://example.org/c').",
+            "warning: 'https://example.org/c': timed out; retrying",
+        ] {
+            assert_eq!(url.redact_in(text), text);
         }
     }
 

@@ -25,6 +25,15 @@ let
     "path"
   ];
 
+  # What changes the tree that Nix fetches from Git, which `narHash` is of.
+  allowedLockedOptions = [
+    "submodules"
+    "lfs"
+    "exportIgnore"
+    "shallow"
+    "allRefs"
+  ];
+
   allowedRootFields = [
     "version"
     "targets"
@@ -82,9 +91,13 @@ let
       reject "override '${name}' must provide an attribute set in 'locked'"
     else
       let
-        presentKeys = builtins.filter (
-          key: builtins.hasAttr key locked && isNonEmptyString locked.${key}
-        ) allowedLockedFields;
+        presentKeys =
+          builtins.filter (
+            key: builtins.hasAttr key locked && isNonEmptyString locked.${key}
+          ) allowedLockedFields
+          ++ builtins.filter (
+            key: builtins.hasAttr key locked && builtins.isBool locked.${key}
+          ) allowedLockedOptions;
         sanitized = builtins.listToAttrs (
           map (key: {
             name = key;
@@ -137,7 +150,7 @@ let
         checked = validateCommonFields name (assertAllowedKeys path allowedPinnedOverrideFields entry);
         checkedLocked =
           if builtins.isAttrs (checked.locked or null) then
-            assertAllowedKeys "${path}.locked" allowedLockedFields checked.locked
+            assertAllowedKeys "${path}.locked" (allowedLockedFields ++ allowedLockedOptions) checked.locked
           else
             checked.locked or null;
         sanitized = sanitizeLocked name checkedLocked;

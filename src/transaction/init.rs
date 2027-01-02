@@ -160,13 +160,15 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
 /// The steps that follow the configuration of flake.nix. They name the target,
 /// because `build` takes only one and other hosts may not be set up yet.
 fn final_steps(target: &str) -> String {
-    let target = shell_word(target);
+    // Joined, a name that starts with `-` is not read as an option.
+    let separator = if target.starts_with('-') { '=' } else { ' ' };
+    let target = format!("--target{separator}{}", shell_word(target));
     format!(
         "   git add flake.nix nfu.lock
    nix flake lock
-   nfu update --locked --target {target}
+   nfu update --locked {target}
    git diff HEAD
-   nfu build --target {target}"
+   nfu build {target}"
     )
 }
 

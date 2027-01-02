@@ -280,10 +280,25 @@ fn with_way_out(
     target: &TargetConfig,
     mut error: NixFailure,
 ) -> NixFailure {
-    if !error.aborts_resolution() && nix.check_package_set(cwd, target).is_ok() {
-        error.summary.push_str(WAY_OUT);
+    if error.aborts_resolution() {
+        return error;
+    }
+    match nix.check_package_set(cwd, target) {
+        Ok(()) => error.summary.push_str(WAY_OUT),
+        Err(check) if check.aborts_resolution() => return undecided(check, &error),
+        Err(_) => (),
     }
     error
+}
+
+/// The failure of a check that was to explain `unexplained`. It says nothing
+/// about the packages, so neither does the run.
+fn undecided(mut check: NixFailure, unexplained: &NixFailure) -> NixFailure {
+    check.summary = format!(
+        "{}, while looking for the cause of: {}",
+        check.summary, unexplained.summary
+    );
+    check
 }
 
 const WAY_OUT: &str = "; if one of the packages does not evaluate, fix it, or set packages.mode = \"explicit\" \
@@ -298,12 +313,12 @@ fn unidentified(
     mut failure: NixFailure,
 ) -> NixFailure {
     match nix.check_target(cwd, target) {
-        Err(error) if error.kind == NixFailureKind::Interrupted => return error,
-        Err(error) if error.kind == NixFailureKind::EvalOrBuildFailure => {
+        Err(error) if error.aborts_resolution() => return undecided(error, &failure),
+        Err(error) => {
             failure.summary = format!("{}: {}", failure.summary, error.summary);
             failure.stderr = error.stderr;
         }
-        _ => {}
+        Ok(()) => {}
     }
     failure.summary.push_str(WAY_OUT);
     failure
@@ -581,11 +596,22 @@ pub(crate) fn verify_combined_binaries(
             .collect::<Vec<_>>()
             .join(", ");
         let (noun, other) = match causes.as_slice() {
-            [only] => ("the override of", format!("'{only}'")),
-            _ => ("the overrides of", "the overridden package".to_owned()),
+            [only] if **only == package.attr => ("the override of", String::new()),
+            [only] => ("the override of", format!(" or '{only}'")),
+            _ => ("the overrides of", " or the overridden package".to_owned()),
+        };
+        // A local build of the primary helps only a package that could use it.
+        let allow = match overrides.get(&package.attr) {
+            Some(entry) => entry.reason == OverrideReason::CacheMiss && !package.allow_local_build,
+            None => true,
+        };
+        let allow = if allow {
+            format!("set allowLocalBuild for '{}', or ", package.attr)
+        } else {
+            String::new()
         };
         let headline = format!(
-            "package '{attr}' would need a local build with {one_of}{noun} {named} applied ({drvs}); set allowLocalBuild for '{attr}', or stop managing '{attr}' or {other}",
+            "package '{attr}' would need a local build with {one_of}{noun} {named} applied ({drvs}); {allow}stop managing '{attr}'{other}",
             attr = package.attr,
             drvs = drv_short_names(&builds, 4),
         );

@@ -49,6 +49,20 @@ fn a_candidate_that_evaluates_is_selected() {
 }
 
 #[test]
+fn a_git_remote_that_refuses_to_answer_stops_the_run() {
+    let h = needs_a_fallback("candidate-credentials");
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/nix-output/git-publickey.stderr"
+    );
+    h.set_state(
+        "override-dry-run",
+        &format!("cat '{fixture}' >&2; exit 1\n"),
+    );
+    assert_stops(&h, 3, "ssh-agent");
+}
+
+#[test]
 fn a_candidate_that_does_not_evaluate_fails_its_step() {
     let h = needs_a_fallback("candidate-broken");
     h.set_state("candidate-stable", "broken");

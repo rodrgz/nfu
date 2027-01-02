@@ -26,6 +26,9 @@ following modules from importing `git`, `nix`, or `cli`.
 ## Transactions
 
 Writers acquire a repository-wide lock before removing abandoned worktrees.
+`nfu` records each worktree under `.git/nfu/worktrees` before adding it, and
+removes only recorded ones that are still detached. The name of a directory
+doesn't make it `nfu`'s.
 `update` and `build` snapshot `HEAD` and both lockfiles, verify the snapshot,
 and copy tracked files from disk into a detached worktree. The
 [Git adapter](../src/git/worktree.rs) skips submodules and disables hooks.
@@ -53,9 +56,15 @@ overrides depend on an input.
 Both use [`promote.rs`](../src/transaction/promote.rs) to recheck `HEAD` and
 the lockfiles for concurrent edits before writing.
 
-Each file replacement is atomic. If the second write fails, `nfu` attempts
-to restore `flake.lock` only if it still contains the bytes `nfu` wrote.
-It reports any recovery failure.
+`update` also deletes the saved preview before writing, and stops if it can't,
+because a preview that stays could replace the next refresh.
+
+Each file replacement is atomic. Before the second one, `nfu` checks again
+that `nfu.lock` is the file it read. If that fails or the write does, `nfu`
+attempts to restore `flake.lock` only if it still contains the bytes `nfu`
+wrote. It reports any recovery failure. An editor doesn't take the lock of
+`nfu`, so an edit saved between a check and the replacement that follows is
+still lost.
 
 ## Receipts
 
@@ -103,7 +112,10 @@ separately. Explicit discovery bisects the list to isolate a failing package.
 
 Of the Nix error kinds, only `NixFailureKind::EvalOrBuildFailure` can
 trigger a [fallback](../src/resolution/waterfall.rs). A failed dry run for
-a package that already evaluated stops resolution. Unrecovered network
+a package that already evaluated stops resolution. So does a Git remote that
+can't be read, because a missing credential says nothing about the package.
+A cache lacks a path only if Nix names that store path as invalid. Other
+errors of the query stop resolution. Unrecovered network
 errors can invalidate a probe even if Nix exits successfully. For builds
 and flake checks, the exit status determines success.
 
@@ -112,9 +124,12 @@ and flake checks, the exit status determines success.
 [Child processes](../src/shared/process.rs) run in separate sessions with
 standard input closed. If `nfu` stops waiting early or output streams stay
 open five seconds after exit, it kills the process group. Processes that
-leave the group can survive cleanup.
+leave the group can survive cleanup. Output shown live is kept for
+diagnostics only up to its first 1 MiB and last 8 MiB, with a note between
+them.
 
-The first [stop signal](../src/shared/signal.rs) allows cleanup. A second
+The `nfu` binary installs the signal handlers, not the library function
+`run`. The first [stop signal](../src/shared/signal.rs) allows cleanup. A second
 kills the active group and exits immediately. The CLI preserves an inherited
 `SIGHUP` ignore setting and maps `FailureKind` to
 [exit codes](reference.md#exit-codes) in [`failure.rs`](../src/cli/failure.rs).

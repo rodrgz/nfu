@@ -16,7 +16,8 @@ Start with the [GNU Hello tutorial](tutorial.md) or follow the
 
 Run `nfu` in a Git repository with `flake.nix` at its root. Outside a Git
 flake, set `FLAKE` to the repository directory. The current flake takes
-precedence.
+precedence. If Git can't read the current repository, for example because
+another user owns it, `nfu` fails and ignores `FLAKE`.
 
 `update` and `build` require at least one commit. Both read tracked files
 from disk, including staged and unstaged edits. Run `git add` on new files
@@ -91,6 +92,10 @@ a time. If `update` creates `flake.lock`, run `git add flake.lock` before
 | `[kept]` | Same fallback as before. |
 | `[switched]` | Different fallback. |
 | `[removed]` | Override removed for the reason shown. |
+
+`Inputs` shows the old and new revision of each input that changed, or
+whatever else differs in its locked source. `input/child` names an input of
+an input that stayed the same.
 
 `Pending build validation` lists packages that may need a local build.
 
@@ -179,6 +184,9 @@ that can't be read also counts, because it might depend on the input.
 Otherwise `nfu.lock` stays as it is. Omit `--input` to recover a deleted
 `flake.lock`.
 
+An input that `follows` another one doesn't count as changed when only the
+followed input did. Roll back the followed input or the whole update.
+
 `rollback --input x` stops without writing anything when restoring `x` would
 also change another root input, as when that input `follows` `x` or one of
 the inputs of `x`. Run `nfu rollback` instead, which restores both
@@ -243,7 +251,7 @@ only.
 | `0` | — | The command succeeded. |
 | `1` | `failure` | Invalid configuration, an unreadable lockfile, a failed build, a concurrent run, or another general error. |
 | `2` | — | Invalid options or arguments. |
-| `3` | `network` | A network or binary cache request failed. |
+| `3` | `network` | A network or binary cache request failed, or Git couldn't read a remote repository, for example without credentials. |
 | `3` | `machine` | A local program, the filesystem, or the Nix daemon failed. |
 | `4` | `no-acceptable-source` | No source satisfies the package policy. |
 | `129`, `130`, `143` | `interrupted` | `SIGHUP`, `SIGINT` (Ctrl-C), or `SIGTERM` interrupted the run. |
@@ -629,7 +637,7 @@ examples of [input](../tests/fixtures/lock-v1/valid/input-minimal.json),
 | Every override | `source`, `reason` (`cache-miss` or `eval-failure`), and `detail`, a short explanation |
 | `source = "input"` | `input` names a flake input. |
 | `source = "release"` or `"last-known-good"` | `locked` identifies the pinned source. |
-| `locked` | `type`, `owner`, `repo`, `rev`, `narHash`, `url`, `host`, `dir`, `ref`, `path` |
+| `locked` | The strings `type`, `owner`, `repo`, `rev`, `narHash`, `url`, `host`, `dir`, `ref`, `path`, and the booleans `submodules`, `lfs`, `exportIgnore`, `shallow`, `allRefs` of Git sources |
 
 `update` takes `primary` from the policy in effect for the target, including
 what the [Nix module](#nix-module) sets, and leaves out targets without
@@ -672,6 +680,7 @@ Linked worktrees share the entries marked **Repository**.
 | `last-failure.log` | Repository | [Diagnostic log](#troubleshooting) for the last failure. |
 | `release-cache.json` | Repository | Cached release metadata. |
 | `run.lock` | Repository | Exclusive lock for commands that write state. |
+| `worktrees/` | Repository | One file for each [temporary worktree](architecture.md#transactions), with its path. |
 | `preview.json` | Checkout | [Saved preview](#preview-an-update). |
 | `last-update.json` | Checkout | [Reusable package checks](architecture.md#reused-results). |
 
@@ -691,8 +700,9 @@ the log.
 | New input in `flake.nix` | Follow the [new input workflow](#nixos-commands). |
 | A cached binary disappeared | Run `nfu update --locked -v` to reconsider fallbacks with the current pins. |
 | Temporary build failure | Retry [`nfu build`](#nfu-build). |
+| `git worktree list` shows an `nfu-worktree-*` directory with no run active | The next `update` or `build` removes those that it has on record. Check any other one and remove it with `git worktree remove`. |
 | Uncommitted changes in a local input prevent locking | Commit the changes in that input's repository or select other inputs with `--input`. |
-| Nix can't fetch a private input | Configure `ssh-agent`, a Git credential helper, or Nix `access-tokens`. `nfu` can't prompt for credentials. |
+| Nix can't fetch a private input | Configure `ssh-agent`, a Git credential helper, or Nix `access-tokens`. `nfu` can't prompt for credentials, and doesn't use a fallback instead. |
 | `inputs.self.submodules = true` | The [temporary worktree](architecture.md#transactions) omits submodules. Flakes that require them are unsupported. |
 | An interruption during a lockfile write | Inspect both files with `git diff HEAD` before retrying. |
 | Unreadable lines in `history.jsonl` | `nfu` skips those builds. Inspect the reported lines and restore them from a backup if available. |

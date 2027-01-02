@@ -9,7 +9,8 @@ use anstyle::{AnsiColor, Effects, Style};
 use nfu::cli::CliError;
 
 fn main() {
-    match nfu::cli::run(env::args().skip(1)) {
+    nfu::cli::install_signal_handlers();
+    match nfu::cli::run(env::args_os().skip(1)) {
         Ok(output) => {
             anstream::print!("{output}");
         }

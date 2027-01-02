@@ -154,6 +154,7 @@ mod tests {
                     ("rev".to_string(), rev.to_string()),
                     ("narHash".to_string(), "sha256-abc".to_string()),
                 ]),
+                options: BTreeMap::new(),
             },
         }
     }

@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::history::{HistoryError, HistoryLedgerPort};
 use crate::lockfile::{
-    FlakeLock, LockfileError, NFU_LOCK_FILE, NfuLock, OverrideEntry, OverrideTransition,
+    FlakeLock, LockedSource, LockfileError, NFU_LOCK_FILE, NfuLock, OverrideEntry,
+    OverrideTransition,
 };
 use crate::policy::{
     CacheUrl, PackageMode, PolicyError, PolicySource, RepoConfig, TargetConfig, TargetType,
@@ -751,29 +752,51 @@ fn append_empty_packages_warning(
     }
 }
 
+/// The inputs whose locked source changed, and the inputs of an unchanged input
+/// that did, named `input/child`.
 fn compute_input_diffs(old: &FlakeLock, new: &FlakeLock) -> Vec<InputDiff> {
     let mut names = BTreeSet::new();
     names.extend(old.root_input_names());
     names.extend(new.root_input_names());
     let mut diffs = Vec::new();
     for name in names {
-        let old_rev = old
-            .root_input_locked(&name)
-            .ok()
-            .map_or_else(|| "-".to_string(), |l| l.short_rev().to_string());
-        let new_rev = new
-            .root_input_locked(&name)
-            .ok()
-            .map_or_else(|| "-".to_string(), |l| l.short_rev().to_string());
-        if old_rev != new_rev {
-            diffs.push(InputDiff {
-                name,
-                old_rev,
-                new_rev,
-            });
+        let sources = [old, new].map(|lock| lock.root_input_locked(&name).ok());
+        if sources[0] != sources[1] {
+            diffs.push(input_diff(name, &sources));
+            continue;
+        }
+        let children = |lock: &FlakeLock| lock.input_pins(&name).ok().flatten().unwrap_or_default();
+        let after: BTreeMap<_, _> = children(new).into_iter().collect();
+        for (child, pin) in children(old) {
+            let Some(new_pin) = after.get(&child) else {
+                continue;
+            };
+            let sources = [&pin, new_pin].map(|pin| LockedSource::from_json(pin).ok());
+            if sources[0] != sources[1] {
+                diffs.push(input_diff(child, &sources));
+            }
         }
     }
     diffs
+}
+
+fn input_diff(name: String, sources: &[Option<LockedSource>; 2]) -> InputDiff {
+    let [old_rev, new_rev] = match sources {
+        // A URL can hold credentials.
+        [Some(old), Some(new)] => old
+            .labels_against(new)
+            .map(|label| CacheUrl::nixos_org().redact_in(&label)),
+        sources => sources.each_ref().map(|source| {
+            source
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |source| source.short_rev().to_owned())
+        }),
+    };
+    InputDiff {
+        name,
+        old_rev,
+        new_rev,
+    }
 }
 
 pub(super) fn validate_update_inputs(inputs: &[String]) -> Result<()> {

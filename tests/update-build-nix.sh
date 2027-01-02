@@ -18,7 +18,7 @@ run_groups() {
     "update_allows_ifd_by_default a_lock_from_another_version_is_replaced_by_the_printed_command build_rejects_stale_pin_graph default_build_preserves_result_link output_links_follow_nix_naming"
     "standalone_example_workflow workflow_reference_documents_commands worktree_matches_nix_with_bracket_filenames build_verifies_input_override_provenance update_refuses_overrides_that_rebuild_dependents two_targets_share_pins_and_keep_their_own_validation packages_that_do_not_evaluate_fall_back an_input_with_uncommitted_changes_fails_the_update one_policy_source_per_target nfu_lib_hosts_attrs_resolve"
     "auto_discovery_preserves_broken_primary_package_override auto_discovery_requires_package_coverage"
-    "path_last_known_good release_cache_requires_local_substitution_and_remote_closure"
+    "path_last_known_good submodules_last_known_good release_cache_requires_local_substitution_and_remote_closure"
     "init_snippets_evaluate the_output_is_read_past_a_package_named_nfu a_broken_host_does_not_stop_the_others an_unreadable_output_keeps_the_locks a_preview_is_reused_without_a_flake_lock a_concurrent_edit_aborts_only_when_it_changes_the_policy"
     # Slow: it waits for Nix to retry downloads.
     "retried_downloads_pass_and_failed_caches_abort"
@@ -890,10 +890,14 @@ PY
 }
 
 auto_discovery_preserves_broken_primary_package_override() {
-  local fallback="$1"
+  local fallback="$1" submodules="${2:-}"
+  local run="$fallback${submodules:+-$submodules}" git_primary=1
+  if [ "$fallback" = last_known_good ] && [ -z "$submodules" ]; then
+    git_primary=
+  fi
   # Sources used as path: inputs are plain directories: their hash covers .git,
   # where Git tools can write long after a commit.
-  local stable_src="$TMP_ROOT/$fallback-auto-broken-stable"
+  local stable_src="$TMP_ROOT/$run-auto-broken-stable"
   mkdir -p "$stable_src"
   cat > "$stable_src/default.nix" <<'EOF'
 { localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
@@ -928,7 +932,7 @@ let
 in
 builtins.foldl' (acc: ov: acc // (ov acc acc)) base overlays
 EOF
-  local primary_src="$TMP_ROOT/$fallback-auto-broken-primary"
+  local primary_src="$TMP_ROOT/$run-auto-broken-primary"
   mkdir -p "$primary_src"
   cat > "$primary_src/default.nix" <<'EOF'
 { localSystem ? { }, system ? (localSystem.system or "x86_64-linux"), config ? {}, overlays ? [] }:
@@ -964,15 +968,23 @@ in
 builtins.foldl' (acc: ov: acc // (ov acc acc)) base overlays
 EOF
   local primary_url="path:$primary_src"
-  if [ "$fallback" != last_known_good ]; then
+  if [ -n "$git_primary" ]; then
     primary_url="git+file://$primary_src"
     git -C "$primary_src" init -q -b main
+    if [ -n "$submodules" ]; then
+      primary_url+="?submodules=1"
+      init_git_repo "$TMP_ROOT/$run-part"
+      echo part > "$TMP_ROOT/$run-part/part"
+      git -C "$TMP_ROOT/$run-part" add part
+      git -C "$TMP_ROOT/$run-part" commit -q -m "chore: part"
+      git -C "$primary_src" -c protocol.file.allow=always submodule --quiet add "$TMP_ROOT/$run-part" part
+    fi
     git -C "$primary_src" add default.nix
     git -C "$primary_src" -c user.name="Test User" -c user.email="test@example.com" \
       commit -q -m "chore: healthy primary nixpkgs"
   fi
 
-  local dir="$TMP_ROOT/$fallback-auto-broken-repo"
+  local dir="$TMP_ROOT/$run-auto-broken-repo"
   init_git_repo "$dir"
   cat > "$dir/flake.nix" <<EOF
 {
@@ -1056,10 +1068,12 @@ EOF
     sed -i.bak 's/^      "secondary"$/      "last_known_good"/;s/packages.mode = "auto";/packages.include = [ "hello" ];/' "$dir/nfu.nix"
     nix build --no-link --file "$primary_src/default.nix" --argstr system "$SYSTEM" hello
     (cd "$dir" && "$NFU_BIN" build --json) >/dev/null
+  fi
+  if [ -z "$git_primary" ]; then
     # Keep the approved path immutable while refreshing to a different tree.
     primary_src="$TMP_ROOT/broken-replacement"
     mkdir -p "$primary_src"
-    sed -i.bak "s|path:$TMP_ROOT/$fallback-auto-broken-primary|path:$primary_src|" "$dir/flake.nix"
+    sed -i.bak "s|path:$TMP_ROOT/$run-auto-broken-primary|path:$primary_src|" "$dir/flake.nix"
   fi
 
   # Break hello on primary by throwing during drvPath evaluation, mirroring a broken upstream derivation.
@@ -1085,7 +1099,7 @@ let
 in
 builtins.foldl' (acc: ov: acc // (ov acc acc)) base overlays
 EOF
-  if [ "$fallback" != last_known_good ]; then
+  if [ -n "$git_primary" ]; then
     git -C "$primary_src" add default.nix
     git -C "$primary_src" -c user.name="Test User" -c user.email="test@example.com" \
       commit -q -m "chore: break hello on primary"
@@ -1098,7 +1112,7 @@ EOF
 
   local update_json
   update_json="$(cd "$dir" && "$NFU_BIN" update --json)"
-  python3 - "$update_json" "$dir/nfu.lock" "$fallback" <<'PY'
+  python3 - "$update_json" "$dir/nfu.lock" "$fallback" "$submodules" <<'PY'
 import json, sys
 upd = json.loads(sys.argv[1])
 assert upd["phase"] == "prepared", upd
@@ -1107,7 +1121,11 @@ with open(sys.argv[2], "r", encoding="utf-8") as fh:
 hello = lock["targets"]["user"]["overrides"]["hello"]
 if sys.argv[3] == "last_known_good":
     assert hello["source"] == "last-known-good", lock
-    assert hello["locked"]["path"].endswith("-auto-broken-primary"), lock
+    if sys.argv[4]:
+        # narHash covers the files of the submodule.
+        assert hello["locked"]["submodules"] is True, lock
+    else:
+        assert hello["locked"]["path"].endswith("-auto-broken-primary"), lock
 else:
     assert hello["source"] == "input" and hello["input"] == "stable", lock
 assert hello["reason"] == "eval-failure", lock
@@ -1122,7 +1140,7 @@ assert bld["phase"] == "validated", bld
 PY
 
   if [ "$fallback" = last_known_good ]; then
-    echo "path_last_known_good ok"
+    echo "$run ok"
     return
   fi
 
@@ -2959,6 +2977,9 @@ run_case() {
       ;;
     path_last_known_good)
       auto_discovery_preserves_broken_primary_package_override last_known_good
+      ;;
+    submodules_last_known_good)
+      auto_discovery_preserves_broken_primary_package_override last_known_good submodules
       ;;
     release_cache_requires_local_substitution_and_remote_closure)
       release_cache_requires_local_substitution_and_remote_closure

@@ -123,7 +123,12 @@ pub(super) fn format_run_human(r: &RunReport, verbose: bool) -> String {
     );
 
     if r.input_diffs.is_empty() {
-        let _ = writeln!(out, "{BOLD}Inputs:{BOLD:#} {DIM}unchanged{DIM:#}");
+        let note = if r.flake_lock_changed {
+            "same sources, but flake.lock changed"
+        } else {
+            "unchanged"
+        };
+        let _ = writeln!(out, "{BOLD}Inputs:{BOLD:#} {DIM}{note}{DIM:#}");
     } else {
         let _ = writeln!(out, "{BOLD}Inputs:{BOLD:#}");
         for d in &r.input_diffs {
@@ -310,6 +315,7 @@ mod tests {
                     ("rev".into(), rev.into()),
                     ("narHash".into(), "sha256-example".into()),
                 ]),
+                options: BTreeMap::new(),
             },
         };
         let entry = |source, reason, detail: &str| OverrideEntry {

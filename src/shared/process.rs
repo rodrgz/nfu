@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -89,11 +90,22 @@ fn interrupted(program: &str) -> ProcessError {
     }
 }
 
-/// Runs a signal-aware command and captures its output, which `tee` also shows live.
+/// Runs a signal-aware command and captures its output. `tee` also shows it live
+/// and captures only the two ends of a very long one.
 pub(crate) fn run_command(
     cwd: &Path,
     program: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    tee: bool,
+) -> Result<CommandOutput, ProcessError> {
+    run_command_with_env(cwd, program, args, &[], tee)
+}
+
+pub(crate) fn run_command_with_env(
+    cwd: &Path,
+    program: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    env: &[(&str, &str)],
     tee: bool,
 ) -> Result<CommandOutput, ProcessError> {
     if signal::is_interrupted() {
@@ -103,6 +115,7 @@ pub(crate) fn run_command(
     command
         .current_dir(cwd)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -123,7 +136,7 @@ pub(crate) fn run_command(
         })?,
         owns_pid: true,
     };
-    signal::set_active_group(child.child.id());
+    signal::set_active_group(Pid::from_child(&child.child));
     let cancel = CancelReaders(Arc::new(AtomicBool::new(false)));
     let stdout_reader = spawn_reader(
         child.child.stdout.take(),
@@ -282,11 +295,60 @@ fn read_stream<R: Read>(reader: R, tee: bool, kind: StreamKind) -> Result<Vec<u8
     read_stream_with(reader, tee_sink)
 }
 
+/// How much is kept of each end of a stream that the user sees live: enough for
+/// the first error and for the summary that a failed build ends with.
+const KEPT_START: usize = 1024 * 1024;
+const KEPT_END: usize = 8 * 1024 * 1024;
+
+/// The bytes of a stream, or its two ends if it is `limited` and long.
+struct Captured {
+    limited: bool,
+    start: Vec<u8>,
+    end: VecDeque<u8>,
+    left_out: usize,
+}
+
+impl Captured {
+    fn new(limited: bool) -> Self {
+        Self {
+            limited,
+            start: Vec::new(),
+            end: VecDeque::new(),
+            left_out: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let room = if self.limited {
+            KEPT_START.saturating_sub(self.start.len())
+        } else {
+            bytes.len()
+        };
+        let (start, end) = bytes.split_at(room.min(bytes.len()));
+        self.start.extend_from_slice(start);
+        self.end.extend(end);
+        let excess = self.end.len().saturating_sub(KEPT_END);
+        self.end.drain(..excess);
+        self.left_out += excess;
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = self.start;
+        if self.left_out > 0 {
+            // On its own line, so that no message is made up of two halves.
+            let note = format!("\n[nfu left out {} bytes of output]\n", self.left_out);
+            bytes.extend_from_slice(note.as_bytes());
+        }
+        bytes.extend(self.end);
+        bytes
+    }
+}
+
 fn read_stream_with<R: Read>(
     mut reader: R,
     mut tee_sink: Option<&mut dyn Write>,
 ) -> Result<Vec<u8>, io::Error> {
-    let mut captured = Vec::new();
+    let mut captured = Captured::new(tee_sink.is_some());
     let mut chunk = [0_u8; 8 * 1024];
 
     loop {
@@ -301,7 +363,7 @@ fn read_stream_with<R: Read>(
         let Some(bytes) = chunk.get(..count) else {
             break;
         };
-        captured.extend_from_slice(bytes);
+        captured.push(bytes);
         if let Some(sink) = tee_sink.as_deref_mut()
             && write_and_flush(sink, bytes).is_err()
         {
@@ -309,7 +371,7 @@ fn read_stream_with<R: Read>(
             tee_sink = None;
         }
     }
-    Ok(captured)
+    Ok(captured.into_bytes())
 }
 
 fn join_reader(reader: Reader, program: &str) -> Result<Vec<u8>, ProcessError> {
@@ -384,8 +446,6 @@ impl Drop for SupervisedChild {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-
     use super::*;
 
     #[test]
@@ -558,6 +618,29 @@ mod tests {
         assert_eq!(output.stderr.len(), expected_len);
         assert!(output.stdout.iter().all(|&b| b == b'o'));
         assert!(output.stderr.iter().all(|&b| b == b'e'));
+    }
+
+    #[test]
+    fn a_long_live_stream_keeps_its_ends_and_other_output_is_whole() {
+        let middle = 3 * KEPT_END;
+        let whole = [
+            b"first error\n".to_vec(),
+            vec![b'.'; middle],
+            b"\nlast error".to_vec(),
+        ]
+        .concat();
+
+        assert_eq!(read_stream_with(whole.as_slice(), None).unwrap(), whole);
+
+        let mut shown = Vec::new();
+        let kept = read_stream_with(whole.as_slice(), Some(&mut shown)).unwrap();
+        assert_eq!(shown, whole);
+        assert!(kept.starts_with(b"first error\n"));
+        assert!(kept.ends_with(b"\nlast error"));
+        let left_out = whole.len() - KEPT_START - KEPT_END;
+        let note = format!("\n[nfu left out {left_out} bytes of output]\n");
+        assert_eq!(&kept[KEPT_START..KEPT_START + note.len()], note.as_bytes());
+        assert_eq!(kept.len(), KEPT_START + note.len() + KEPT_END);
     }
 
     #[test]

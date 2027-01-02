@@ -1,0 +1,9 @@
+remote: Repository not found.
+fatal: repository 'https://github.com/nfu-fixture-none/private-none/' not found
+warning: could not read HEAD ref from repo at 'https://github.com/nfu-fixture-none/private-none', using 'master'
+remote: Repository not found.
+fatal: repository 'https://github.com/nfu-fixture-none/private-none/' not found
+error:
+       … while fetching the input 'git+https://github.com/nfu-fixture-none/private-none'
+
+       error: Failed to fetch git repository 'https://github.com/nfu-fixture-none/private-none'

@@ -180,6 +180,25 @@ fn init_quotes_the_target_in_the_commands_that_it_prints() {
 }
 
 #[test]
+fn the_printed_commands_work_for_a_target_that_looks_like_an_option() {
+    let h = TestHarness::new("init-dashed-target");
+    rewrite_output(&h, |output| {
+        let host = output["targets"]["host"].take();
+        output["targets"] = serde_json::json!({"-host": host});
+    });
+    let steps = success(h.run_nfu(&["init", "--target=-host"]));
+    let commands: Vec<Vec<&str>> = steps
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nfu "))
+        .map(|command| command.split(' ').collect())
+        .collect();
+    assert_eq!(commands.len(), 2, "{steps}");
+    for command in commands {
+        success(h.run_nfu(&command));
+    }
+}
+
+#[test]
 fn init_preserves_an_existing_lock_without_force_and_can_replace_an_invalid_one() {
     let h = bare("init-preserve-existing-lock");
     let lock = h.repo_dir.join("nfu.lock");

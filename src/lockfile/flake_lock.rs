@@ -10,9 +10,14 @@ pub(super) const ALLOWED_LOCKED_FIELDS: &[&str] = &[
     "type", "owner", "repo", "rev", "narHash", "url", "host", "dir", "ref", "path",
 ];
 
+/// What changes the tree that Nix fetches from Git, which `narHash` is of.
+pub(super) const ALLOWED_LOCKED_OPTIONS: &[&str] =
+    &["submodules", "lfs", "exportIgnore", "shallow", "allRefs"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LockedSource {
     pub(crate) fields: BTreeMap<String, String>,
+    pub(crate) options: BTreeMap<String, bool>,
 }
 
 impl Serialize for LockedSource {
@@ -20,7 +25,16 @@ impl Serialize for LockedSource {
     where
         S: Serializer,
     {
-        self.fields.serialize(serializer)
+        let fields = self
+            .fields
+            .iter()
+            .map(|(key, value)| (key, value.as_str().into()));
+        let options = self
+            .options
+            .iter()
+            .map(|(key, value)| (key, (*value).into()));
+        let all: BTreeMap<&String, Value> = fields.chain(options).collect();
+        all.serialize(serializer)
     }
 }
 
@@ -38,6 +52,11 @@ impl<'de> Deserialize<'de> for LockedSource {
                 fields.insert(key.to_string(), value.to_string());
             }
         }
+
+        let options = ALLOWED_LOCKED_OPTIONS
+            .iter()
+            .filter_map(|&key| Some((key.to_string(), raw.get(key)?.as_bool()?)))
+            .collect();
 
         if !fields.contains_key("type") || !fields.contains_key("narHash") {
             return Err(serde::de::Error::custom(
@@ -60,7 +79,7 @@ impl<'de> Deserialize<'de> for LockedSource {
             }
         }
 
-        Ok(Self { fields })
+        Ok(Self { fields, options })
     }
 }
 
@@ -110,6 +129,36 @@ impl LockedSource {
             Some(revision) => crate::shared::truncated(revision, 12),
             None => self.fields.get("narHash").map_or("unknown", String::as_str),
         }
+    }
+
+    /// How to show this source and `other`, which differs from it: by the
+    /// revision if that tells them apart, or else by what does.
+    pub(crate) fn labels_against(&self, other: &Self) -> [String; 2] {
+        let both = [self, other];
+        let short = both.map(Self::short_rev);
+        if short[0] != short[1] {
+            return short.map(str::to_owned);
+        }
+        let values = both.map(|source| serde_json::to_value(source).unwrap_or_default());
+        let differing: Vec<&str> = [&["rev"], ALLOWED_LOCKED_FIELDS, ALLOWED_LOCKED_OPTIONS]
+            .concat()
+            .into_iter()
+            .filter(|key| values[0].get(key) != values[1].get(key))
+            .collect();
+        // The revision or the hash says enough; the others only have a name.
+        let key = ["rev", "narHash"]
+            .into_iter()
+            .find(|key| differing.contains(key));
+        let shown = key.map_or(differing, |key| vec![key]);
+        values.map(|value| {
+            let parts = shown.iter().map(|key| match value.get(key) {
+                Some(Value::String(text)) if ["rev", "narHash"].contains(key) => text.clone(),
+                Some(Value::String(text)) => format!("{key}={text}"),
+                Some(other) => format!("{key}={other}"),
+                None => format!("no {key}"),
+            });
+            parts.collect::<Vec<_>>().join(", ")
+        })
     }
 }
 
@@ -731,6 +780,37 @@ mod tests {
     }
 
     #[test]
+    fn labels_tell_two_sources_apart() {
+        let base = serde_json::json!({
+            "type": "git", "url": "https://example.org/a", "ref": "main",
+            "rev": "0123456789abcdef", "narHash": "sha256-a="
+        });
+        let source = |key: &str, value: Value| {
+            let mut source = base.clone();
+            source[key] = value;
+            LockedSource::from_json(&source).expect("valid source")
+        };
+        let old = LockedSource::from_json(&base).expect("valid source");
+        for (key, value, expected) in [
+            ("rev", "ff".into(), ["0123456789ab", "ff"]),
+            (
+                "rev",
+                "0123456789abffff".into(),
+                ["0123456789abcdef", "0123456789abffff"],
+            ),
+            ("narHash", "sha256-b=".into(), ["sha256-a=", "sha256-b="]),
+            ("ref", "dev".into(), ["ref=main", "ref=dev"]),
+            (
+                "submodules",
+                true.into(),
+                ["no submodules", "submodules=true"],
+            ),
+        ] {
+            assert_eq!(old.labels_against(&source(key, value)), expected);
+        }
+    }
+
+    #[test]
     fn rejects_cyclic_follows_references_without_overflow() {
         let self_cycle = FlakeLock::from_str(
             r#"{
@@ -788,6 +868,7 @@ mod tests {
             fields.insert("rev".to_string(), rev.to_string());
             let source = LockedSource {
                 fields: fields.clone(),
+                options: BTreeMap::new(),
             };
             let short = source.short_rev();
             assert!(short.len() <= 12);

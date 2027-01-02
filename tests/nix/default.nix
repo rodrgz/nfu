@@ -903,6 +903,25 @@ in
     }
     {
       condition =
+        let
+          source = {
+            type = "git";
+            url = "https://example.org/pkgs.git";
+            rev = "1234";
+            narHash = "sha256-test=";
+            submodules = true;
+            lfs = true;
+            exportIgnore = true;
+            shallow = false;
+            allRefs = true;
+          };
+        in
+        lockLib.sanitizeLocked "foo" source == source
+        && !(lockLib.sanitizeLocked "foo" (source // { submodules = "1"; }) ? submodules);
+      message = "a locked Git source must keep the options that change its tree";
+    }
+    {
+      condition =
         !(builtins.tryEval (
           nfuLib.readLock {
             version = 1;

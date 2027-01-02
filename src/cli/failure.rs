@@ -2,6 +2,8 @@
 //! with `--json`, the object for stdout.
 
 use std::borrow::Cow;
+use std::error::Error;
+use std::fmt;
 
 use serde::Serialize;
 
@@ -12,12 +14,24 @@ use crate::transaction::TransactionError;
 use super::format::to_pretty_json;
 
 /// A command that started and did not succeed.
-#[derive(Debug, thiserror::Error)]
-#[error("{error}")]
+#[derive(Debug)]
 pub struct ExecutionError {
-    error: Box<dyn std::error::Error + Send + Sync>,
+    error: Box<dyn Error + Send + Sync>,
     exit_code: u8,
     json_report: Option<String>,
+}
+
+impl fmt::Display for ExecutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl Error for ExecutionError {
+    /// The cause of the error that this one shows, so that no message repeats.
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.error.source()
+    }
 }
 
 #[derive(Serialize)]
@@ -72,5 +86,28 @@ fn exit_code(kind: FailureKind, signal: Option<i32>) -> u8 {
         FailureKind::Interrupted => signal
             .and_then(|signal| u8::try_from(signal::exit_status(signal)).ok())
             .unwrap_or(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::CliError;
+    use crate::transaction::workspace::GitError;
+
+    #[test]
+    fn the_causes_follow_the_message_without_repeating_it() {
+        let cause = GitError::Message("disk on fire".to_owned());
+        let error = TransactionError::RestoreFile {
+            path: "flake.lock".into(),
+            write_error: cause,
+            restore_error: Box::new(GitError::Message("still on fire".to_owned())),
+        };
+        let message = error.to_string();
+        let error = CliError::Execution(ExecutionError::new(error, false));
+        assert_eq!(error.to_string(), message);
+        let source = error.source().expect("a cause");
+        assert_eq!(source.to_string(), "disk on fire");
+        assert!(source.source().is_none());
     }
 }

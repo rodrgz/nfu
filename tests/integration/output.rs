@@ -161,7 +161,7 @@ fn a_credential_prompt_fails_at_once_with_guidance() {
         thread::sleep(Duration::from_millis(10));
     }
     let output = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
-    assert_eq!(child.wait().unwrap().code(), Some(1), "{output}");
+    assert_eq!(child.wait().unwrap().code(), Some(3), "{output}");
     assert!(
         output.contains("could not read Username") || output.contains("Failed to fetch"),
         "{output}"

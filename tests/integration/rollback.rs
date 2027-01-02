@@ -666,6 +666,40 @@ fn input_revs(h: &TestHarness) -> (bool, bool) {
 }
 
 #[test]
+fn rollback_of_an_input_that_only_follows_names_the_followed_ones() {
+    let h = TestHarness::new("rollback-follows");
+    for rev in ["rev-init", "rev-new"] {
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&make_flake_lock(rev, "sha256-pin=", "other-init")).unwrap();
+        let other = lock["nodes"]["root"]["inputs"]["other"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        lock["nodes"][&other]["inputs"] = serde_json::json!({"pkgs": ["nixpkgs"]});
+        fs::write(h.repo_dir.join("flake.lock"), lock.to_string()).unwrap();
+        h.git(&["commit", "-am", "test: bump nixpkgs"]);
+    }
+    // Only the first commit, which added the `follows`, changed `other`.
+    success(h.run_nfu(&["rollback", "--input", "other"]));
+    h.git(&["checkout", "--", "flake.lock"]);
+    h.git(&["checkout", "--orphan", "fresh"]);
+    h.git(&["commit", "-m", "test: start over"]);
+    let lock = h.read_flake_lock().replace("rev-new", "rev-newer");
+    fs::write(h.repo_dir.join("flake.lock"), &lock).unwrap();
+    h.git(&["commit", "-am", "test: bump nixpkgs again"]);
+
+    let stderr = run_failure(&h, &["rollback", "--input", "other"], 1);
+
+    assert!(
+        stderr.contains("no commit in Git history changed")
+            && stderr.contains("It follows 'nixpkgs'")
+            && stderr.contains("nfu rollback without --input"),
+        "{stderr}"
+    );
+    assert_eq!(h.read_flake_lock(), lock);
+}
+
+#[test]
 fn rollback_input_goes_to_the_last_commit_that_changed_that_input() {
     let h = TestHarness::new("rollback-input-history");
     let commit = |nixpkgs: &str, other: &str, subject: &str| {
@@ -700,6 +734,7 @@ fn rollback_input_goes_to_the_last_commit_that_changed_that_input() {
         stderr.contains("no commit in Git history changed"),
         "{stderr}"
     );
+    assert!(!stderr.contains("It follows"), "{stderr}");
     let stderr = run_failure(&h, &["rollback", "--input", "typo"], 1);
     assert!(
         stderr.contains("input 'typo' not found in flake.lock"),

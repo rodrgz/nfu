@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::lockfile::NFU_LOCK_FILE;
 use crate::shared::failure::FailureKind;
 use crate::shared::fs_atomic::{self, FsError};
-use crate::shared::process::{CommandOutput, ProcessError, run_command};
+use crate::shared::process::{CommandOutput, ProcessError, run_command, run_command_with_env};
 use crate::shared::run_lock::RunLock;
 use crate::shared::{short_sha, signal};
 use crate::transaction::workspace::{GitError, GitWorkspacePort};
@@ -79,27 +81,34 @@ pub(crate) struct GitCliAdapter {
     git_common_dir: PathBuf,
 }
 
+/// What is at a directory.
+enum Located {
+    Flake(GitCliAdapter),
+    /// No Git flake, and why.
+    Outside(GitError),
+}
+
 impl GitCliAdapter {
     /// The repository of the current directory, or else the one `FLAKE` names.
+    /// A repository that is there and can't be read is an error, because going
+    /// on with `FLAKE` would change another one.
     pub(crate) fn discover() -> Result<Self, GitError> {
         const HINT: &str = "run nfu inside a Git flake repository (or set FLAKE)";
         let current = env::current_dir()
             .map_err(|source| GitError::Message(format!("{HINT}: {source}")))
-            .and_then(|current| Self::from_dir(&current));
-        let error = match current {
-            Ok(repository) => return Ok(repository),
-            // `git` is missing, was killed or was interrupted, which another
-            // directory would not change.
-            Err(error) if error.kind() != FailureKind::Failure => return Err(error),
-            Err(error) => error,
+            .map_or_else(
+                |error| Ok(Located::Outside(error)),
+                |current| Self::locate(&current),
+            );
+        let error = match current? {
+            Located::Flake(repository) => return Ok(repository),
+            Located::Outside(error) => error,
         };
         if let Some(flake) = env::var_os("FLAKE").filter(|flake| !flake.is_empty()) {
             return Self::from_flake_variable(Path::new(&flake));
         }
         Err(match error {
-            // For a repository owned by someone else, Git's advice stands as it
-            // is. Its other messages may be translated, so they are not matched.
-            GitError::CommandFailed { details, .. } if !details.contains("safe.directory") => {
+            GitError::CommandFailed { details, .. } => {
                 GitError::Message(format!("{HINT}: {details}"))
             }
             error => error,
@@ -124,24 +133,46 @@ impl GitCliAdapter {
     }
 
     pub(crate) fn from_dir(directory: &Path) -> Result<Self, GitError> {
-        let top = run_git_checked(directory, &["rev-parse", "--show-toplevel"])?;
-        let root = PathBuf::from(top.trim());
+        match Self::locate(directory)? {
+            Located::Flake(repository) => Ok(repository),
+            Located::Outside(error) => Err(error),
+        }
+    }
+
+    fn locate(directory: &Path) -> Result<Located, GitError> {
+        let root = match rev_parse_path(directory, &["--show-toplevel"]) {
+            Ok(root) => root,
+            // What Git says where there is no repository, or one without files.
+            // For a broken one or one owned by someone else it says more.
+            Err(GitError::CommandFailed {
+                args,
+                status,
+                details,
+            }) if details.contains("not a git repository (or any")
+                || details.contains("must be run in a work tree") =>
+            {
+                return Ok(Located::Outside(GitError::CommandFailed {
+                    args,
+                    status,
+                    details,
+                }));
+            }
+            Err(error) => return Err(error),
+        };
         if !root.join("flake.nix").exists() {
-            return Err(GitError::Message(format!(
+            return Ok(Located::Outside(GitError::Message(format!(
                 "flake.nix not found in '{}'",
                 root.display()
-            )));
+            ))));
         }
-        let git_dir = run_git_checked(&root, &["rev-parse", "--absolute-git-dir"])?;
-        let common = run_git_checked(
-            &root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        Ok(Self {
+        let git_dir = rev_parse_path(&root, &["--absolute-git-dir"])?;
+        let git_common_dir =
+            rev_parse_path(&root, &["--path-format=absolute", "--git-common-dir"])?;
+        Ok(Located::Flake(Self {
             root,
-            git_dir: PathBuf::from(git_dir.trim()),
-            git_common_dir: PathBuf::from(common.trim()),
-        })
+            git_dir,
+            git_common_dir,
+        }))
     }
 
     pub(crate) fn git_common_dir(&self) -> &Path {
@@ -277,34 +308,37 @@ impl GitWorkspacePort for GitCliAdapter {
             .prefix("nfu-worktree-")
             .tempdir()
             .map_err(|error| FsError::new("create temporary worktree directory", ".", error))?;
-        let worktree_path = temporary.path().join("wt");
-        let path_string = worktree_path.to_string_lossy();
+        // As `git worktree list` will show it.
+        let directory = fs::canonicalize(temporary.path())
+            .map_err(|error| FsError::new("resolve", temporary.path(), error))?;
+        let worktree_path = directory.join("wt");
+        // First, so that a run killed at any point leaves a record.
+        let record = worktree::record(&self.git_common_dir, &worktree_path)?;
         // The user's hooks are for their checkout, not for this throwaway copy.
-        let result = self.run_git_checked(&[
+        let options = [
             "-c",
             "core.hooksPath=/dev/null",
             "worktree",
             "add",
             "--detach",
             "--no-checkout",
-            &path_string,
-            commit_ref,
-        ]);
-        if let Err(error) = result {
-            worktree::remove(&self.root, &worktree_path);
-            return Err(error);
-        }
-        Ok(WorktreeGuard::new(
-            self.root.clone(),
-            worktree_path,
-            temporary,
-        ))
+        ]
+        .map(OsStr::new);
+        let args = [
+            &options[..],
+            &[worktree_path.as_os_str(), OsStr::new(commit_ref)],
+        ]
+        .concat();
+        // Cleans up if `worktree add` fails.
+        let guard = WorktreeGuard::new(self.root.clone(), worktree_path.clone(), record, temporary);
+        run_git_checked(&self.root, &args)?;
+        Ok(guard)
     }
 
     fn acquire_run_lock(&self) -> Result<RunLock, GitError> {
         let lock = RunLock::acquire(&self.git_common_dir)?;
         // Every run that owns a worktree holds this lock.
-        worktree::remove_abandoned(&self.root);
+        worktree::remove_abandoned(&self.root, &self.git_common_dir);
         Ok(lock)
     }
 
@@ -381,8 +415,6 @@ impl GitWorkspacePort for GitCliAdapter {
 /// Paths that the index records, each with whether it is a submodule. A path in
 /// a merge conflict has several records.
 fn tracked_files(repository: &Path) -> Result<BTreeMap<PathBuf, bool>, GitError> {
-    use std::os::unix::ffi::OsStrExt;
-
     let args = ["ls-files", "-z", "--stage"];
     let output = run_git(repository, &args)?;
     if !output.status.success() {
@@ -392,18 +424,32 @@ fn tracked_files(repository: &Path) -> Result<BTreeMap<PathBuf, bool>, GitError>
     Ok(records
         .filter_map(|record| {
             let path = record.splitn(2, |byte| *byte == b'\t').nth(1)?;
-            let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
+            let path = PathBuf::from(OsStr::from_bytes(path));
             Some((path, record.starts_with(b"160000 ")))
         })
         .collect())
 }
 
-pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<CommandOutput, GitError> {
+/// The path that `git rev-parse` answers, which can have any byte. Git ends it
+/// with a newline. Messages are in English, because `locate` reads them.
+fn rev_parse_path(cwd: &Path, options: &[&str]) -> Result<PathBuf, GitError> {
+    signal::check_interrupted().map_err(|_| GitError::Interrupted)?;
+    let args = [&["rev-parse"], options].concat();
+    let output = run_command_with_env(cwd, "git", &args, &[("LC_ALL", "C")], false)
+        .map_err(map_process_error)?;
+    if !output.status.success() {
+        return Err(command_failed(&args, &output));
+    }
+    let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    Ok(PathBuf::from(OsStr::from_bytes(path)))
+}
+
+pub(crate) fn run_git(cwd: &Path, args: &[impl AsRef<OsStr>]) -> Result<CommandOutput, GitError> {
     signal::check_interrupted().map_err(|_| GitError::Interrupted)?;
     run_command(cwd, "git", args, false).map_err(map_process_error)
 }
 
-pub(crate) fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
+pub(crate) fn run_git_checked(cwd: &Path, args: &[impl AsRef<OsStr>]) -> Result<String, GitError> {
     let output = run_git(cwd, args)?;
     if !output.status.success() {
         return Err(command_failed(args, &output));
@@ -411,7 +457,11 @@ pub(crate) fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String, GitEr
     Ok(output.stdout_lossy())
 }
 
-fn command_failed(args: &[&str], output: &CommandOutput) -> GitError {
+fn command_failed(args: &[impl AsRef<OsStr>], output: &CommandOutput) -> GitError {
+    let args: Vec<_> = args
+        .iter()
+        .map(|arg| arg.as_ref().to_string_lossy())
+        .collect();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let details = if stdout.is_empty() {
@@ -440,8 +490,6 @@ fn map_process_error(error: ProcessError) -> GitError {
 mod tests {
     use super::*;
     use crate::transaction::workspace::WorktreeHandle;
-    #[cfg(target_os = "linux")]
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -699,7 +747,7 @@ mod tests {
             // APFS refuses such a name.
             #[cfg(target_os = "linux")]
             ("name that is not UTF-8", |root| {
-                let name = std::ffi::OsStr::from_bytes(b"caf\xe9.nix");
+                let name = OsStr::from_bytes(b"caf\xe9.nix");
                 fs::write(root.join(name), "1\n").unwrap();
                 git(root, &["add", "."]);
             }),

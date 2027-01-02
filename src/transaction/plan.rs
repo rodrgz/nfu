@@ -51,8 +51,9 @@ impl<G: GitWorkspacePort> SavedRuns<'_, G> {
         Ok(())
     }
 
-    pub(super) fn discard_preview(&self) {
-        let _ = self.repo.remove_file(&self.preview_path());
+    pub(super) fn discard_preview(&self) -> Result<()> {
+        self.repo.remove_file(&self.preview_path())?;
+        Ok(())
     }
 
     /// What the last update checked for each target.

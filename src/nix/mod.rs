@@ -72,6 +72,16 @@ const PROMPT_PATTERNS: &[&str] = &[
     "read_passphrase:",
 ];
 
+/// What git and Nix say when a remote did not let them read it. A private
+/// repository and one that is gone look the same.
+const GIT_REMOTE_PATTERNS: &[&str] = &[
+    "could not read from remote repository",
+    "failed to fetch git repository",
+];
+
+/// What git says when the remote answered and does not have what was asked.
+const GIT_REF_PATTERNS: &[&str] = &["couldn't find remote ref", "not our ref"];
+
 const PROMPT_HINT: &str = "nfu never prompts for credentials: load your SSH key into ssh-agent, configure a Git credential helper, or set 'access-tokens' for Nix";
 
 #[derive(Debug, Default)]
@@ -661,10 +671,33 @@ pub(crate) enum NetworkCheckMode {
     AlsoWarnOnSuccess,
 }
 
-fn line_matches_network_error(line: &str) -> bool {
-    NETWORK_ERROR_PATTERNS
+fn matches_any(line: &str, patterns: &[&str]) -> bool {
+    patterns
         .iter()
         .any(|pattern| contains_ascii_ci(line, pattern))
+}
+
+/// Whether a builder printed `line`. Nix quotes its log after `>`, and shows it
+/// live after the name of the derivation, as in `hello> checking`.
+fn is_builder_line(line: &str) -> bool {
+    line.split_once('>').is_some_and(|(name, rest)| {
+        (rest.is_empty() || rest.starts_with(' ')) && !name.contains([' ', ':', '\'', '<'])
+    })
+}
+
+/// Whether git could not read a remote, which leaves open what it has.
+fn is_git_remote_unreadable(stderr: &str) -> bool {
+    let mut lines = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !is_builder_line(line));
+    let says = |patterns| lines.clone().any(|line| matches_any(line, patterns));
+    (says(GIT_REMOTE_PATTERNS) && !says(GIT_REF_PATTERNS))
+        || lines.any(|line| matches_any(line, PROMPT_PATTERNS))
+}
+
+fn line_matches_network_error(line: &str) -> bool {
+    matches_any(line, NETWORK_ERROR_PATTERNS)
         || (contains_ascii_ci(line, "substituter") && contains_ascii_ci(line, "failed"))
 }
 
@@ -682,7 +715,7 @@ fn without_retried_messages(stderr: &str) -> String {
         kept.push(line);
         // Nix writes `; retrying in N ms (attempt I/M)`. A builder can print
         // anything: lines Nix quotes start with `>`, live ones with its name.
-        if !text.starts_with('>')
+        if !is_builder_line(text)
             && text.contains("; retrying in ")
             && text.contains(" ms (attempt ")
             && let Some(start) = head.take()
@@ -703,7 +736,7 @@ fn has_nix_network_diagnostic(stderr: &str, stdout: &str, exit_zero: bool) -> bo
     let stderr_matches = stderr
         .lines()
         .map(str::trim)
-        .any(|line| !line.starts_with('>') && line_matches_network_error(line));
+        .any(|line| !is_builder_line(line) && line_matches_network_error(line));
     if stderr_matches {
         return true;
     }
@@ -711,7 +744,7 @@ fn has_nix_network_diagnostic(stderr: &str, stdout: &str, exit_zero: bool) -> bo
         && stdout
             .lines()
             .map(str::trim)
-            .any(|line| !line.starts_with('>') && line_matches_network_error(line))
+            .any(|line| !is_builder_line(line) && line_matches_network_error(line))
 }
 
 pub(crate) fn check_command_output(
@@ -736,12 +769,10 @@ pub(crate) fn check_command_output(
     // Only Nix's own `error:` lines: a builder's are quoted after `>` or follow
     // its name. This wins over a network diagnostic.
     if !output.status.success()
-        && let Some(line) = stderr.lines().map(str::trim).find(|line| {
-            line.starts_with("error:")
-                && MACHINE_ERROR_PATTERNS
-                    .iter()
-                    .any(|pattern| contains_ascii_ci(line, pattern))
-        })
+        && let Some(line) = stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("error:") && matches_any(line, MACHINE_ERROR_PATTERNS))
     {
         return Err(NixFailure {
             kind: NixFailureKind::Infrastructure,
@@ -768,12 +799,10 @@ pub(crate) fn check_command_output(
     }
     let with_prompt_hint = |mut summary: String| {
         let wanted_prompt = !output.status.success()
-            && stderr.lines().map(str::trim).any(|line| {
-                !line.starts_with('>')
-                    && PROMPT_PATTERNS
-                        .iter()
-                        .any(|pattern| contains_ascii_ci(line, pattern))
-            });
+            && stderr
+                .lines()
+                .map(str::trim)
+                .any(|line| !is_builder_line(line) && matches_any(line, PROMPT_PATTERNS));
         if wanted_prompt {
             let _ = write!(summary, " ({PROMPT_HINT})");
         }
@@ -783,8 +812,9 @@ pub(crate) fn check_command_output(
         !output.status.success() || network_mode == NetworkCheckMode::AlsoWarnOnSuccess;
     // Classify and summarize without them; the failure keeps the full text.
     let diagnostics = without_retried_messages(&stderr);
-    let network_error =
-        check_network && has_nix_network_diagnostic(&diagnostics, &stdout, output.status.success());
+    let network_error = check_network
+        && (has_nix_network_diagnostic(&diagnostics, &stdout, output.status.success())
+            || !output.status.success() && is_git_remote_unreadable(&diagnostics));
     if network_error {
         let summary = first_meaningful_line(&diagnostics)
             .or_else(|| first_meaningful_line(&stdout))
@@ -1061,6 +1091,43 @@ mod tests {
                 Err(NixFailureKind::NetworkInconclusive),
                 "{stderr}"
             );
+        }
+    }
+
+    #[test]
+    fn a_git_remote_that_cannot_be_read_says_nothing_about_the_package() {
+        for stderr in [
+            nix_output!("git-publickey"),
+            nix_output!("git-unknown-host"),
+            nix_output!("git-private-https"),
+        ] {
+            let failure = check(1, stderr).expect_err("git failure");
+            assert_eq!(
+                failure.kind,
+                NixFailureKind::NetworkInconclusive,
+                "{stderr}"
+            );
+            assert!(
+                failure.summary.contains("Failed to fetch git repository"),
+                "{}",
+                failure.summary
+            );
+        }
+        // The remote answered: it does not have the branch.
+        assert_eq!(
+            classify(1, nix_output!("git-missing-ref")),
+            Err(NixFailureKind::EvalOrBuildFailure)
+        );
+        // What the git of a builder says is about the package.
+        for prefix in ["       > ", "source> "] {
+            let quoted: String = nix_output!("git-publickey")
+                .lines()
+                .map(|line| format!("{prefix}{line}\n"))
+                .collect();
+            let stderr = [nix_output!("builder-failure"), &quoted].concat();
+            let failure = check(1, &stderr).expect_err("builder failure");
+            assert_eq!(failure.kind, NixFailureKind::EvalOrBuildFailure, "{stderr}");
+            assert!(!failure.summary.contains(PROMPT_HINT));
         }
     }
 

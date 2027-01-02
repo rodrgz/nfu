@@ -129,9 +129,16 @@ fn violations(module: &[&str], source: &str) -> Vec<String> {
                 }
             }
             "crate" | "super" | "self"
-                if text(index + 1) == "::" && (index == 0 || text(index - 1) != "::") =>
+                if matches!(text(index + 1), "::" | "as")
+                    && (index == 0 || text(index - 1) != "::") =>
             {
+                // `pub(in super)` names a module without bringing it into scope.
+                let visibility = index > 0 && text(index - 1) == "in";
+                let named = paths.len();
                 index = read_path(&tokens, index, current.clone(), &mut paths);
+                if visibility {
+                    paths.truncate(named);
+                }
                 continue;
             }
             _ => (),
@@ -141,9 +148,10 @@ fn violations(module: &[&str], source: &str) -> Vec<String> {
     paths
         .into_iter()
         .filter(|(_, path)| {
-            // A glob of the crate root brings the adapters into scope.
+            // The crate root under another name, or its glob, brings the
+            // adapters into scope.
             path.first()
-                .is_some_and(|first| first == "*" || ADAPTERS.contains(&first.as_str()))
+                .is_none_or(|first| first == "*" || ADAPTERS.contains(&first.as_str()))
         })
         .map(|(line, path)| format!("line {line}: crate::{}", path.join("::")))
         .collect()
@@ -188,7 +196,7 @@ fn core_modules_do_not_depend_on_adapters() {
 
 #[test]
 fn the_dependency_check_finds_every_form_of_reference() {
-    let cases: [(&[&str], &str, &[&str]); 11] = [
+    let cases: [(&[&str], &str, &[&str]); 15] = [
         (&["policy"], "use crate::git::GitError;", &["git::GitError"]),
         (&["policy"], "use crate::{git, shared};", &["git"]),
         (
@@ -228,6 +236,14 @@ fn the_dependency_check_finds_every_form_of_reference() {
             &["git", "nix"],
         ),
         (&["policy"], "use crate::*;", &["*"]),
+        (&["policy"], "use crate as root;", &[""]),
+        (&["policy"], "use super as root;", &[""]),
+        (&["policy"], "use super::{self as root, shared};", &[""]),
+        (
+            &["transaction", "update"],
+            "use super::super as root;",
+            &[""],
+        ),
     ];
     for (module, source, expected) in cases {
         let found: Vec<String> = violations(module, source)
@@ -252,7 +268,11 @@ fn the_dependency_check_ignores_what_is_not_a_reference() {
             git.len();
             quote
         }
+        pub(in super::super) struct Shared;
+        pub(crate) struct Own;
         mod tests {
+            use super as outer;
+            use super::{self as again, git::Local as Other};
             use super::git::Local;
             use super::*;
         }

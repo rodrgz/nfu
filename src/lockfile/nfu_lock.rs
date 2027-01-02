@@ -5,7 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-use super::flake_lock::{ALLOWED_LOCKED_FIELDS, LockedSource};
+use super::flake_lock::{ALLOWED_LOCKED_FIELDS, ALLOWED_LOCKED_OPTIONS, LockedSource};
 use super::{LockfileError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,7 +126,8 @@ fn strict_locked<'de, D: Deserializer<'de>>(
 
     let raw = Value::deserialize(deserializer)?;
     let mut fields = raw.as_object().into_iter().flat_map(|fields| fields.keys());
-    if let Some(key) = fields.find(|key| !ALLOWED_LOCKED_FIELDS.contains(&key.as_str())) {
+    let allowed = [ALLOWED_LOCKED_FIELDS, ALLOWED_LOCKED_OPTIONS].concat();
+    if let Some(key) = fields.find(|key| !allowed.contains(&key.as_str())) {
         return Err(D::Error::custom(format!("unknown field `locked.{key}`")));
     }
     LockedSource::from_json(&raw).map_err(D::Error::custom)
@@ -533,6 +534,15 @@ mod tests {
         let raw = r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"source":"input","input":"","detail":"","reason":"cache-miss"}}}}}"#;
         let err = NfuLock::from_str(raw).expect_err("empty input must fail");
         assert!(err.to_string().contains("non-empty 'input'"), "{err}");
+    }
+
+    #[test]
+    fn git_options_survive_a_round_trip() {
+        let raw = include_str!("../../tests/fixtures/lock-v1/valid/git-options.json");
+        let lock: NfuLock = raw.parse().expect("valid lock");
+        let written = lock.to_pretty_string().expect("serialize");
+        let values = [raw, &written].map(|lock| serde_json::from_str::<Value>(lock).unwrap());
+        assert_eq!(values[0], values[1]);
     }
 
     #[test]

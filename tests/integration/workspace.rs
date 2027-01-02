@@ -169,53 +169,132 @@ fn a_second_signal_kills_the_running_command_and_the_next_run_cleans_up() {
     );
 }
 
+/// Kills an update while it uses its worktree, and returns that worktree.
+fn abandon_worktree(h: &TestHarness) -> PathBuf {
+    h.set_state("pause-update", "1");
+    let mut child = h
+        .nfu_command(&["update"])
+        .env("TMPDIR", &h.root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let worktree = blocked_worktree(h, &mut child);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Let the fake nix end too.
+    h.set_state("resume-update", "1");
+    h.clear_state("pause-update");
+    thread::sleep(Duration::from_millis(100));
+    h.clear_state("resume-update");
+    h.clear_state("active-worktree");
+    assert!(worktree.is_dir(), "{}", worktree.display());
+    worktree
+}
+
 #[test]
-fn only_abandoned_nfu_worktrees_are_removed() {
+fn only_worktrees_that_nfu_added_are_removed() {
     let h = TestHarness::new("abandoned");
+    let plain = abandon_worktree(&h);
+    // All four are there at once, as if several runs had been killed.
+    let records = h.repo_dir.join(".git/nfu/worktrees");
+    let record =
+        |worktree: &std::path::Path| records.join(worktree.parent().unwrap().file_name().unwrap());
     let add = |name: &str| {
         let path = h.root.join(name);
         h.git(&["worktree", "add", "--detach", path.to_str().unwrap()]);
         path
     };
-    let deleted = add("nfu-worktree-deleted/wt");
-    let locked = add("nfu-worktree-locked/wt");
-    h.git(&["worktree", "lock", locked.to_str().unwrap()]);
+    let recorded = |name: &str| {
+        let path = add(name);
+        fs::write(record(&path), path.to_str().unwrap()).unwrap();
+        path
+    };
+    let deleted = recorded("nfu-worktree-deleted/wt");
     fs::remove_dir_all(deleted.parent().unwrap()).unwrap();
-    let kept = [
-        add("mine"),
+    let locked = recorded("nfu-worktree-locked/wt");
+    h.git(&["worktree", "lock", locked.to_str().unwrap()]);
+    let shared = recorded("nfu-worktree-shared/wt");
+    let beside = shared.parent().unwrap().join("notes");
+    fs::write(&beside, "mine").unwrap();
+    // On a branch by now, so someone uses it.
+    let branch = recorded("nfu-worktree-branch/wt");
+    h.git(&["-C", branch.to_str().unwrap(), "switch", "-c", "feature"]);
+    // Cut short by a crash.
+    fs::write(records.join("nfu-worktree-cut"), "/nfu-work").unwrap();
+
+    // A name like those of nfu does not make a worktree its own.
+    let mine = [
+        add("nfu-worktree-mine/wt"),
         add("nfu-worktree-other/checkout"),
         add("elsewhere/wt"),
     ];
+    for path in mine.iter().chain([&branch]) {
+        fs::write(path.join("notes"), "uncommitted").unwrap();
+    }
     let missing = add("unplugged");
     fs::remove_dir_all(&missing).unwrap();
-    // The name alone does not make a worktree nfu's: it only adds detached ones.
-    let branch = h.root.join("nfu-worktree-parser/wt");
-    h.git(&["worktree", "add", "-b", "feature", branch.to_str().unwrap()]);
-    fs::write(branch.join("notes"), "uncommitted").unwrap();
-    // nfu puts nothing but the worktree in its temporary directory.
-    let shared = add("nfu-worktree-shared/wt");
-    let beside = shared.parent().unwrap().join("notes");
-    fs::write(&beside, "mine").unwrap();
 
     success(h.run_nfu(&["update"]));
 
-    assert_eq!(
-        fs::read_to_string(branch.join("notes")).unwrap(),
-        "uncommitted"
-    );
-    assert!(!shared.exists());
-    assert_eq!(fs::read_to_string(beside).unwrap(), "mine");
-
     let list = h.git(&["worktree", "list", "--porcelain"]);
-    assert!(!list.contains("nfu-worktree-deleted"), "{list}");
-    assert!(!list.contains("nfu-worktree-locked"), "{list}");
-    assert!(!locked.parent().unwrap().exists());
-    for path in kept {
-        assert!(path.is_dir(), "{}", path.display());
+    for path in [&plain, &deleted, &locked, &shared] {
+        assert!(!path.exists(), "{}", path.display());
+        assert!(!list.contains(path.to_str().unwrap()), "{list}");
+    }
+    for path in [&plain, &locked] {
+        assert!(!path.parent().unwrap().exists(), "{}", path.display());
+    }
+    assert_eq!(fs::read_to_string(beside).unwrap(), "mine");
+    for path in mine.iter().chain([&branch]) {
+        assert_eq!(
+            fs::read_to_string(path.join("notes")).unwrap(),
+            "uncommitted"
+        );
         assert!(list.contains(path.to_str().unwrap()), "{list}");
     }
     // No global prune: the user's own missing worktree stays registered.
     assert!(list.contains("unplugged"), "{list}");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 0);
+}
+
+#[test]
+fn the_repository_path_can_have_any_byte() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let names: &[&[u8]] = if cfg!(target_os = "linux") {
+        &[b"ends in a space ", b"ends in a newline\n", b"caf\xe9"]
+    } else {
+        &[b"ends in a space "]
+    };
+    for name in names {
+        let h = TestHarness::new("path-bytes");
+        h.set_next_flake_lock("rev-B", "sha256-hash-B=", "other-B");
+        let checkout = h.root.join(OsStr::from_bytes(name));
+        let before = h.read_flake_lock();
+        success(
+            Command::new("git")
+                .args(["clone", "--quiet"])
+                .args([&h.repo_dir, &checkout])
+                .output()
+                .unwrap(),
+        );
+        for command in ["update", "build", "status", "rollback"] {
+            success(
+                h.nfu_command(&[command])
+                    .current_dir(&checkout)
+                    .env("FLAKE", &h.repo_dir)
+                    .output()
+                    .unwrap(),
+            );
+            let updated = fs::read_to_string(checkout.join("flake.lock")).unwrap();
+            assert_eq!(updated.contains("rev-B"), command != "rollback");
+        }
+        // FLAKE names another repository, which stays as it was.
+        assert_eq!(h.read_flake_lock(), before);
+        assert!(!h.repo_dir.join(".git/nfu").exists());
+    }
 }
 
 #[test]
