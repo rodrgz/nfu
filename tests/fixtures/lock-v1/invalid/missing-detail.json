@@ -3,7 +3,6 @@
     "host": {
       "overrides": {
         "hello": {
-          "candidateNixpkgsRev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "input": "nixpkgs-stable",
           "reason": "cache-miss",
           "source": "input"

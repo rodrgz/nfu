@@ -193,11 +193,7 @@ fn attrs(at: &str, value: Value, known: &[&str]) -> Result<Map<String, Value>> {
         return Err(invalid(format!("{at} must be an attribute set")));
     };
     if let Some(key) = fields.keys().find(|key| !known.contains(&key.as_str())) {
-        let hint = if key == "type" {
-            "the kind of a target comes from its attr, so remove type".to_string()
-        } else {
-            format!("{at} takes {}", known.join(", "))
-        };
+        let hint = format!("{at} takes {}", known.join(", "));
         return Err(invalid(format!("unknown key {at}.{}: {hint}", quoted(key))));
     }
     Ok(fields)

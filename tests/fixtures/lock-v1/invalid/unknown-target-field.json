@@ -2,7 +2,8 @@
   "targets": {
     "inactive": {
       "extra": "nope",
-      "overrides": {}
+      "overrides": {},
+      "primary": "nixpkgs"
     }
   },
   "version": 1

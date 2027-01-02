@@ -19,7 +19,6 @@ use super::{NetworkCheckMode, check_command_output, format_command, run_process}
 const BUCKET: &str = "https://nix-releases.s3.eu-west-1.amazonaws.com";
 const MAX_PAGES: usize = 16;
 const LIMIT: usize = 10;
-const CACHE_VERSION: u32 = 1;
 const CACHE_FILE: &str = "release-cache.json";
 
 fn inconclusive(reason: impl std::fmt::Display) -> EvalDiag {
@@ -337,10 +336,7 @@ fn pin(worktree: &Path, primary: &LockedSource, rev: &str) -> Result<LockedSourc
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReleaseCacheFile {
-    version: u32,
-    #[serde(default)]
     channels: BTreeMap<String, CachedChannel>,
-    #[serde(default)]
     pinned: BTreeMap<String, LockedSource>,
 }
 
@@ -349,7 +345,6 @@ struct ReleaseCacheFile {
 struct CachedChannel {
     prefix: String,
     entries: Vec<String>,
-    #[serde(default)]
     revisions: BTreeMap<String, String>,
 }
 
@@ -388,9 +383,6 @@ impl Releases {
         let Ok(file) = serde_json::from_str::<ReleaseCacheFile>(&raw) else {
             return;
         };
-        if file.version != CACHE_VERSION {
-            return;
-        }
 
         for (name, cached) in file.channels {
             if channel_prefix(&name).as_deref() != Some(cached.prefix.as_str()) {
@@ -453,7 +445,6 @@ impl Releases {
             );
         }
         let payload = ReleaseCacheFile {
-            version: CACHE_VERSION,
             channels,
             pinned: self.pinned.clone(),
         };

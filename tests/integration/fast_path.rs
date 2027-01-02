@@ -136,13 +136,13 @@ fn update_fast_path_reports_what_the_full_path_reports() {
 }
 
 #[test]
-fn update_discards_cache_from_older_discovery_rules() {
-    let h = TestHarness::new("fast-path-old-discovery-rules");
+fn update_discards_checks_of_another_build_of_nfu() {
+    let h = TestHarness::new("fast-path-other-build");
     json_success(h.run_nfu(&["update", "--json"]));
     let path = h.repo_dir.join(".git/nfu/last-update.json");
     let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(stored["host"]["version"], 3);
-    stored["host"]["version"] = 2.into();
+    let build = stored["host"]["fingerprint"]["nfuBuild"].clone();
+    stored["host"]["fingerprint"]["nfuBuild"] = "another".into();
     fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     h.clear_state("nix-calls");
     json_success(h.run_nfu(&["update", "--json"]));
@@ -154,7 +154,7 @@ fn update_discards_cache_from_older_discovery_rules() {
         "{calls:?}"
     );
     let replaced: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(replaced["host"]["version"], 3);
+    assert_eq!(replaced["host"]["fingerprint"]["nfuBuild"], build);
 }
 
 #[test]

@@ -1122,6 +1122,7 @@ pub(super) fn stable_override_bytes(attr: &str) -> String {
                 "source": "input",
                 "input": "nixpkgs-stable",
                 "reason": "cache-miss",
+                "detail": "",
             },
         }}},
     }))

@@ -50,7 +50,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
                 // nfu.lock is restored too when the overrides of a target, now
                 // or at the baseline, depend on the input. A lock that can't be
                 // read might, so it counts: a current one can then be recovered,
-                // and an old one stops the rollback below.
+                // and one at the baseline stops the rollback below.
                 let current_depends = self
                     .load_nfu_lock(&repo.root().join(NFU_LOCK_FILE))
                     .ok()

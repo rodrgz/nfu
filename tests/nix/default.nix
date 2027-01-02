@@ -95,6 +95,7 @@ let
     targets.host.overrides.qutebrowser = {
       source = "input";
       input = "nixpkgs-stable";
+      detail = "";
       reason = "cache-miss";
     };
   };
@@ -118,6 +119,7 @@ let
         rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         narHash = "sha256-test-hash-aaaa=";
       };
+      detail = "";
       reason = "eval-failure";
     };
   };
@@ -145,6 +147,7 @@ let
         url = "https://example.org/nixpkgs.tar.gz";
         narHash = "sha256-tarball-test=";
       };
+      detail = "";
       reason = "cache-miss";
     };
   };
@@ -170,6 +173,7 @@ let
       targets.host.primary = "nixpkgs";
       targets.host.overrides.qutebrowser = lkgLock.targets.host.overrides.qutebrowser // {
         source = "release";
+        detail = "";
         reason = "cache-miss";
       };
     };
@@ -202,6 +206,7 @@ let
     targets.host.overrides.qutebrowser = {
       source = "input";
       input = "nixpkgs-stable";
+      detail = "";
       reason = "cache-miss";
     };
   };
@@ -861,6 +866,7 @@ in
             targets.host.primary = "nixpkgs";
             targets.host.overrides.foo = {
               source = "last-known-good";
+              detail = "";
               reason = "cache-miss";
               locked = {
                 type = "github";
@@ -903,6 +909,7 @@ in
             targets.host.primary = "nixpkgs";
             targets.host.overrides.foo = {
               source = "invalid-source";
+              detail = "";
               reason = "cache-miss";
             };
           }
@@ -950,6 +957,7 @@ in
             targets.host.primary = "nixpkgs";
             targets.host.overrides.hello = {
               source = "input";
+              detail = "";
               reason = "cache-miss";
               input = "nixpkgs-stable";
               extra = 1;
@@ -966,6 +974,7 @@ in
             targets.host.primary = "nixpkgs";
             targets.host.overrides.hello = {
               source = "release";
+              detail = "";
               reason = "cache-miss";
               locked = {
                 type = "github";
@@ -1183,35 +1192,6 @@ in
             self.darwinModules.default
           ];
       message = "without applyOverlay, _internal.spec must not name a target";
-    }
-    {
-      condition =
-        (builtins.tryEval (
-          builtins.deepSeq
-            (evalSystemModuleWith self.nixosModules.default { }).config.programs.nfu._internal.spec
-            true
-        )).success
-        &&
-          lib.all
-            (
-              cfg:
-              !(builtins.tryEval (
-                builtins.deepSeq
-                  (evalSystemModuleWith self.nixosModules.default {
-                    programs.nfu.fallback = cfg;
-                  }).config.programs.nfu._internal.spec
-                  true
-              )).success
-            )
-            [
-              { preferBinaryCache = false; }
-              { preferSecondaryOverLastKnownGood = true; }
-              { allowSecondary = false; }
-              { allowLastKnownGood = false; }
-              { remoteCacheCheck = true; }
-              { remoteCaches = [ "https://cache.nixos.org" ]; }
-            ];
-      message = "removed legacy fallback module options must fail module evaluation";
     }
     {
       condition =

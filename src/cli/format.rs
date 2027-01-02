@@ -362,7 +362,7 @@ mod tests {
                     kind: TransitionKind::Kept,
                     from: "nixpkgs-stable".to_string(),
                     to: "nixpkgs-stable".to_string(),
-                    reason: "legacy; diagnostic".to_string(),
+                    reason: "first; second".to_string(),
                 },
             ],
             active_overrides: BTreeMap::from([
@@ -419,7 +419,7 @@ mod tests {
         assert!(
             verbose.contains("    detail: nixpkgs failed to build; previous release also failed\n")
         );
-        assert!(verbose.contains("    detail: legacy; diagnostic\n"));
+        assert!(verbose.contains("    detail: first; second\n"));
         assert!(!verbose.contains("    detail: override removed"));
         assert!(!verbose.contains("    detail: Eval failure"));
 

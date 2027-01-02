@@ -1,22 +1,25 @@
 {
-  "version": 1,
   "targets": {
     "host": {
       "overrides": {
         "hello": {
-          "source": "last-known-good",
-          "reason": "cache-miss",
+          "detail": "nixpkgs requires local build",
           "locked": {
-            "type": "github",
+            "dir": [
+              []
+            ],
+            "narHash": "sha256-test=",
             "owner": "NixOS",
             "repo": "nixpkgs",
             "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "narHash": "sha256-test=",
-            "dir": [[]]
-          }
+            "type": "github"
+          },
+          "reason": "cache-miss",
+          "source": "last-known-good"
         }
       },
       "primary": "nixpkgs"
     }
-  }
+  },
+  "version": 1
 }

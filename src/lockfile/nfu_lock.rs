@@ -59,7 +59,6 @@ pub(crate) struct OverrideEntry {
     pub(crate) source: OverrideSource,
     pub(crate) reason: OverrideReason,
     /// What nfu found, in its own words. Never what Nix printed.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) detail: String,
 }
 
@@ -76,21 +75,18 @@ enum RawOverride {
     Input {
         input: String,
         reason: OverrideReason,
-        #[serde(default)]
         detail: String,
     },
     Release {
         #[serde(deserialize_with = "strict_locked")]
         locked: LockedSource,
         reason: OverrideReason,
-        #[serde(default)]
         detail: String,
     },
     LastKnownGood {
         #[serde(deserialize_with = "strict_locked")]
         locked: LockedSource,
         reason: OverrideReason,
-        #[serde(default)]
         detail: String,
     },
 }
@@ -146,32 +142,19 @@ impl OverrideEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, expecting = "an object")]
 pub(crate) struct TargetLock {
-    #[serde(default)]
     overrides: BTreeMap<String, OverrideEntry>,
     /// The primary input of the target's policy when the overrides were chosen.
-    /// Required with overrides, so that `rollback` needs no configuration.
-    #[serde(
-        default,
-        deserialize_with = "present_string",
-        skip_serializing_if = "Option::is_none"
-    )]
-    primary: Option<String>,
+    /// With it, `rollback` needs no configuration.
+    primary: String,
 }
 
 impl TargetLock {
     pub(crate) fn new(primary: &str, overrides: BTreeMap<String, OverrideEntry>) -> Self {
         Self {
             overrides,
-            primary: Some(primary.to_owned()),
+            primary: primary.to_owned(),
         }
     }
-}
-
-/// An optional field that may be left out but not be `null`.
-fn present_string<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -185,7 +168,6 @@ pub(crate) struct NfuLock {
 #[serde(deny_unknown_fields, expecting = "an object")]
 struct RawNfuLock {
     version: u32,
-    #[serde(default)]
     targets: BTreeMap<String, TargetLock>,
 }
 
@@ -239,7 +221,11 @@ impl NfuLock {
             )));
         }
         for (target, lock) in &targets {
-            validate_primary(target, lock)?;
+            if lock.primary.is_empty() {
+                return Err(LockfileError::Invalid(format!(
+                    "nfu.lock: 'targets.{target}.primary' must be a non-empty string"
+                )));
+            }
             validate_override_entries(&format!("targets.{target}.overrides"), &lock.overrides)?;
         }
         Ok(Self { version, targets })
@@ -283,7 +269,7 @@ impl NfuLock {
     /// with it. Release and last-known-good pins are relative to the primary.
     pub(crate) fn references_input(&self, input_name: &str) -> bool {
         self.targets.values().any(|target| {
-            target.primary.as_deref() == Some(input_name)
+            target.primary == input_name
                 || target.overrides.values().any(|entry| {
                     matches!(&entry.source, OverrideSource::Input { input } if input == input_name)
                 })
@@ -302,7 +288,7 @@ impl NfuLock {
     }
 
     pub(crate) fn primary_for_target(&self, target: &str) -> Option<&str> {
-        self.targets.get(target)?.primary.as_deref()
+        self.targets.get(target).map(|lock| lock.primary.as_str())
     }
 
     /// A target without overrides is left out, with its primary.
@@ -345,18 +331,6 @@ impl NfuLock {
             new.get(package)
                 .is_some_and(|new_entry| old_entry.semantic_eq(new_entry))
         })
-    }
-}
-
-fn validate_primary(target: &str, lock: &TargetLock) -> Result<()> {
-    match lock.primary.as_deref() {
-        Some("") => Err(LockfileError::Invalid(format!(
-            "nfu.lock: 'targets.{target}.primary' must be a non-empty string"
-        ))),
-        None if !lock.overrides.is_empty() => Err(LockfileError::Invalid(format!(
-            "nfu.lock: 'targets.{target}' has overrides but no 'primary' input"
-        ))),
-        _ => Ok(()),
     }
 }
 
@@ -438,6 +412,7 @@ mod tests {
             "version": 1,
             "targets": {"host":{"primary": "nixpkgs", "overrides":{"browser":{
                 "source": "release",
+                "detail": "",
                 "reason": "cache-miss",
                 "locked":{
                     "type":"github", "owner":"NixOS", "repo":"nixpkgs",
@@ -506,10 +481,11 @@ mod tests {
     }
 
     #[test]
-    fn overrides_need_a_non_empty_primary() {
-        let entry = r#"{"source":"input","input":"nixpkgs-stable","reason":"cache-miss"}"#;
+    fn a_target_needs_a_non_empty_primary() {
+        let entry =
+            r#"{"source":"input","input":"nixpkgs-stable","detail":"","reason":"cache-miss"}"#;
         let cases = [
-            (String::new(), "has overrides but no 'primary' input"),
+            (String::new(), "targets.host: missing field `primary`"),
             (r#","primary":"""#.to_owned(), "must be a non-empty string"),
             (
                 r#","primary":null"#.to_owned(),
@@ -531,7 +507,7 @@ mod tests {
 
     #[test]
     fn an_input_is_referenced_as_primary_or_as_an_override_source() {
-        let raw = r#"{"version":1,"targets":{"host":{"primary":"unstable","overrides":{"hello":{"source":"last-known-good","reason":"cache-miss","locked":{"type":"path","path":"/a","narHash":"sha256-a"}}}},"server":{"primary":"nixpkgs","overrides":{"hello":{"source":"input","input":"stable","reason":"cache-miss"}}},"idle":{"primary":"recorded"}}}"#;
+        let raw = r#"{"version":1,"targets":{"host":{"primary":"unstable","overrides":{"hello":{"source":"last-known-good","detail":"","reason":"cache-miss","locked":{"type":"path","path":"/a","narHash":"sha256-a"}}}},"server":{"primary":"nixpkgs","overrides":{"hello":{"source":"input","input":"stable","detail":"","reason":"cache-miss"}}},"idle":{"overrides":{},"primary":"recorded"}}}"#;
         let lock: NfuLock = raw.parse().expect("valid lock");
         for input in ["unstable", "nixpkgs", "stable", "recorded"] {
             assert!(lock.references_input(input), "{input}");
@@ -554,7 +530,7 @@ mod tests {
 
     #[test]
     fn empty_input_override_is_rejected() {
-        let raw = r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"source":"input","input":"","reason":"cache-miss"}}}}}"#;
+        let raw = r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"source":"input","input":"","detail":"","reason":"cache-miss"}}}}}"#;
         let err = NfuLock::from_str(raw).expect_err("empty input must fail");
         assert!(err.to_string().contains("non-empty 'input'"), "{err}");
     }
@@ -619,47 +595,39 @@ mod tests {
                 "extra: unknown field `extra`",
             ),
             (
-                r#"{"version":1,"overrides":{}}"#,
-                "overrides: unknown field `overrides`",
-            ),
-            (
-                r#"{"version":1,"targets":{"host":{"overrides":{}},"inactive":{"overrides":{},"extra":"nope"}}}"#,
+                r#"{"version":1,"targets":{"host":{"overrides":{},"primary":"nixpkgs"},"inactive":{"overrides":{},"primary":"nixpkgs","extra":"nope"}}}"#,
                 "targets.inactive.extra: unknown field `extra`",
             ),
             (
-                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"reason":"cache-miss","source":"input","input":"s","extra":1}}}}}"#,
+                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"detail":"","reason":"cache-miss","source":"input","input":"s","extra":1}}}}}"#,
                 "targets.host.overrides.hello: unknown field `extra`",
             ),
             (
-                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"reason":"cache-miss","source":"input","input":"s","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"}}}}}}"#,
+                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"detail":"","reason":"cache-miss","source":"input","input":"s","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"}}}}}}"#,
                 "targets.host.overrides.hello: unknown field `locked`",
             ),
             (
-                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"reason":"cache-miss","source":"input","input":"s","candidateNixpkgsRev":"abc"}}}}}"#,
-                "targets.host.overrides.hello: unknown field `candidateNixpkgsRev`",
-            ),
-            (
-                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"input":"s"}}}}}"#,
+                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"detail":"","reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"input":"s"}}}}}"#,
                 "targets.host.overrides.hello: unknown field `input`",
             ),
             (
-                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"approvedCommit":"deadbeef"}}}}}"#,
-                "targets.host.overrides.hello: unknown field `approvedCommit`",
+                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"detail":"","reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"extra":"deadbeef"}}}}}"#,
+                "targets.host.overrides.hello: unknown field `extra`",
             ),
             (
-                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"reason":"cache-miss","source":"last-known-good","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"approvedCommit":"deadbeef"}}}}}"#,
-                "targets.host.overrides.hello: unknown field `approvedCommit`",
+                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"detail":"","reason":"cache-miss","source":"last-known-good","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"extra":"deadbeef"}}}}}"#,
+                "targets.host.overrides.hello: unknown field `extra`",
             ),
             (
-                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"reason":"cache-miss","source":"last-known-good","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"input":"s"}}}}}"#,
+                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"detail":"","reason":"cache-miss","source":"last-known-good","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a"},"input":"s"}}}}}"#,
                 "targets.host.overrides.hello: unknown field `input`",
             ),
             (
-                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a","lastModified":1700000000}}}}}}"#,
+                r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"detail":"","reason":"cache-miss","source":"release","locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abc","narHash":"sha256-a","lastModified":1700000000}}}}}}"#,
                 "targets.host.overrides.hello: unknown field `locked.lastModified`",
             ),
             (
-                r#"{"version":1,"targets":{"host":{"overrides":{}},"inactive":{"primary":"nixpkgs","overrides":{"hello":{"reason":"cache-miss","source":"last-known-good","locked":{"type":"path","path":"/tmp/nixpkgs","narHash":"sha256-a","extra":null}}}}}}"#,
+                r#"{"version":1,"targets":{"host":{"overrides":{},"primary":"nixpkgs"},"inactive":{"primary":"nixpkgs","overrides":{"hello":{"detail":"","reason":"cache-miss","source":"last-known-good","locked":{"type":"path","path":"/tmp/nixpkgs","narHash":"sha256-a","extra":null}}}}}}"#,
                 "targets.inactive.overrides.hello: unknown field `locked.extra`",
             ),
         ];
@@ -675,20 +643,20 @@ mod tests {
 
     #[test]
     fn direct_override_entry_deserialization_rejects_unknown_fields() {
-        let valid = r#"{"source":"input","input":"nixpkgs-stable","reason":"cache-miss"}"#;
+        let valid =
+            r#"{"source":"input","input":"nixpkgs-stable","detail":"","reason":"cache-miss"}"#;
         let parsed: OverrideEntry = serde_json::from_str(valid).expect("valid override entry");
         assert!(matches!(
             parsed.source,
             OverrideSource::Input { ref input } if input == "nixpkgs-stable"
         ));
 
-        let invalid =
-            r#"{"source":"input","input":"nixpkgs-stable","reason":"cache-miss","extra":123}"#;
+        let invalid = r#"{"source":"input","input":"nixpkgs-stable","detail":"","reason":"cache-miss","extra":123}"#;
         let err = serde_json::from_str::<OverrideEntry>(invalid)
             .expect_err("direct OverrideEntry must reject unknown fields");
         assert!(err.to_string().contains("unknown field"), "{err}");
 
-        let invalid_locked = r#"{"source":"release","reason":"cache-miss","locked":{"type":"path","path":"/a","rev":"1","narHash":"sha256-a","lastModified":1}}"#;
+        let invalid_locked = r#"{"source":"release","detail":"","reason":"cache-miss","locked":{"type":"path","path":"/a","rev":"1","narHash":"sha256-a","lastModified":1}}"#;
         let err = serde_json::from_str::<OverrideEntry>(invalid_locked)
             .expect_err("direct OverrideEntry must reject unknown locked fields");
         assert!(err.to_string().contains("unknown field"), "{err}");

@@ -3,6 +3,7 @@
     "host": {
       "overrides": {
         "hello": {
+          "detail": "",
           "input": "nixpkgs-stable",
           "source": "input"
         }

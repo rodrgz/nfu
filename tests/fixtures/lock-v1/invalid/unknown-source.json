@@ -3,6 +3,7 @@
     "host": {
       "overrides": {
         "hello": {
+          "detail": "",
           "reason": "cache-miss",
           "source": "bogus"
         }

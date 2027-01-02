@@ -3,6 +3,7 @@
     "host": {
       "overrides": {
         "hello": {
+          "detail": "nixpkgs requires local build",
           "input": "nixpkgs-stable",
           "reason": "cache-miss",
           "source": "input"

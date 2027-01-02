@@ -515,7 +515,7 @@ fn update_locked_validates_secondary_base_drv_path_even_with_separate_check_attr
     let record: serde_json::Value = serde_json::from_str(history_raw.trim()).unwrap();
     assert_eq!(record["packages"]["editor"]["source"], "input");
     assert!(record["packages"]["editor"]["locked"].is_object());
-    assert!(record["packages"]["editor"].get("version").is_none());
+    assert!(record["packages"]["editor"]["version"] == "");
 }
 
 #[test]
@@ -870,7 +870,7 @@ fn update_prepares_stable_override_and_keeps_other_targets() {
     let existing = serde_json::json!({
         "version": 1,
         "targets": {"laptop": {"primary": "laptop-primary", "overrides": {"foo": {
-            "source": "input", "input": "nixpkgs-stable", "reason": "cache-miss"
+            "source": "input", "input": "nixpkgs-stable", "reason": "cache-miss", "detail": ""
         }}}},
     });
     fs::write(

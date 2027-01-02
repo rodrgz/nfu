@@ -137,7 +137,7 @@ fn preview_and_update_reject_flag_like_and_nonexistent_inputs() {
 }
 
 #[test]
-fn preview_and_update_agree_on_nfu_lock_changed_when_lock_absent_or_migrating() {
+fn preview_and_update_agree_on_nfu_lock_changed_when_lock_absent_or_empty() {
     // 1. Absent nfu.lock + fallback.enable = false + unchanged flake.lock -> plan and update agree (`nfuLockChanged = true`).
     let h = TestHarness::new("plan-update-absent-lock");
 
@@ -195,7 +195,6 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
     assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), before);
     let main_preview = fs::read(&preview_path).unwrap();
     let stored: serde_json::Value = serde_json::from_slice(&main_preview).unwrap();
-    assert_eq!(stored["version"], 4);
     assert_eq!(stored["report"]["phase"], "preview");
 
     let linked = h.root.join("linked");
@@ -216,7 +215,6 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
         &fs::read(h.repo_dir.join(".git/worktrees/linked/nfu/preview.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(linked_preview["version"], 4);
     assert_eq!(linked_preview["report"]["phase"], "preview");
     assert!(
         linked_preview["flakeLock"]
@@ -227,13 +225,13 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
 }
 
 #[test]
-fn update_discards_preview_from_older_discovery_rules() {
-    let h = TestHarness::new("preview-old-discovery-rules");
+fn update_discards_a_preview_of_another_build_of_nfu() {
+    let h = TestHarness::new("preview-other-build");
     let path = h.repo_dir.join(".git/nfu/preview.json");
     h.set_next_flake_lock("rev-preview", "sha256-preview=", "other-preview");
     json_success(h.run_nfu(&["update", "--dry-run", "--json"]));
     let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    stored["version"] = 1.into();
+    stored["fingerprint"]["nfuBuild"] = "another".into();
     fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     h.set_next_flake_lock("rev-new", "sha256-new=", "other-new");
     let result = json_success(h.run_nfu(&["update", "--json"]));

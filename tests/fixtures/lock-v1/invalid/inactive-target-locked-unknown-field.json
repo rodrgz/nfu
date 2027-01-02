@@ -1,11 +1,13 @@
 {
   "targets": {
     "host": {
-      "overrides": {}
+      "overrides": {},
+      "primary": "nixpkgs"
     },
     "inactive": {
       "overrides": {
         "hello": {
+          "detail": "",
           "locked": {
             "extra": null,
             "narHash": "sha256-test=",

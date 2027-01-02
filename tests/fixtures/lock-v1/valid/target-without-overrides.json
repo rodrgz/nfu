@@ -1,0 +1,9 @@
+{
+  "targets": {
+    "host": {
+      "overrides": {},
+      "primary": "nixpkgs"
+    }
+  },
+  "version": 1
+}

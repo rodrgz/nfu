@@ -3,6 +3,7 @@
     "host": {
       "overrides": {
         "qutebrowser": {
+          "detail": "nixpkgs requires local build",
           "locked": {
             "narHash": "sha256-test-hash-bbbb=",
             "owner": "NixOS",

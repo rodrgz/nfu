@@ -3,6 +3,7 @@
     "host": {
       "overrides": {
         "hello": {
+          "detail": "nixpkgs requires local build",
           "locked": {
             "narHash": "sha256-tarball=",
             "type": "tarball",

@@ -821,6 +821,7 @@ EOF
       "overrides": {
         "hello": {
           "input": "stable",
+          "detail": "",
           "reason": "cache-miss",
           "source": "input"
         }
@@ -831,6 +832,7 @@ EOF
       "overrides": {
         "hello": {
           "input": "stable",
+          "detail": "",
           "reason": "cache-miss",
           "source": "input"
         }
@@ -1922,7 +1924,7 @@ EOF
 # A lock in another format is refused; the command that the refusal prints is
 # run as it is.
 a_lock_from_another_version_is_replaced_by_the_printed_command() {
-  local dir="$TMP_ROOT/old-lock" log="$TMP_ROOT/old-lock.log"
+  local dir="$TMP_ROOT/other-lock" log="$TMP_ROOT/other-lock.log"
   init_git_repo "$dir"
   cat > "$dir/flake.nix" <<EOF
 {
@@ -1937,7 +1939,7 @@ a_lock_from_another_version_is_replaced_by_the_printed_command() {
       };
     in {
       nfu = import ./nfu.nix;
-      packages."$SYSTEM".default = pkgs.writeText "nfu-old-lock" "ok";
+      packages."$SYSTEM".default = pkgs.writeText "nfu-other-lock" "ok";
     };
 }
 EOF
@@ -1950,16 +1952,16 @@ EOF
   };
 }
 EOF
-  printf '{"overrides":{"hello":{"input":"nixpkgs","reason":"cache-miss","source":"input"}},"version":1}\n' > "$dir/nfu.lock"
+  printf '{"targets":{},"version":2}\n' > "$dir/nfu.lock"
   git -C "$dir" add flake.nix nfu.nix nfu.lock
   (cd "$dir" && nix --extra-experimental-features "nix-command flakes" flake lock) >/dev/null 2>&1
   git -C "$dir" add flake.lock
-  git -C "$dir" commit -q -m "chore: a lock in the old format"
+  git -C "$dir" commit -q -m "chore: a lock of another version"
 
   local rc=0
   (cd "$dir" && "$NFU_BIN" update) >"$log" 2>&1 || rc=$?
-  if [ "$rc" -ne 1 ] || ! grep -qF 'unknown field `overrides`' "$log" || ! grep -qF "nix flake update nfu" "$log"; then
-    echo "update should have refused the old lock, got exit $rc:" >&2
+  if [ "$rc" -ne 1 ] || ! grep -qF 'unsupported version 2' "$log" || ! grep -qF "nix flake update nfu" "$log"; then
+    echo "update should have refused the lock, got exit $rc:" >&2
     cat "$log" >&2
     return 1
   fi
@@ -1967,7 +1969,7 @@ EOF
 
   # The flake's own evaluation refuses it too, and names the same ways out.
   if (cd "$dir" && nix eval --raw ".#packages.$SYSTEM.default.name") >"$log.nix" 2>&1; then
-    echo "evaluation should have refused the old lock" >&2
+    echo "evaluation should have refused the lock" >&2
     return 1
   fi
   grep -qF "does not match this version of nfu" "$log.nix"
@@ -1985,8 +1987,8 @@ EOF
     return 1
   }
   grep -qF '"targets"' "$dir/nfu.lock"
-  if grep -qF '"overrides"' "$dir/nfu.lock"; then
-    echo "the old lock is still there" >&2
+  if grep -qF '"version":2' "$dir/nfu.lock"; then
+    echo "the refused lock is still there" >&2
     return 1
   fi
   (cd "$dir" && "$NFU_BIN" build) >"$log" 2>&1 || {
@@ -2693,7 +2695,7 @@ an_unreadable_output_keeps_the_locks() (
   git -C "$dir" add flake.lock
   git -C "$dir" commit -q -m "chore: readable output"
   (cd "$dir" && "$NFU_BIN" build) >"$log" 2>&1 || { cat "$log" >&2; return 1; }
-  printf '{"targets":{"default":{"overrides":{"hello":{"input":"nixpkgs","reason":"cache-miss","source":"input"}},"primary":"nixpkgs"}},"version":1}\n' >"$dir/nfu.lock"
+  printf '{"targets":{"default":{"overrides":{"hello":{"detail":"","input":"nixpkgs","reason":"cache-miss","source":"input"}},"primary":"nixpkgs"}},"version":1}\n' >"$dir/nfu.lock"
   cp "$dir/flake.lock" "$log.flake.lock"
   cp "$dir/nfu.lock" "$log.nfu.lock"
 

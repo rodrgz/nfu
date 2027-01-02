@@ -912,8 +912,9 @@ fn realize_locked_binary(
         })?;
     }
     // Realizing opaque store paths guarantees that missing substitutes
-    // cannot trigger a derivation build. Older Nix versions omit this data;
-    // the adapter disables builders and fallback for their installables.
+    // cannot trigger a derivation build. Without them, as for a derivation whose
+    // outputs are content-addressed, the adapter still disables builders and
+    // fallback for the installables.
     let binaries = plan.output_paths.as_deref().unwrap_or(installables);
     nix.realize_packages(
         context.cwd,

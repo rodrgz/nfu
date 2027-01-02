@@ -1,11 +1,13 @@
 {
   "targets": {
     "host": {
-      "overrides": {}
+      "overrides": {},
+      "primary": "nixpkgs"
     },
     "inactive": {
       "overrides": {
         "hello": {
+          "detail": "",
           "extra": null,
           "input": "nixpkgs-stable",
           "reason": "cache-miss",

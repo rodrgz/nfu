@@ -623,10 +623,10 @@ examples of [input](../tests/fixtures/lock-v1/valid/input-minimal.json),
 
 | Object | Keys |
 | --- | --- |
-| Root | `version` (always `1`) and optional `targets` |
-| `targets.NAME` | Optional `overrides`, keyed by package attribute, and `primary` |
-| `targets.NAME.primary` | The [primary input](#policy) of the target when its overrides were chosen. A non-empty string, required if the target has overrides. |
-| Every override | `source`, `reason` (`cache-miss` or `eval-failure`), and optional `detail` |
+| Root | `version` (always `1`) and `targets` |
+| `targets.NAME` | `overrides`, keyed by package attribute, and `primary` |
+| `targets.NAME.primary` | The [primary input](#policy) of the target when its overrides were chosen. A non-empty string. |
+| Every override | `source`, `reason` (`cache-miss` or `eval-failure`), and `detail`, a short explanation |
 | `source = "input"` | `input` names a flake input. |
 | `source = "release"` or `"last-known-good"` | `locked` identifies the pinned source. |
 | `locked` | `type`, `owner`, `repo`, `rev`, `narHash`, `url`, `host`, `dir`, `ref`, `path` |
@@ -641,6 +641,7 @@ overrides.
     "myhost": {
       "overrides": {
         "hello": {
+          "detail": "nixpkgs requires local build (hello-2.12.2)",
           "input": "nixpkgs-stable",
           "reason": "cache-miss",
           "source": "input"
@@ -656,8 +657,8 @@ overrides.
 Every `locked` source needs `type`, `narHash`, and the fetcher's required
 fields. Releases also need `rev`. `detail` excludes raw Nix output.
 
-The smallest valid lockfile is `{"version": 1}`. Unknown keys invalidate
-the entire file, including keys in inactive targets. See
+The smallest valid lockfile is `{"targets": {}, "version": 1}`. A missing or
+unknown key invalidates the entire file, also in inactive targets. See
 [invalid examples](../tests/fixtures/lock-v1/invalid).
 
 ### Local state

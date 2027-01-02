@@ -650,7 +650,7 @@ mod tests {
                 },
                 "packages": {
                     "hello": {
-                        "source": source, "input": "nixpkgs"
+                        "source": source, "version": "", "input": "nixpkgs"
                     }
                 }
             });
@@ -690,6 +690,7 @@ mod tests {
             "packages": {
                 "hello": {
                     "source": "primary",
+                    "version": "",
                     "input": "nixpkgs",
                     "locked": null
                 }

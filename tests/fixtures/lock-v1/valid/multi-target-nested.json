@@ -3,11 +3,13 @@
     "host": {
       "overrides": {
         "foo.bar": {
+          "detail": "nixpkgs requires local build",
           "input": "nixpkgs-stable",
           "reason": "cache-miss",
           "source": "input"
         },
         "foo.baz": {
+          "detail": "nixpkgs requires local build",
           "input": "nixpkgs-stable",
           "reason": "eval-failure",
           "source": "input"
@@ -18,6 +20,7 @@
     "server": {
       "overrides": {
         "foo": {
+          "detail": "nixpkgs requires local build",
           "input": "nixpkgs-stable",
           "reason": "cache-miss",
           "source": "input"

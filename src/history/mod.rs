@@ -42,10 +42,8 @@ pub(crate) enum PackageSource {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PackageHistoryEntry {
     pub(crate) source: PackageSource,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) version: String,
     pub(crate) input: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) locked: Option<LockedSource>,
 }
 
@@ -128,7 +126,6 @@ pub(crate) struct ApprovedBuildRecord {
     pub(crate) installable: String,
     pub(crate) identity: BuildIdentity,
     pub(crate) primary_input: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) primary_locked: Option<LockedSource>,
     pub(crate) packages: BTreeMap<String, PackageHistoryEntry>,
 }

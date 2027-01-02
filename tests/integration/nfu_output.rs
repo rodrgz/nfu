@@ -25,7 +25,7 @@ fn locks(h: &TestHarness) -> (String, String) {
 /// targets would drop.
 fn write_two_targets_lock(h: &TestHarness) {
     let entry = serde_json::json!({"primary": "nixpkgs", "overrides": {
-        "qutebrowser": {"source": "input", "input": "nixpkgs-stable", "reason": "cache-miss"},
+        "qutebrowser": {"source": "input", "input": "nixpkgs-stable", "detail": "", "reason": "cache-miss"},
     }});
     fs::write(
         h.repo_dir.join("nfu.lock"),

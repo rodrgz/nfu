@@ -71,8 +71,8 @@ let
       reject "override '${name}' is missing 'reason'"
     else if !(builtins.isString entry.reason) || !(builtins.elem entry.reason validReasons) then
       reject "override '${name}' has invalid 'reason'"
-    else if builtins.hasAttr "detail" entry && !(builtins.isString entry.detail) then
-      reject "override '${name}' field 'detail' must be a string"
+    else if !(builtins.isString (entry.detail or null)) then
+      reject "override '${name}' must have a string 'detail'"
     else
       entry;
 
@@ -165,12 +165,10 @@ let
     else
       let
         checked = assertAllowedKeys "targets.${targetName}" allowedTargetFields targetEntry;
-        overrides = validateOverridesMap "targets.${targetName}.overrides" (checked.overrides or { });
+        overrides = validateOverridesMap "targets.${targetName}.overrides" (checked.overrides or null);
       in
-      if checked ? primary && !(isNonEmptyString checked.primary) then
+      if !(isNonEmptyString (checked.primary or null)) then
         reject "'targets.${targetName}.primary' must be a non-empty string"
-      else if !(checked ? primary) && overrides != { } then
-        reject "'targets.${targetName}' has overrides but no 'primary' input"
       else
         checked // { inherit overrides; };
 
@@ -194,7 +192,7 @@ let
           reject "missing 'version' (expected 1)"
         else
           checkedRaw.version;
-      rawTargets = checkedRaw.targets or { };
+      rawTargets = checkedRaw.targets or null;
       targets =
         if !(builtins.isAttrs rawTargets) then
           reject "'targets' must be an object"
@@ -214,7 +212,7 @@ let
       builtins.deepSeq validated validated;
 
   resolveOverrides =
-    { lock, target }: if lock.targets ? ${target} then lock.targets.${target}.overrides or { } else { };
+    { lock, target }: if lock.targets ? ${target} then lock.targets.${target}.overrides else { };
 in
 {
   inherit

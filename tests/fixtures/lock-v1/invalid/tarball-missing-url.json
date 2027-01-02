@@ -3,6 +3,7 @@
     "host": {
       "overrides": {
         "hello": {
+          "detail": "",
           "locked": {
             "narHash": "sha256-tarball=",
             "type": "tarball"

@@ -522,21 +522,21 @@ fn rollback_preserves_locks_when_git_show_fails_and_handles_historically_missing
 
 #[test]
 fn rollback_refuses_an_unreadable_lock_and_its_way_out_works() {
-    let h = TestHarness::new("rollback-old-format");
-    let old_nfu = "{\"overrides\":{},\"version\":1}\n";
+    let h = TestHarness::new("rollback-unreadable");
+    let old_nfu = "{\"targets\":{},\"version\":2}\n";
     fs::write(h.repo_dir.join("nfu.lock"), old_nfu).unwrap();
-    h.git(&["commit", "-am", "chore: a lock in the old format"]);
+    h.git(&["commit", "-am", "chore: a lock of another version"]);
     let old_flake = h.read_flake_lock();
 
     let new_flake = make_flake_lock("rev-new", "sha256-new=", "other-new");
     fs::write(h.repo_dir.join("flake.lock"), &new_flake).unwrap();
     let new_nfu = "{\n  \"targets\": {},\n  \"version\": 1\n}\n";
     fs::write(h.repo_dir.join("nfu.lock"), new_nfu).unwrap();
-    h.git(&["commit", "-am", "chore: update pins and lock format"]);
+    h.git(&["commit", "-am", "chore: update pins and lock"]);
 
     let stderr = run_failure(&h, &["rollback"], 1);
     assert!(
-        stderr.contains("nfu.lock at") && stderr.contains("unknown field `overrides`"),
+        stderr.contains("nfu.lock at") && stderr.contains("unsupported version 2"),
         "{stderr}"
     );
     assert_eq!(h.read_flake_lock(), new_flake);
@@ -570,17 +570,17 @@ fn rollback_refuses_an_unreadable_lock_and_its_way_out_works() {
 
 #[test]
 fn rollback_input_does_not_ignore_an_unreadable_baseline_lock() {
-    let h = TestHarness::new("rollback-input-old-format");
-    let old_nfu = "{\"overrides\":{},\"version\":1}\n";
+    let h = TestHarness::new("rollback-input-unreadable");
+    let old_nfu = "{\"targets\":{},\"version\":2}\n";
     fs::write(h.repo_dir.join("nfu.lock"), old_nfu).unwrap();
-    h.git(&["commit", "-am", "chore: a lock in the old format"]);
+    h.git(&["commit", "-am", "chore: a lock of another version"]);
     let new_flake = make_flake_lock("rev-init", "sha256-init=", "other-new");
     fs::write(h.repo_dir.join("flake.lock"), &new_flake).unwrap();
     let new_nfu = "{\n  \"targets\": {},\n  \"version\": 1\n}\n";
     fs::write(h.repo_dir.join("nfu.lock"), new_nfu).unwrap();
-    h.git(&["commit", "-am", "chore: update pins and lock format"]);
+    h.git(&["commit", "-am", "chore: update pins and lock"]);
 
-    // Nothing tells whether the old lock had overrides that depend on `other`.
+    // Nothing tells whether that lock had overrides that depend on `other`.
     let stderr = run_failure(&h, &["rollback", "--input", "other"], 1);
     assert!(
         stderr.contains("can't be read by this version of nfu"),

@@ -1183,8 +1183,8 @@ error:
             Some("error: The option `programs.nfu.fallback.allowStable' does not exist.")
         );
         assert_eq!(
-            first_meaningful_line("error: legacy single-line error\n").as_deref(),
-            Some("error: legacy single-line error")
+            first_meaningful_line("error: single-line error\n").as_deref(),
+            Some("error: single-line error")
         );
         assert_eq!(
             first_meaningful_line(

@@ -258,14 +258,10 @@ impl TargetConfig {
 #[serde(rename_all = "camelCase")]
 struct RawManagedPackage {
     attr: String,
-    check_attr: Option<String>,
-    #[serde(default)]
+    check_attr: String,
     allow_local_build: bool,
-    #[serde(default)]
     eval_ok: bool,
-    #[serde(default)]
     drv_path: String,
-    #[serde(default)]
     version: String,
 }
 
@@ -309,16 +305,13 @@ pub(crate) fn parse_managed_packages(value: &Value) -> Result<Vec<ManagedPackage
     })?;
     Ok(raw
         .into_iter()
-        .map(|package| {
-            let check_attr = package.check_attr.unwrap_or_else(|| package.attr.clone());
-            ManagedPackage {
-                attr: package.attr,
-                check_attr,
-                allow_local_build: package.allow_local_build,
-                eval_ok: package.eval_ok,
-                drv_path: package.drv_path,
-                version: package.version,
-            }
+        .map(|package| ManagedPackage {
+            attr: package.attr,
+            check_attr: package.check_attr,
+            allow_local_build: package.allow_local_build,
+            eval_ok: package.eval_ok,
+            drv_path: package.drv_path,
+            version: package.version,
         })
         .collect())
 }
@@ -626,22 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn order_only_fallback_rejects_legacy_keys_and_computes_default_steps() {
-        for legacy_key in [
-            "preferBinaryCache",
-            "preferSecondaryOverLastKnownGood",
-            "allowSecondary",
-            "allowLastKnownGood",
-            "remoteCacheCheck",
-            "remoteCaches",
-        ] {
-            let mut fallback = serde_json::json!({});
-            fallback[legacy_key] = true.into();
-            let err = config(fallback).expect_err("legacy key must fail");
-            let msg = err.to_string();
-            assert!(msg.contains(legacy_key), "expected {legacy_key} in {msg}");
-        }
-
+    fn the_default_steps_depend_on_secondary_and_enable() {
         // Omitted order with secondary configured -> [Cache, LastKnownGood, Secondary]
         assert_eq!(
             config(serde_json::json!({}))
@@ -675,7 +653,7 @@ mod tests {
             DiscoveredPackages::default()
         );
         let partial = serde_json::json!({
-            "packages": [{"attr": "healthy", "evalOk": true}],
+            "packages": [{"attr": "healthy", "checkAttr": "healthy", "allowLocalBuild": false, "evalOk": true, "drvPath": "", "version": ""}],
             "incomplete": true,
             "unresolved": [
                 {"attr": "hello", "checkAttr": "hello.fhs", "stage": "meta.position"},
@@ -697,15 +675,6 @@ mod tests {
         let mut invalid = partial;
         invalid["unresolved"][1]["checkAttr"] = "unattributed".into();
         assert!(parse_discovered_packages(&invalid).is_err());
-    }
-
-    #[test]
-    fn managed_packages_default_check_attr_to_attr() {
-        let packages = parse_managed_packages(&serde_json::json!([
-            { "attr": "hello", "evalOk": true }
-        ]))
-        .expect("valid package payload");
-        assert_eq!(packages[0].check_attr, "hello");
     }
 
     #[test]

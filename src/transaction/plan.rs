@@ -9,9 +9,6 @@ use crate::policy::{EffectivePolicy, ManagedPackage, RepoConfig, TargetConfig};
 use super::workspace::GitWorkspacePort;
 use super::{Result, RunAction, RunPhase, RunReport, TransactionError};
 
-const VERSION: u32 = 4;
-const UPDATE_CACHE_VERSION: u32 = 3;
-
 /// What `update` keeps between runs, in the state directory of nfu.
 pub(super) struct SavedRuns<'a, G> {
     pub(super) repo: &'a G,
@@ -135,7 +132,6 @@ pub(super) struct UpdateCacheFingerprint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UpdateCache {
-    version: u32,
     pub(super) fingerprint: UpdateCacheFingerprint,
     pub(super) policy: EffectivePolicy,
     pub(super) packages: Vec<ManagedPackage>,
@@ -157,7 +153,6 @@ impl UpdateCache {
             return None;
         }
         Some(Self {
-            version: UPDATE_CACHE_VERSION,
             fingerprint,
             policy,
             packages,
@@ -175,7 +170,7 @@ impl UpdateCache {
     }
 
     fn is_usable(&self) -> bool {
-        if self.version != UPDATE_CACHE_VERSION || self.policy.has_sensitive_cache_urls() {
+        if self.policy.has_sensitive_cache_urls() {
             return false;
         }
         let known_packages: HashSet<&str> =
@@ -200,13 +195,11 @@ pub(super) struct PreparedUpdate {
     pub(super) flake_lock: String,
     pub(super) nfu_lock: String,
     pub(super) report: RunReport,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) update_caches: BTreeMap<String, UpdateCache>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct SavedPreview {
-    version: u32,
     pub(super) fingerprint: PreviewFingerprint,
     #[serde(flatten)]
     pub(super) candidate: PreparedUpdate,
@@ -218,7 +211,6 @@ impl SavedPreview {
             .update_caches
             .retain(|_, cache| !cache.policy.has_sensitive_cache_urls());
         Self {
-            version: VERSION,
             fingerprint,
             candidate,
         }
@@ -231,8 +223,7 @@ impl SavedPreview {
             .update_caches
             .retain(|_, cache| !cache.policy.has_sensitive_cache_urls());
         let candidate = &preview.candidate;
-        if preview.version != VERSION
-            || candidate.report.action != RunAction::Update
+        if candidate.report.action != RunAction::Update
             || candidate.report.phase != RunPhase::Preview
             || candidate.report.targets.is_empty()
             || preview

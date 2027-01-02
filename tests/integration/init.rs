@@ -297,7 +297,7 @@ fn init_respects_run_lock_and_status_rejects_an_empty_input() {
     // 2. nfu.lock with empty source="input" must fail status.
     fs::write(
         h.repo_dir.join("nfu.lock"),
-        r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"source":"input","input":"","reason":"cache-miss"}}}}}"#,
+        r#"{"version":1,"targets":{"host":{"primary":"nixpkgs","overrides":{"hello":{"source":"input","input":"","detail":"","reason":"cache-miss"}}}}}"#,
     )
     .unwrap();
     let out = h.run_nfu(&["status"]);

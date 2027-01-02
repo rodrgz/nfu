@@ -3,6 +3,7 @@
     "host": {
       "overrides": {
         "hello": {
+          "detail": "",
           "locked": {
             "lastModified": 1700000000,
             "narHash": "sha256-test=",

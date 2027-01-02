@@ -750,9 +750,10 @@ fn missing_primary_aborts_before_writing_flake_lock() {
 fn update_restores_flake_lock_when_nfu_write_fails() {
     let mut repo = run_workspace("base1111", &base_flake());
     repo.fail_nfu_write = true;
-    repo.files
-        .borrow_mut()
-        .insert("/base/nfu.lock".to_owned(), r#"{"version":1}"#.to_owned());
+    repo.files.borrow_mut().insert(
+        "/base/nfu.lock".to_owned(),
+        r#"{"targets":{},"version":1}"#.to_owned(),
+    );
     let old_locks = (
         repo.files.borrow()["/base/flake.lock"].clone(),
         repo.files.borrow()["/base/nfu.lock"].clone(),
@@ -973,7 +974,8 @@ fn rollback_input_restores_nfu_lock_when_only_the_baseline_overrides_use_the_inp
         "firefox": {
           "source": "input",
           "input": "nixpkgs-stable",
-          "reason": "cache-miss"
+          "reason": "cache-miss",
+          "detail": ""
         }
       },
       "primary": "nixpkgs"

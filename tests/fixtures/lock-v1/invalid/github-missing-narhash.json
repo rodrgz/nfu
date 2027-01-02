@@ -3,6 +3,7 @@
     "host": {
       "overrides": {
         "hello": {
+          "detail": "",
           "locked": {
             "owner": "NixOS",
             "repo": "nixpkgs",
