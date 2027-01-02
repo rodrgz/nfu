@@ -192,6 +192,8 @@ fn a_leftover_nfu_toml_stops_every_command_but_rollback() {
                 "programs.nfu",
                 "entry in nfu.targets",
                 "delete the file",
+                "lock_file",
+                "checks is now off by default",
             ] {
                 assert!(stderr.contains(part), "{kind} {args:?}: {stderr}");
             }
@@ -292,6 +294,19 @@ fn a_secret_in_what_nix_says_about_the_output_is_redacted() {
         output["targets"]["host"]["fallback"]["order"] = SECRET_URL.into();
     });
     run(&h);
+
+    // Nix quotes the source lines around an error.
+    rewrite_output(&h, |output| {
+        output["targets"]["host"]["fallback"]["order"] = serde_json::json!(["primary"]);
+    });
+    h.set_state(
+        "module-spec-error",
+        &format!("error: syntax error\n  7| order = [ \"cache:{SECRET_URL}\" ];\n"),
+    );
+    run(&h);
+    let log = fs::read_to_string(h.repo_dir.join(".git/nfu/last-failure.log")).unwrap();
+    assert!(log.contains("order = ["), "{log}");
+    h.clear_state("module-spec-error");
 
     // What Nix prints is not JSON.
     h.answer_nix_calls_with(".#.nfu", &format!("not json {SECRET_URL}"));

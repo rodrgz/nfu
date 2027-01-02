@@ -380,38 +380,18 @@ impl PackageDiscoveryPort for NixCliAdapter {
         cwd: &Path,
         target: &TargetConfig,
     ) -> Result<Option<Value>, NixFailure> {
-        let Some(spec_attr) = spec_installable(target) else {
+        if target.target_type == TargetType::FlakeAttr {
             return Ok(None);
-        };
-        let args = [
-            "eval",
-            "--json",
-            "--no-update-lock-file",
-            spec_attr.as_str(),
-        ];
-        let output = run_process(cwd, "nix", &args, false)?;
-        let stdout = match check_command_output(
-            || format_command("nix", &args),
-            &output,
-            None,
-            NetworkCheckMode::AlsoWarnOnSuccess,
-        ) {
-            Ok((stdout, _)) => stdout,
-            Err(error) => {
-                if error.aborts_resolution() {
-                    return Err(error);
-                }
-                if contains_ascii_ci(&error.stderr, "does not provide attribute")
-                    || contains_ascii_ci(&error.stderr, "attribute 'nfu' missing")
-                    || contains_ascii_ci(&error.stderr, "attribute '_internal' missing")
-                    || contains_ascii_ci(&error.stderr, "attribute 'programs' missing")
-                {
-                    return Ok(None);
-                }
-                return Err(error);
-            }
-        };
-        parse_module_spec_json(&format_command("nix", &args), &stdout)
+        }
+        // `or null` covers a configuration without the module. Every failure is
+        // an error of the configuration, even when its text names a missing
+        // attribute, and must not pass for a target without the module.
+        let spec = eval_json(
+            cwd,
+            &format!(".#{}", target.attr),
+            Some("target: target.config.programs.nfu._internal.spec or null"),
+        )?;
+        Ok((!spec.is_null()).then_some(spec))
     }
 
     fn discover_packages_auto_standalone(
@@ -596,22 +576,6 @@ fn changed_input_names(cwd: &Path) -> Option<String> {
         .map(|input| format!("'{input}'"))
         .collect::<Vec<_>>();
     (!changes.is_empty()).then(|| format!("changed inputs: {}", changes.join(", ")))
-}
-
-fn parse_module_spec_json(command: &str, stdout: &str) -> Result<Option<Value>, NixFailure> {
-    let parsed: Value = serde_json::from_str(stdout)
-        .map_err(|error| NixFailure::unreadable(command, stdout, error))?;
-    Ok((!parsed.is_null()).then_some(parsed))
-}
-
-fn spec_installable(target: &TargetConfig) -> Option<String> {
-    match target.target_type {
-        TargetType::Nixos | TargetType::Darwin | TargetType::HomeManager => Some(format!(
-            ".#{}.config.programs.nfu._internal.spec",
-            target.attr
-        )),
-        TargetType::FlakeAttr => None,
-    }
 }
 
 fn run_process<S: AsRef<str>>(
@@ -1289,14 +1253,5 @@ error:
             strip_access_tokens_from_nix_config(cfg_b),
             strip_access_tokens_from_nix_config(cfg_c)
         );
-    }
-
-    #[test]
-    fn null_module_spec_json_falls_back_to_none() {
-        assert_eq!(parse_module_spec_json("nix eval", "null\n").unwrap(), None);
-        let obj = parse_module_spec_json("nix eval", "{\"version\":1}\n")
-            .unwrap()
-            .expect("object spec");
-        assert_eq!(obj["version"], 1);
     }
 }

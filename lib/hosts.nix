@@ -28,13 +28,13 @@ let
 
   describeRepeated =
     name:
-    "  ${builtins.toJSON name} is in ${
-        builtins.concatStringsSep " and " (map (host: host.section) byName.${name})
-      }\n";
+    "${builtins.toJSON name} is in ${
+      builtins.concatStringsSep " and " (map (host: host.section) byName.${name})
+    }";
 in
 if repeated != [ ] then
-  throw ''
-    nfu.lib.hosts: a host name can be in one section only:
-    ${builtins.concatStringsSep "" (map describeRepeated repeated)}Pass only one section, as in `nfu.lib.hosts { inherit (self) nixosConfigurations; }`, or remove the name from all sections but one before passing them and add the other entries by hand under new names, as in `// { other-name.attr = "homeConfigurations.name"; }`.''
+  # On one line: nfu shows the first line of an error.
+  throw
+    "nfu.lib.hosts: a host name can be in one section only, but ${builtins.concatStringsSep ", and " (map describeRepeated repeated)}. Pass only one section, as in `nfu.lib.hosts { inherit (self) nixosConfigurations; }`, and add the other entries by hand under new names, as in `// { other-name.attr = \"homeConfigurations.name\"; }`"
 else
   builtins.mapAttrs (name: found: { attr = formatAttr (builtins.head found).section name; }) byName

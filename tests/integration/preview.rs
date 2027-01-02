@@ -195,7 +195,7 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
     assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), before);
     let main_preview = fs::read(&preview_path).unwrap();
     let stored: serde_json::Value = serde_json::from_slice(&main_preview).unwrap();
-    assert_eq!(stored["version"], 3);
+    assert_eq!(stored["version"], 4);
     assert_eq!(stored["report"]["phase"], "preview");
 
     let linked = h.root.join("linked");
@@ -216,7 +216,7 @@ fn update_preview_is_checkout_local_and_preserves_locks() {
         &fs::read(h.repo_dir.join(".git/worktrees/linked/nfu/preview.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(linked_preview["version"], 3);
+    assert_eq!(linked_preview["version"], 4);
     assert_eq!(linked_preview["report"]["phase"], "preview");
     assert!(
         linked_preview["flakeLock"]

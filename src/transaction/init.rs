@@ -53,7 +53,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         }
 
         let snippet = if configured_targets.is_some() {
-            format!("Next steps:\n\n{FINAL_STEPS}")
+            format!("Next steps:\n\n{}", final_steps(&detected.name))
         } else {
             let mode = opts.mode.unwrap_or(if opts.attr.is_some() {
                 PackageMode::Explicit
@@ -112,8 +112,21 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             Err(error) if error.kind == NixFailureKind::Interrupted => {
                 Err(TransactionError::Interrupted)
             }
-            // No output, or a flake that does not evaluate yet.
-            Ok(Err(_)) | Err(_) => Ok((None, None)),
+            Ok(Err(_)) => Ok((None, None)),
+            // An output that fails, or a flake that does not evaluate yet.
+            Err(error) => match self.nix.flake_attr_names(self.repo.root(), ".") {
+                Ok(outputs) if outputs.iter().any(|name| name == "nfu") => Ok((
+                    None,
+                    Some(format!(
+                        "could not read the `nfu` output of flake.nix: {}",
+                        error.summary
+                    )),
+                )),
+                Err(error) if error.kind == NixFailureKind::Interrupted => {
+                    Err(TransactionError::Interrupted)
+                }
+                _ => Ok((None, None)),
+            },
         }
     }
 
@@ -144,12 +157,30 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
     }
 }
 
-/// The steps that follow the configuration of flake.nix.
-const FINAL_STEPS: &str = "   git add flake.nix nfu.lock
+/// The steps that follow the configuration of flake.nix. They name the target,
+/// because `build` takes only one and other hosts may not be set up yet.
+fn final_steps(target: &str) -> String {
+    let target = shell_word(target);
+    format!(
+        "   git add flake.nix nfu.lock
    nix flake lock
-   nfu update --locked
+   nfu update --locked --target {target}
    git diff HEAD
-   nfu build";
+   nfu build --target {target}"
+    )
+}
+
+/// `value` as one word of a shell command.
+fn shell_word(value: &str) -> String {
+    let plain = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+}
 
 /// `value` as a Nix string.
 fn nix_string(value: &str) -> String {
@@ -201,8 +232,9 @@ impl Snippet<'_> {
         }
         let _ = write!(
             out,
-            "\n{}. Check the packages against your current pins, review, and build:\n\n{FINAL_STEPS}",
-            steps.len() + 1
+            "\n{}. Check the packages against your current pins, review, and build:\n\n{}",
+            steps.len() + 1,
+            final_steps(&self.target.name)
         );
         out
     }

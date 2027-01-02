@@ -19,7 +19,9 @@ use crate::history::{HistoryError, HistoryLedgerPort};
 use crate::lockfile::{
     FlakeLock, LockfileError, NFU_LOCK_FILE, NfuLock, OverrideEntry, OverrideTransition,
 };
-use crate::policy::{PackageMode, PolicyError, PolicySource, RepoConfig, TargetConfig, TargetType};
+use crate::policy::{
+    CacheUrl, PackageMode, PolicyError, PolicySource, RepoConfig, TargetConfig, TargetType,
+};
 use crate::resolution::{
     CandidateEvalResult, EvalDiag, EvaluationContext, NixFailure, NixFailureKind, NixToolchainPort,
     ReleaseArchivePort, TargetedReprobeResult, discover_packages, evaluate_candidate_in_worktree,
@@ -483,7 +485,9 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             "'{}' is no longer read. Move what it holds, then delete the file:\n\
              - targets go to the `nfu.targets` output of flake.nix, where `nfu.targets = nfu.lib.hosts self;` lists the hosts\n\
              - inputs, fallback, packages and build_command go to programs.nfu, or, for a target without the module, to its entry in nfu.targets\n\
-             Names are camelCase there, as in pkgsAttr, buildCommand and allowLocalBuild. type and version have no replacement.",
+             Names are camelCase there, as in pkgsAttr, buildCommand and allowLocalBuild. type and version have no replacement.\n\
+             - nfu.lock is always at the repository root: if lock_file names another path, move that file there and change the lockFile of the module or overlay\n\
+             - checks is now off by default for hosts and homes: set checks = true in the entry to keep them",
             path.display()
         )))
     }
@@ -669,13 +673,17 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
         headline: &str,
         details: &str,
     ) -> TransactionError {
+        // Nix quotes the lines around an error, and one can hold a cache URL.
+        let redactor = CacheUrl::nixos_org();
+        let headline = redactor.redact_in(headline);
+        let details = redactor.redact_in(details);
         let content = format!(
             "Timestamp: {}\nAction: {action}\nTarget: {target}\nSummary: {headline}\n\n{details}\n",
             now_utc_iso8601(),
         );
         TransactionError::Failed {
             kind,
-            message: headline.to_owned(),
+            message: headline,
             // Diagnostic persistence is best-effort; never mask the primary error headline.
             log_path: self.diagnostics.write(&content).ok(),
         }

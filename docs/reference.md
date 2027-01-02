@@ -35,7 +35,8 @@ Add an empty `nfu.lock` if missing, and print what to add to `flake.nix`:
 the `nfu` input, the [module](#nix-module) and the [`nfu` output](#the-nfu-output),
 followed by the [remaining steps](../README.md#3-validate-the-setup). `init`
 never edits `flake.nix`. If the flake already has a valid `nfu` output with
-the selected target, `init` says so and prints only the remaining steps.
+the selected target, `init` says so and prints only the remaining steps. If
+the output is there but fails or is invalid, `init` warns and says why.
 
 | Option | Effect |
 | --- | --- |
@@ -265,6 +266,11 @@ repository root, `init`, `update`, `build` and `status` stop. Move the
 targets to `nfu.targets`, and the policy to `programs.nfu` or to the
 target's entry, then delete the file. `rollback` ignores it.
 
+- If `lock_file` names another path, move that file to `nfu.lock` at the
+  repository root and change `lockFile` in the module or overlay.
+- `checks` is now off by default for hosts and homes. To keep them, set
+  `checks = true` in the entry.
+
 ### The `nfu` output
 
 ```nix
@@ -391,7 +397,7 @@ never merged.
 
 ### Managed packages
 
-Under `[packages]`, choose which attributes `nfu` checks.
+Under `packages`, choose which attributes `nfu` checks.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -697,7 +703,7 @@ same format. Update the input with `nix flake update nfu` if needed.
 
 If the file is still incompatible, **recreating it removes all overrides**.
 From the repository root, back up the file and recalculate the overrides
-using your current pins. These commands assume the default lockfile path.
+using your current pins.
 
 ```bash
 backup="$(mktemp)" && cp nfu.lock "$backup" &&

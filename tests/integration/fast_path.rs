@@ -393,6 +393,16 @@ fn sensitive_cache_url_never_persists_in_preview_or_update_cache_even_with_fallb
         );
         h.git(&["commit", "-am", "test: configure sensitive cache url"]);
 
+        // Without a preview, which would bring results that are clean already.
+        let direct = json_success(h.run_nfu(&["update", "--locked", "--json"]));
+        assert_eq!(direct["previewReused"], false);
+        let cache_path = h.repo_dir.join(".git/nfu/last-update.json");
+        if let Ok(cache_raw) = fs::read_to_string(&cache_path) {
+            for marker in ["MARKER-SECRET", "MARKER-TOKEN", "alice"] {
+                assert!(!cache_raw.contains(marker), "direct update leaked {marker}");
+            }
+        }
+
         let dry = json_success(h.run_nfu(&["update", "--locked", "--dry-run", "--json"]));
         assert_eq!(dry["phase"], "preview");
         let preview_path = h.repo_dir.join(".git/nfu/preview.json");

@@ -9,7 +9,7 @@ use crate::policy::{EffectivePolicy, ManagedPackage, RepoConfig, TargetConfig};
 use super::workspace::GitWorkspacePort;
 use super::{Result, RunAction, RunPhase, RunReport, TransactionError};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const UPDATE_CACHE_VERSION: u32 = 3;
 
 /// What `update` keeps between runs, in the state directory of nfu.
@@ -98,6 +98,7 @@ pub(super) struct PreviewFingerprint {
     pub(super) locked: bool,
     pub(super) history: Option<String>,
     pub(super) nix_settings: String,
+    pub(super) nfu_build: String,
 }
 
 impl PreviewFingerprint {
@@ -112,6 +113,7 @@ impl PreviewFingerprint {
             (self.locked != current.locked, "refresh mode"),
             (self.history != current.history, "history"),
             (self.nix_settings != current.nix_settings, "Nix settings"),
+            (self.nfu_build != current.nfu_build, "nfu version"),
         ]
         .into_iter()
         .filter_map(|(changed, name)| changed.then_some(name))

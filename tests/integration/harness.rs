@@ -269,7 +269,7 @@ case "$sub" in
   eval)
     all_args="$*"
     case "$all_args" in
-      *" .#.nfu" | *" .#. --apply outputs: outputs ? nfu")
+      *" .#.nfu" | *" .#. --apply outputs: outputs ? nfu" | *" .#. --apply builtins.attrNames")
         if [ -f "$STATE_DIR/outputs-error" ]; then
           cat "$STATE_DIR/outputs-error" >&2
           exit 1
@@ -300,7 +300,13 @@ case "$sub" in
         fi
         output=$(nfu_output)
         case "$all_args" in
+          *builtins.attrNames) echo '["nixosConfigurations","nfu"]' ;;
           *" .#.nfu")
+            # Only this output fails; the flake itself evaluates.
+            if [ -f "$STATE_DIR/nfu-output-error" ]; then
+              cat "$STATE_DIR/nfu-output-error" >&2
+              exit 1
+            fi
             if [ -z "$output" ]; then
               echo "error: flake 'git+file://$PWD' does not provide attribute 'nfu'" >&2
               exit 1
@@ -455,8 +461,13 @@ case "$sub" in
         echo "error: baseline policy unavailable" >&2
         exit 1
       fi
-      echo "error: flake does not provide attribute 'config.programs.nfu._internal.spec'" >&2
-      exit 1
+      if [ -f "$STATE_DIR/module-spec-error" ]; then
+        cat "$STATE_DIR/module-spec-error" >&2
+        exit 1
+      fi
+      # As with `or null`, for a configuration without the module.
+      echo null
+      exit 0
     fi
     if echo "$all_args" | grep -q "\.#tools"; then
       if [ -f "$STATE_DIR/missing-editor-in-tools" ]; then

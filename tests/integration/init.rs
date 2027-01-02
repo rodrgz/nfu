@@ -126,8 +126,8 @@ fn init_of_a_configured_flake_prints_only_the_remaining_steps() {
         &[
             "already has a valid `nfu` output",
             "git add flake.nix nfu.lock",
-            "nfu update --locked",
-            "nfu build",
+            "nfu update --locked --target host\n",
+            "nfu build --target host",
         ],
     );
     assert!(!steps.contains("inputs.nfu"), "{steps}");
@@ -150,11 +150,33 @@ fn init_of_a_configured_flake_prints_only_the_remaining_steps() {
     assert!(success(h.run_nfu(&["init"])).contains("nfu.targets = nfu.lib.hosts self;"));
     h.clear_state("outputs-error");
 
+    // An output that is there and fails is worth a warning.
+    h.set_state("nfu-output-error", "error: nfu.lib.hosts: repeated name");
+    let report = json_success(h.run_nfu(&["init", "--json"]));
+    assert!(report["configuredTargets"].is_null(), "{report}");
+    let warning = report["discoveryWarning"].as_str().unwrap();
+    assert_has(
+        warning,
+        &["could not read the `nfu` output", "repeated name"],
+    );
+    h.clear_state("nfu-output-error");
+
     rewrite_output(&h, |output| output["bogus"] = true.into());
     let report = json_success(h.run_nfu(&["init", "--json"]));
     assert!(report["configuredTargets"].is_null(), "{report}");
     let warning = report["discoveryWarning"].as_str().unwrap();
     assert_has(warning, &["is not valid", "bogus"]);
+}
+
+#[test]
+fn init_quotes_the_target_in_the_commands_that_it_prints() {
+    let h = TestHarness::new("init-quoted-target");
+    rewrite_output(&h, |output| {
+        let host = output["targets"]["host"].clone();
+        output["targets"]["it's my host"] = host;
+    });
+    let steps = success(h.run_nfu(&["init", "--target", "it's my host"]));
+    assert_has(&steps, &[r"nfu build --target 'it'\''s my host'"]);
 }
 
 #[test]

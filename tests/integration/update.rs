@@ -989,6 +989,29 @@ fn an_entry_with_policy_is_refused_next_to_an_enabled_module() {
     assert!(stderr.contains("sets buildCommand"), "{stderr}");
 }
 
+/// What Nix says about a mistake in the configuration can read like a module
+/// that is not there. Taken for one, it would drop the overrides.
+#[test]
+fn an_error_in_the_module_policy_is_not_a_missing_module() {
+    let h = TestHarness::new("module-policy-error");
+    leave_policy_to_the_module(&h);
+    write_stable_override(&h, "qutebrowser");
+    let locks = (h.read_flake_lock(), h.read_nfu_lock());
+    for error in [
+        "attribute 'nfu' missing",
+        "attribute 'programs' missing",
+        "attribute '_internal' missing",
+        "flake 'path:/other' does not provide attribute 'packages.x'",
+    ] {
+        h.set_state("module-spec-error", &format!("error: {error}\n"));
+        for args in [&["update"][..], &["update", "--locked"], &["build"]] {
+            let stderr = failure(h.run_nfu(args), 1);
+            assert!(stderr.contains(error), "{args:?}: {stderr}");
+            assert_eq!((h.read_flake_lock(), h.read_nfu_lock()), locks, "{args:?}");
+        }
+    }
+}
+
 #[test]
 fn a_disabled_module_leaves_the_policy_to_the_entry() {
     let h = TestHarness::new("module-disabled");

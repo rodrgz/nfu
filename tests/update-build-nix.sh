@@ -516,6 +516,21 @@ EOF
   grep -q 'programs.nfu.packages.include' "$dir/update.log"
   (cd "$dir" && "$NFU_BIN" build >build.log 2>&1) || { cat "$dir/build.log" >&2; return 1; }
 
+  # The error names a missing attribute, as a host without the module would.
+  cp "$dir/nfu.lock" "$dir/nfu.lock.before"
+  cat > "$dir/host.nix" <<EOF
+{
+  programs.nfu.enable = true;
+  programs.nfu.packages.include = ({ }).nfu.include;
+}
+EOF
+  if (cd "$dir" && "$NFU_BIN" update >error.log 2>&1); then
+    echo "update took an error in the module for a host without the module" >&2
+    return 1
+  fi
+  grep -qF "attribute 'nfu' missing" "$dir/error.log" || { cat "$dir/error.log" >&2; return 1; }
+  cmp "$dir/nfu.lock.before" "$dir/nfu.lock"
+
   cat > "$dir/host.nix" <<EOF
 {
   programs.nfu = {
@@ -605,6 +620,17 @@ PY
   local line
   for line in '"plain" is in nixosConfigurations and homeConfigurations' '"1box" is in nixosConfigurations and homeConfigurations'; do
     grep -qF "$line" "$dir/repeated.log" || { cat "$dir/repeated.log" >&2; return 1; }
+  done
+  # nfu shows the first line of an error, so that line must say it all.
+  git -C "$dir" add flake.nix flake.lock
+  git -C "$dir" commit -q -m "chore: repeated names"
+  (cd "$dir" && "$NFU_BIN" status --target plain >status.log 2>&1) || { cat "$dir/status.log" >&2; return 1; }
+  (cd "$dir" && "$NFU_BIN" init --target plain >init.log 2>&1) || { cat "$dir/init.log" >&2; return 1; }
+  local log
+  for log in status init; do
+    for line in '"plain" is in nixosConfigurations and homeConfigurations' 'Pass only one section'; do
+      grep -qF "$line" "$dir/$log.log" || { cat "$dir/$log.log" >&2; return 1; }
+    done
   done
 
   echo "nfu_lib_hosts_attrs_resolve ok"

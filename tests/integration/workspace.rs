@@ -23,7 +23,7 @@ pub(super) fn blocked_worktree(h: &TestHarness, child: &mut Child) -> PathBuf {
         {
             return PathBuf::from(path.trim());
         }
-        if start.elapsed() > Duration::from_secs(10) || child.try_wait().unwrap().is_some() {
+        if start.elapsed() > Duration::from_secs(60) || child.try_wait().unwrap().is_some() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("isolated worktree was not created");

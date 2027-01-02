@@ -326,6 +326,7 @@ impl<G: GitWorkspacePort> TransactionDeps<'_, G> {
             locked: run.opts.locked,
             history: self.history.fingerprint()?,
             nix_settings: run.nix_settings.clone(),
+            nfu_build: self.nix.discovery_fingerprint(),
         })
     }
 
